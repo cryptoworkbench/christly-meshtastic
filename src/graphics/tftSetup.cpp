@@ -35,7 +35,7 @@ CallbackObserver<DeviceScreen, esp_sleep_wakeup_cause_t> endSleepObserver =
 static void customizeBootScreen(void)
 {
 #ifdef VIEW_320x240
-    lv_label_set_text(objects.meshtastic_url, "SHTF");
+    lv_label_set_text(objects.meshtastic_url, "WSHTF");
     lv_obj_set_y(objects.meshtastic_url, -55); // leave room for a wrapped subtitle below
 
     lv_label_set_long_mode(objects.firmware_label, LV_LABEL_LONG_WRAP);

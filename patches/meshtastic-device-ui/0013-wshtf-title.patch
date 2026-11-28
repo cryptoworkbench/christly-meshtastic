@@ -1,0 +1,11 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -450,7 +450,7 @@
+     for (uint32_t i = 0; i < count; i++)
+         addToControlRowLayout(lv_obj_get_child(objects.main_screen, i));
+ 
+-    lv_label_set_text(objects.meshtastic_label, "SHTF");
++    lv_label_set_text(objects.meshtastic_label, "WSHTF");
+ }
+ 
+ static lv_obj_t *controlRowLabel = nullptr;
