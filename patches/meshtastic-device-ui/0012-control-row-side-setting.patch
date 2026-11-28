@@ -1,0 +1,211 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -232,6 +232,8 @@
+     static void ui_event_lock_text(lv_event_t *e);
+     void updateLockLabel(void);
+     void createPinKeypads(void);
++    void createControlRowSetting(void);
++    static void ui_event_control_row_button(lv_event_t *e);
+     void showPinKeyboard(void);
+     static void ui_event_pin_keyboard(lv_event_t *e);
+     static void ui_event_lock_cancel_button(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -360,44 +360,141 @@
+     return LV_COORD_IS_PCT(x) ? lv_pct(-LV_COORD_GET_PCT(x)) : -x;
+ }
+ 
++// control row (button panel) side: the main screen objects are recorded with their positions for
++// the original layout with the control row on the left, so that both sides can be switched to
++struct ControlRowLayout {
++    lv_obj_t *obj;
++    lv_align_t align;
++    int32_t x;
++};
++static std::vector<ControlRowLayout> controlRowLayout;
++static bool controlRowRight = true;
++static const char *controlRowFile = "/prefs/uilayout.dat";
++
++static void placeForControlRow(const ControlRowLayout &item)
++{
++    const int32_t buttonPanelWidth = lv_pct(12);
++    if (item.obj == objects.button_panel) {
++        lv_obj_set_align(item.obj, controlRowRight ? LV_ALIGN_TOP_RIGHT : item.align);
++        lv_obj_set_x(item.obj, item.x);
++        return;
++    }
++    switch (item.align) {
++    case LV_ALIGN_DEFAULT:
++    case LV_ALIGN_TOP_LEFT:
++        if (item.x == buttonPanelWidth)
++            lv_obj_set_x(item.obj, controlRowRight ? 0 : item.x);
++        break;
++    case LV_ALIGN_TOP_RIGHT:
++        if (item.x == 0)
++            lv_obj_set_x(item.obj, controlRowRight ? lv_pct(-12) : 0);
++        break;
++    case LV_ALIGN_TOP_MID:
++    case LV_ALIGN_CENTER:
++        lv_obj_set_x(item.obj, controlRowRight ? mirror_coord(item.x) : item.x);
++        break;
++    default:
++        break;
++    }
++}
++
+ /**
+- * @brief SHTF customizations: move the button panel from the left to the right side
+- *        (shifting all other main screen objects accordingly) and rename the home title
++ * @brief record a main screen object (positioned for the control row on the left) and place it
++ *        for the current control row side
++ */
++static void addToControlRowLayout(lv_obj_t *obj)
++{
++    ControlRowLayout item = {obj, lv_obj_get_style_align(obj, LV_PART_MAIN), lv_obj_get_style_x(obj, LV_PART_MAIN)};
++    controlRowLayout.push_back(item);
++    placeForControlRow(item);
++}
++
++static void setControlRowSide(bool right)
++{
++    controlRowRight = right;
++    for (auto &item : controlRowLayout)
++        placeForControlRow(item);
++}
++
++static void loadControlRowSide(void)
++{
++    File file = fileSystem.open(controlRowFile, "r");
++    if (file) {
++        char side = 'R';
++        file.read((uint8_t *)&side, 1);
++        file.close();
++        controlRowRight = side != 'L';
++    }
++}
++
++static void saveControlRowSide(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(controlRowFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", controlRowFile);
++        return;
++    }
++    file.write((const uint8_t *)(controlRowRight ? "R\n" : "L\n"), 2);
++    file.close();
++}
++
++/**
++ * @brief SHTF customizations: put the control row on the saved side (right by default, shifting all
++ *        other main screen objects accordingly) and rename the home title
+  */
+ static void apply_custom_layout(void)
+ {
+-    const int32_t buttonPanelWidth = lv_pct(12);
++    loadControlRowSide();
+     uint32_t count = lv_obj_get_child_count(objects.main_screen);
+-    for (uint32_t i = 0; i < count; i++) {
+-        lv_obj_t *obj = lv_obj_get_child(objects.main_screen, i);
+-        if (obj == objects.button_panel) {
+-            lv_obj_set_align(obj, LV_ALIGN_TOP_RIGHT);
+-            lv_obj_set_x(obj, 0);
+-            continue;
+-        }
+-        int32_t x = lv_obj_get_style_x(obj, LV_PART_MAIN);
+-        switch (lv_obj_get_style_align(obj, LV_PART_MAIN)) {
+-        case LV_ALIGN_DEFAULT:
+-        case LV_ALIGN_TOP_LEFT:
+-            if (x == buttonPanelWidth)
+-                lv_obj_set_x(obj, 0);
+-            break;
+-        case LV_ALIGN_TOP_RIGHT:
+-            if (x == 0)
+-                lv_obj_set_x(obj, lv_pct(-12));
+-            break;
+-        case LV_ALIGN_TOP_MID:
+-        case LV_ALIGN_CENTER:
+-            lv_obj_set_x(obj, mirror_coord(x));
+-            break;
+-        default:
+-            break;
+-        }
+-    }
++    for (uint32_t i = 0; i < count; i++)
++        addToControlRowLayout(lv_obj_get_child(objects.main_screen, i));
+ 
+     lv_label_set_text(objects.meshtastic_label, "SHTF");
+ }
+ 
++static lv_obj_t *controlRowLabel = nullptr;
++
++static void updateControlRowLabel(void)
++{
++    lv_label_set_text(controlRowLabel, controlRowRight ? _("Control Row: Right") : _("Control Row: Left"));
++}
++
++/**
++ * @brief "Control Row: Right/Left" entry below "Theme" in the settings; a click switches the side
++ */
++void TFTView_320x240::createControlRowSetting(void)
++{
++    lv_obj_t *themeButton = objects.basic_settings_theme_button;
++    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(themeButton));
++    lv_obj_set_size(btn, LV_PCT(95), 30);
++    add_style_settings_button_style(btn);
++    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_move_to_index(btn, lv_obj_get_index(themeButton) + 1);
++
++    controlRowLabel = lv_label_create(btn);
++    lv_obj_set_size(controlRowLabel, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(controlRowLabel, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_color(controlRowLabel, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(controlRowLabel, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(controlRowLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    updateControlRowLabel();
++
++    lv_obj_add_event_cb(btn, ui_event_control_row_button, LV_EVENT_CLICKED, NULL);
++}
++
++void TFTView_320x240::ui_event_control_row_button(lv_event_t *e)
++{
++    if (THIS->activeSettings != eNone)
++        return;
++    setControlRowSide(!controlRowRight);
++    saveControlRowSide();
++    updateControlRowLabel();
++}
++
+ static bool customColorsSaved = false; // true if a custom palette exists on flash
+ static const char *customColorsFile = "/prefs/uicolors.dat";
+ static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
+@@ -647,7 +744,8 @@
+     colorEditor.panel = panel;
+     lv_obj_set_size(panel, 250, 212);
+     lv_obj_set_align(panel, LV_ALIGN_TOP_MID);
+-    lv_obj_set_pos(panel, lv_pct(-6), 26);
++    lv_obj_set_pos(panel, lv_pct(6), 26); // centered next to the control row on the left
++    addToControlRowLayout(panel);
+     lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+     add_style_settings_panel_style(panel);
+@@ -1366,6 +1464,7 @@
+     apply_custom_layout();
+     createLovedOnesButton();
+     createPinKeypads();
++    createControlRowSetting();
+ 
+     activeMsgContainer = objects.messages_container;
+     // setup the two channel label panels with arrays that allow indexing
+@@ -5963,7 +6062,7 @@
+ void TFTView_320x240::showUserWidget(UserWidgetFunc createWidget)
+ {
+     lv_obj_t *obj = lv_obj_create(objects.main_screen);
+-    lv_obj_set_pos(obj, 0, 25);
++    lv_obj_set_pos(obj, controlRowRight ? 0 : 39, 25);
+     lv_obj_set_size(obj, LV_PCT(88), LV_PCT(90));
+     lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);

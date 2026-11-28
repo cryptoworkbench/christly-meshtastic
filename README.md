@@ -20,7 +20,7 @@ The mesh networking, radio and protocol code is unchanged from upstream, so the 
 - The Meshtastic logos on the boot screen, in the top bar and on the slider knobs are replaced by a cross with rounded ends.
 - The boot screen reads **SHTF** with the line _"Trust in your lord and saviour Jezus Christ"_.
 - The home tab is titled **SHTF**.
-- The button panel is on the right side of the screen instead of the left.
+- The vertical control row (Home, Nodes, Group Channels, Messages, Map, Settings) is on the right side of the screen instead of the left. _Settings → Control Row_ switches it between right and left on the fly; the choice is stored in `/prefs/uilayout.dat`.
 
 ### Lock handling
 
