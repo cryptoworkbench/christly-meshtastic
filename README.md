@@ -1,39 +1,85 @@
-<div align="center" markdown="1">
+# SHTF – Christly Meshtastic
 
-<img src=".github/meshtastic_logo.png" alt="Meshtastic Logo" width="80"/>
-<h1>Meshtastic Firmware</h1>
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling and a "Loved ones" photo viewer. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
-![GitHub release downloads](https://img.shields.io/github/downloads/meshtastic/firmware/total)
-[![CI](https://img.shields.io/github/actions/workflow/status/meshtastic/firmware/main_matrix.yml?branch=master&label=actions&logo=github&color=yellow)](https://github.com/meshtastic/firmware/actions/workflows/ci.yml)
-[![CLA assistant](https://cla-assistant.io/readme/badge/meshtastic/firmware)](https://cla-assistant.io/meshtastic/firmware)
-[![Fiscal Contributors](https://opencollective.com/meshtastic/tiers/badge.svg?label=Fiscal%20Contributors&color=deeppink)](https://opencollective.com/meshtastic/)
-[![Vercel](https://img.shields.io/static/v1?label=Powered%20by&message=Vercel&style=flat&logo=vercel&color=000000)](https://vercel.com?utm_source=meshtastic&utm_campaign=oss)
+## Upstream base
 
-<a href="https://trendshift.io/repositories/5524" target="_blank"><img src="https://trendshift.io/api/badge/repositories/5524" alt="meshtastic%2Ffirmware | Trendshift" style="width: 250px; height: 55px;" width="250" height="55"/></a>
+This fork is based on:
 
-</div>
+| Component                                                             | Version                                                                                                                                                      |
+| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [meshtastic/firmware](https://github.com/meshtastic/firmware)         | **v2.7.26** (`v2.7.26.54e0d8d`), commit [`54e0d8d`](https://github.com/meshtastic/firmware/commit/54e0d8d0a) (2026-06-23)                                    |
+| [meshtastic/device-ui](https://github.com/meshtastic/device-ui) (MUI) | commit [`1c45ebc`](https://github.com/meshtastic/device-ui/commit/1c45ebc7433acb8ba3fe96a6f7deca9c43fa54cf) (2026-06-19), as pinned by that firmware version |
 
-</div>
+The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses).
 
-<div align="center">
-	<a href="https://meshtastic.org">Website</a>
-	-
-	<a href="https://meshtastic.org/docs/">Documentation</a>
-</div>
+## What's different from Meshtastic
 
-## Overview
+### Christian theme
 
-This repository contains the official device firmware for Meshtastic, an open-source LoRa mesh networking project designed for long-range, low-power communication without relying on internet or cellular infrastructure. The firmware supports various hardware platforms, including ESP32, nRF52, RP2040/RP2350, and Linux-based devices.
+- The Meshtastic logos on the boot screen, in the top bar and on the slider knobs are replaced by a cross with rounded ends.
+- The boot screen reads **SHTF** with the line _"Trust in your lord and saviour Jezus Christ"_.
+- The home tab is titled **SHTF**.
+- The button panel is on the right side of the screen instead of the left.
 
-Meshtastic enables text messaging, location sharing, and telemetry over a decentralized mesh network, making it ideal for outdoor adventures, emergency preparedness, and remote operations.
+### Lock handling
 
-### Get Started
+The upstream screen and settings locks didn't work on the T-Deck: the PIN screen dimmed away right after waking up, and typed digits went into the hidden screen behind it. In this fork:
 
-- 🔧 **[Building Instructions](https://meshtastic.org/docs/development/firmware/build)** – Learn how to compile the firmware from source.
-- ⚡ **[Flashing Instructions](https://meshtastic.org/docs/getting-started/flashing-firmware/)** – Install or update the firmware on your device.
+- **Three locks**, each switched on separately under _Settings → Lock_:
+  - **Screen Lock**: asks for the password after every boot and every time the screen wakes up.
+  - **Settings Lock**: asks for it when opening the settings.
+  - **Messages Lock**: asks for it every time Messages is opened from another tab (the Messages button, the envelope on the home tab, or a chat or DM from the node list).
+- **Two lock types**, chosen with the _Lock Type_ `PIN | TEXT` toggle:
+  - **PIN**: 1–16 digits, leading zeros allowed. The PIN field opens a digits-only keypad, and the lock screen has a keypad with Del and OK.
+  - **TEXT**: a password of up to 32 letters, digits, symbols and spaces. The lock screen has a password field that takes the T-Deck keyboard input directly (Enter unlocks, Esc cancels), plus a button for an on-screen keyboard.
+- A wrong entry is cleared with a "wrong PIN" / "wrong password" message instead of blocking further input.
+- The PIN screen stays on until the password is entered (or the normal screen timeout), and a resync with the phone app can't skip it.
+- The settings and messages locks can be cancelled (✕); the screen lock can only be unlocked with the password.
+- Settings or messages that were unlocked are locked again when the screen goes off.
 
-Join our community and help improve Meshtastic! 🚀
+The password, its type and the messages lock are stored in `/prefs/uilock.dat` on the device. A 6-digit PIN set with upstream firmware keeps working until a new one is saved.
 
-## Stats
+### Theme handling
 
-![Alt](https://repobeats.axiom.co/api/embed/8025e56c482ec63541593cc5bd322c19d5c0bdcf.svg "Repobeats analytics image")
+- **Military** is a new built-in theme and the default for new devices. The theme list is: Military, Dark, Light, your saved themes, Custom.
+- **Custom** opens a color editor for the four main areas of the screen: top bar, background, buttons and icon background. Each color can be set with R/G/B sliders or a hex code, with a live preview.
+- **Save as** stores the edited colors as a named theme (up to 10; saving under an existing name overwrites it). Saved themes appear in the theme list.
+- Theme data is stored in `/prefs/uithemes.dat` and `/prefs/uicolors.dat` on the device.
+
+### Loved ones
+
+A **Loved ones** button with a heart icon on the home tab opens a photo viewer for the pictures in the `LOVED ONES` folder on the SD card.
+
+- Supports JPEG and PNG photos, fitted to the screen, with large previous / next / close buttons for the touchscreen.
+- Full-size phone photos work: JPEGs are streamed from the card and scaled down while decoding, so they fit in memory. PNGs are limited to 1 megapixel.
+
+Making this reliable also fixed two crashes in the LVGL graphics library (JPEG scaling in tjpgd, and a heap overflow when decoding 16-bit PNGs).
+
+## Building
+
+Build with [PlatformIO](https://platformio.org/):
+
+```sh
+pio run -e t-deck-tft
+```
+
+The UI changes are kept as patches against the downloaded libraries:
+
+- `patches/meshtastic-device-ui/*.patch`: the MUI changes listed above
+- `patches/lvgl/*.patch`: the LVGL fixes
+
+`bin/apply-lib-patches.py` applies them automatically before each build (and reverts and re-applies them when they change), so no manual steps are needed.
+
+The UI can also be run on a Linux desktop in an X11 window with the `native-tft` build.
+
+## Installing on a T-Deck
+
+- **With an SD card launcher** (such as [Bmorcelli's Launcher](https://github.com/bmorcelli/Launcher)): copy `.pio/build/t-deck-tft/firmware-t-deck-tft-<version>.bin` to the SD card and install it from the launcher.
+- **Over USB**: `pio run -e t-deck-tft -t upload`, or flash `firmware-t-deck-tft-<version>.factory.bin` at offset `0x0` with esptool for a fresh install.
+
+To use Loved ones, put your photos in a folder named `LOVED ONES` in the root of the SD card.
+
+## License and credits
+
+This project is a modified version of the Meshtastic firmware and, like it, is licensed under the [GNU GPL v3](LICENSE). All credit for Meshtastic itself goes to the [Meshtastic project](https://meshtastic.org) and its contributors; see the [upstream repository](https://github.com/meshtastic/firmware) and the [Meshtastic documentation](https://meshtastic.org/docs/) for everything not specific to this fork.
