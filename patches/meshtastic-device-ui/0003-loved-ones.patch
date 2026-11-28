@@ -25,12 +25,12 @@
  
  #if defined(ARCH_PORTDUINO)
  #include "PortduinoFS.h"
-@@ -663,6 +664,424 @@
+@@ -663,6 +664,432 @@
      lv_timer_resume(colorEditor.applyTimer);
  }
  
 +// "Loved ones": photo viewer for the JPEG/PNG images in /LOVED ONES on the SD card
-+// lodepng.h of lvgl can't be included from C++
++// lodepng.h of lvgl can't be included from C++; lvgl's version returns an RGBA lv_draw_buf_t in out
 +extern "C" unsigned lodepng_decode32(unsigned char **out, unsigned *w, unsigned *h, const unsigned char *in, size_t insize);
 +static const char *lovedOnesDir = "/LOVED ONES";
 +#if defined(ARCH_PORTDUINO) || defined(HAS_SD_MMC)
@@ -162,19 +162,23 @@
 +    return done;
 +}
 +
++// destination index that samples source index src (dst * srcLen / dstLen == src), or -1 if none
++static int32_t lovedOnesSample(uint32_t src, uint32_t srcLen, uint32_t dstLen)
++{
++    uint32_t dst = (src * dstLen + srcLen - 1) / srcLen;
++    return (dst < dstLen && dst * srcLen / dstLen == src) ? dst : -1;
++}
++
 +static int lovedOnesJpegOutput(JDEC *jd, void *bitmap, JRECT *rect)
 +{
 +    LovedOnesScaler *s = (LovedOnesScaler *)jd->device;
 +    const uint8_t *rgb = (const uint8_t *)bitmap;
 +    for (uint32_t y = rect->top; y <= rect->bottom; y++) {
-+        uint32_t dy = y * s->dstH / s->srcH;
-+        bool rowUsed = dy < s->dstH && dy * s->srcH / s->dstH == y;
++        int32_t dy = lovedOnesSample(y, s->srcH, s->dstH);
 +        for (uint32_t x = rect->left; x <= rect->right; x++, rgb += 3) {
-+            if (!rowUsed)
-+                continue;
-+            uint32_t dx = x * s->dstW / s->srcW;
-+            if (dx < s->dstW && dx * s->srcW / s->dstW == x)
-+                s->dst[dy * s->dstW + dx] = rgb565(rgb[0], rgb[1], rgb[2]);
++            int32_t dx = dy < 0 ? -1 : lovedOnesSample(x, s->srcW, s->dstW);
++            if (dx >= 0)
++                s->dst[dy * s->dstW + dx] = rgb565(rgb[2], rgb[1], rgb[0]); // lvgl's tjpgd outputs BGR
 +        }
 +    }
 +    return 1;
@@ -210,7 +214,7 @@
 +    if (lowercaseExtension(name) == "png") {
 +        size_t size = file.size();
 +        unsigned char *data = size <= lovedOnesMaxPngFile ? (unsigned char *)lv_malloc(size) : nullptr;
-+        unsigned char *rgba = nullptr;
++        lv_draw_buf_t *decoded = nullptr;
 +        unsigned pngW = 0, pngH = 0;
 +        if (!data) {
 +            error = "PNG too large";
@@ -221,17 +225,21 @@
 +            pngH = (data[20] << 24) | (data[21] << 16) | (data[22] << 8) | data[23];
 +            if ((uint64_t)pngW * pngH > lovedOnesMaxPngPixels)
 +                error = "PNG too large, max 1 megapixel";
-+            else if (lodepng_decode32(&rgba, &pngW, &pngH, data, size) != 0)
++            else if (lodepng_decode32((unsigned char **)&decoded, &pngW, &pngH, data, size) != 0)
 +                error = "invalid PNG";
 +        }
 +        if (data)
 +            lv_free(data);
-+        if (rgba) {
++        if (decoded && error) {
++            lv_draw_buf_destroy(decoded);
++            decoded = nullptr;
++        }
++        if (decoded) {
 +            lovedOnesFit(pngW, pngH, boxW, boxH, w, h);
 +            pixels = (uint16_t *)lv_malloc(w * h * 2);
 +            if (pixels) {
 +                for (uint32_t y = 0; y < h; y++) {
-+                    const uint8_t *row = rgba + (size_t)(y * pngH / h) * pngW * 4;
++                    const uint8_t *row = decoded->data + (size_t)(y * pngH / h) * decoded->header.stride;
 +                    for (uint32_t x = 0; x < w; x++) {
 +                        const uint8_t *p = row + (x * pngW / w) * 4;
 +                        pixels[y * w + x] = rgb565(p[0] * p[3] / 255, p[1] * p[3] / 255, p[2] * p[3] / 255);
@@ -240,7 +248,7 @@
 +            } else {
 +                error = "out of memory";
 +            }
-+            lv_free(rgba);
++            lv_draw_buf_destroy(decoded);
 +        }
 +    } else {
 +        constexpr size_t poolSize = 8192;
@@ -339,7 +347,7 @@
 +    }
 +
 +    lovedOnes.caption = lv_label_create(panel);
-+    lv_obj_set_width(lovedOnes.caption, LV_PCT(100));
++    lv_obj_set_size(lovedOnes.caption, LV_PCT(100), lv_font_get_line_height(lv_obj_get_style_text_font(panel, LV_PART_MAIN)));
 +    lv_label_set_long_mode(lovedOnes.caption, LV_LABEL_LONG_DOT);
 +    lv_obj_set_style_text_align(lovedOnes.caption, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
 +    lv_obj_set_style_pad_left(lovedOnes.caption, 40, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -450,7 +458,7 @@
  /**
   * @brief Initialize all screens and apply customizations
   *
-@@ -674,6 +1093,7 @@
+@@ -674,6 +1101,7 @@
      ui_init();
      apply_hotfix();
      apply_custom_layout();
