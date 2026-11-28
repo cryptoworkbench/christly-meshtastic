@@ -15,9 +15,9 @@
      static void recolorTableRow(lv_draw_fill_dsc_t *fill_draw_dsc, bool odd);
 +    static lv_opa_t mainButtonImageRecolorOpa(void);
 +
-+    // custom theme: every color of the theme table can be set individually
++    // custom theme: a few colors (each setting a group of theme colors) can be changed
 +    static uint32_t numColors(void);
-+    static const char *colorName(uint32_t idx); // nullptr for non-color (opacity) entries
++    static const char *colorName(uint32_t idx);
 +    static uint32_t getCustomColor(uint32_t idx);
 +    static void setCustomColor(uint32_t idx, uint32_t color);
 +    static void resetCustomColor(uint32_t idx);
@@ -70,126 +70,36 @@
      // dark,       light
      {0xff303030, 0xfff4f4f4}, // eMainScreenStyle
      {0xff436C70, 0xff67ea94}, // eTopPanelBg
-@@ -174,14 +180,125 @@
+@@ -174,14 +180,36 @@
      {0xff505050, 0xfff4f4f0}, // eTableItemBg
      {0xff303030, 0xffd4d4d0}, // eTableItemDarkBg
      {0xff404040, 0xffe0e0e0}, // eTableBorder
 -    {0xff404040, 0xffe0e0e0}  // eTableCellBorder
--};
 +    {0xff404040, 0xffe0e0e0}, // eTableCellBorder
 +    {0xffe0e0e0, 0xff57a6b3}, // eHomeButtonImageEnabled
 +    {0xff606060, 0xffc0c0c0}, // eHomeButtonImageDisabled
 +    {0xff606060, 0xffc0c0c0}, // eHomeTextDisabled
 +    {0xfff72b2b, 0xfff72b2b}, // eTopLabelAlert
 +    {0xff67ea94, 0xff67ea94}  // eTabButtonActiveBorder
-+};
+ };
+ 
 +
-+
-+// names of the theme colors as shown in the color editor, nullptr for opacities
-+static const char *themeColorName[eNumThemeColors] = {
-+    "Main screen background",
-+    "Top panel background",
-+    "Top panel text",
-+    "Top image background",
-+    "Top image recolor",
-+    nullptr, // eTopImageRecolorOpa
-+    "Positive image recolor",
-+    "Panel background",
-+    "Panel pressed background",
-+    "Panel text",
-+    "Panel border",
-+    "Node panel background",
-+    "Node panel border",
-+    "Node panel text",
-+    "Node button background",
-+    nullptr, // eNodeButtonBgOpa
-+    "Button panel background",
-+    "Main button background",
-+    "Main button text",
-+    "Main button border",
-+    "Main button shadow",
-+    "Main button image recolor",
-+    nullptr, // eMainButtonImageRecolorOpa
-+    "Home container background",
-+    "Home container border",
-+    "Home container shadow",
-+    "Home container text",
-+    "Home button background",
-+    "Home button text",
-+    "Home button border",
-+    "Home button image recolor",
-+    nullptr, // eHomeButtonImageRecolorOpa
-+    "Channel button background",
-+    "Channel button border",
-+    "Channel button text",
-+    "Settings panel background",
-+    "Settings panel text",
-+    "Settings panel border",
-+    "Settings panel shadow",
-+    nullptr, // eSettingsPanelBgOpa
-+    "Settings button background",
-+    "Settings button text",
-+    "Settings button border",
-+    "Settings button image recolor",
-+    nullptr, // eSettingsButtonImageRecolorOpa
-+    "Settings label background",
-+    "Settings label border",
-+    "Tab view background",
-+    "Tab view text",
-+    "Tab button default background",
-+    "Tab button active background",
-+    "Tab button pressed background",
-+    "Tab button default text",
-+    "Tab button active text",
-+    "Tab button pressed text",
-+    "Tab button default border",
-+    "Chat message background",
-+    nullptr, // eChatMessageBgOpa
-+    "Chat message text",
-+    "Chat message border",
-+    "New message background",
-+    nullptr, // eNewMessageBgOpa
-+    "New message text",
-+    "New message border",
-+    "Alert panel background",
-+    "Button matrix background",
-+    "Button matrix border items",
-+    "Button matrix background items",
-+    "Button matrix text items",
-+    "Battery percentage text",
-+    "Color text label",
-+    "Spinner main arc",
-+    "Spinner indicator arc",
-+    "Table heading text",
-+    "Table heading background",
-+    "Table item text",
-+    "Table item background",
-+    "Table item dark background",
-+    "Table border",
-+    "Table cell border",
-+    "Home status icon on",
-+    "Home status icon off",
-+    "Home status text off",
-+    "Battery alert text",
-+    "Tab button active border",
-+};
-+
-+// opacity entry that belongs to a color entry, so editing the color makes it visible
++// colors that can be changed in the custom theme, each sets a group of theme colors
 +static const struct {
-+    ThemeColor color;
-+    ThemeColor opa;
-+} themeColorOpa[] = {{eTopImageRecolor, eTopImageRecolorOpa},
-+                     {eNodeButtonBg, eNodeButtonBgOpa},
-+                     {eMainButtonImageRecolor, eMainButtonImageRecolorOpa},
-+                     {eHomeButtonImageRecolor, eHomeButtonImageRecolorOpa},
-+                     {eSettingsPanelBg, eSettingsPanelBgOpa},
-+                     {eSettingsButtonImageRecolor, eSettingsButtonImageRecolorOpa},
-+                     {eChatMessageBg, eChatMessageBgOpa},
-+                     {eNewMessageBg, eNewMessageBgOpa}};
++    const char *name;
++    ThemeColor colors[6];
++    int count;
++} customGroup[] = {
++    {"Top bar", {eTopPanelBg, eTopImageBg}, 2},
++    {"Background", {eMainScreenStyle, ePanelBg, ePanelPressedBg, eTabViewBg, eTabButtonDefaultBg, eTabButtonActiveBg}, 6},
++    {"Buttons", {eSettingsButtonBg}, 1},
++    {"Icon background", {eMainButtonBg, eButtonPanelBg}, 2},
++};
++constexpr uint32_t numCustomGroups = sizeof(customGroup) / sizeof(customGroup[0]);
 +
 +static uint32_t customColor[eNumThemeColors];
 +static enum Themes::Theme customBase = Themes::eDark;
- 
++
  #include "fonts.h"
  #include "images.h"
  #include "styles.h"
@@ -199,7 +109,7 @@
  
  // the following styles are copied from eez-studio generated styles and parametrized
  extern "C" {
-@@ -417,6 +534,14 @@
+@@ -417,6 +445,14 @@
  
  void Themes::initStyles(void)
  {
@@ -214,7 +124,7 @@
      // set(get());
      //  lvgl v9 tabview buttons are not btn-matrix anymore but array of buttons
      //  see https://forum.lvgl.io/t/style-a-tabview-widget-in-v9-0-0/14747
-@@ -433,7 +558,7 @@
+@@ -433,7 +469,7 @@
      lv_style_set_text_color(&style_btn_active, lv_color_hex(THEME(eTabButtonActiveText)));
      lv_style_set_bg_color(&style_btn_active, lv_color_hex(THEME(eTabButtonActiveBg)));
      lv_style_set_bg_opa(&style_btn_active, LV_OPA_COVER);
@@ -223,7 +133,7 @@
      lv_style_set_border_opa(&style_btn_active, LV_OPA_COVER);
      lv_style_set_border_width(&style_btn_active, 3);
      lv_style_set_border_side(&style_btn_active, LV_BORDER_SIDE_BOTTOM);
-@@ -442,7 +567,7 @@
+@@ -442,7 +478,7 @@
      lv_style_set_text_color(&style_btn_pressed, lv_color_hex(THEME(eTabButtonPressedText)));
      lv_style_set_bg_color(&style_btn_pressed, lv_color_hex(THEME(eTabButtonPressedBg)));
      lv_style_set_bg_opa(&style_btn_pressed, LV_OPA_COVER);
@@ -232,7 +142,7 @@
      lv_style_set_border_opa(&style_btn_pressed, LV_OPA_COVER);
      lv_style_set_border_width(&style_btn_pressed, 3);
      lv_style_set_border_side(&style_btn_pressed, LV_BORDER_SIDE_BOTTOM);
-@@ -450,66 +575,26 @@
+@@ -450,66 +486,26 @@
  
  void Themes::recolorButton(lv_obj_t *obj, bool enabled, lv_opa_t opa)
  {
@@ -303,7 +213,7 @@
      lv_obj_set_style_text_color(obj, color, LV_PART_MAIN | LV_STATE_DEFAULT);
  }
  
-@@ -522,4 +607,68 @@
+@@ -522,4 +518,62 @@
      }
  }
  
@@ -314,39 +224,33 @@
 +
 +uint32_t Themes::numColors(void)
 +{
-+    return eNumThemeColors;
++    return numCustomGroups;
 +}
 +
 +const char *Themes::colorName(uint32_t idx)
 +{
-+    return idx < eNumThemeColors ? themeColorName[idx] : nullptr;
++    return idx < numCustomGroups ? customGroup[idx].name : nullptr;
 +}
 +
 +uint32_t Themes::getCustomColor(uint32_t idx)
 +{
-+    return idx < eNumThemeColors ? customColor[idx] : 0;
++    return idx < numCustomGroups ? customColor[customGroup[idx].colors[0]] : 0;
 +}
 +
 +void Themes::setCustomColor(uint32_t idx, uint32_t color)
 +{
-+    if (idx >= eNumThemeColors)
++    if (idx >= numCustomGroups)
 +        return;
-+    customColor[idx] = color;
-+    for (auto &entry : themeColorOpa) {
-+        if (entry.color == idx && customColor[entry.opa] == 0)
-+            customColor[entry.opa] = 255;
-+    }
++    for (int i = 0; i < customGroup[idx].count; i++)
++        customColor[customGroup[idx].colors[i]] = color;
 +}
 +
 +void Themes::resetCustomColor(uint32_t idx)
 +{
-+    if (idx >= eNumThemeColors)
++    if (idx >= numCustomGroups)
 +        return;
-+    customColor[idx] = themeColor[idx][customBase];
-+    for (auto &entry : themeColorOpa) {
-+        if (entry.color == idx)
-+            customColor[entry.opa] = themeColor[entry.opa][customBase];
-+    }
++    for (int i = 0; i < customGroup[idx].count; i++)
++        customColor[customGroup[idx].colors[i]] = themeColor[customGroup[idx].colors[i]][customBase];
 +}
 +
 +void Themes::initCustom(enum Theme base)
@@ -391,7 +295,7 @@
      setTheme(db.uiConfig.theme);
  
      // grey out bell until we got the ringtone (0 = silent)
-@@ -387,6 +389,275 @@
+@@ -387,6 +389,278 @@
      }
  
      lv_label_set_text(objects.meshtastic_label, "SHTF");
@@ -402,7 +306,7 @@
 +
 +static bool customColorsSaved = false; // true if a custom palette exists on flash
 +static const char *customColorsFile = "/prefs/uicolors.dat";
-+static const uint32_t customColorsMagic = 0x53485443; // "SHTC"
++static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
 +
 +static struct {
 +    lv_obj_t *panel;
@@ -432,14 +336,14 @@
 +        return;
 +
 +    uint32_t header[3]; // magic, base theme, number of colors
-+    size_t size = Themes::numColors() * sizeof(uint32_t);
++    std::vector<uint32_t> colors(Themes::numColors());
++    size_t size = colors.size() * sizeof(uint32_t);
 +    if (file.read((uint8_t *)header, sizeof(header)) == sizeof(header) && header[0] == customColorsMagic &&
-+        header[2] == Themes::numColors()) {
++        header[2] == Themes::numColors() && file.read((uint8_t *)colors.data(), size) == size) {
 +        Themes::initCustom(Themes::Theme(header[1]));
-+        if (file.read((uint8_t *)Themes::customColors(), size) == size)
-+            customColorsSaved = true;
-+        else
-+            Themes::initCustom(Themes::Theme(header[1]));
++        for (uint32_t i = 0; i < colors.size(); i++)
++            Themes::setCustomColor(i, colors[i]);
++        customColorsSaved = true;
 +    } else {
 +        ILOG_WARN("ignoring incompatible %s", customColorsFile);
 +    }
@@ -456,7 +360,10 @@
 +    }
 +    uint32_t header[3] = {customColorsMagic, Themes::getCustomBase(), Themes::numColors()};
 +    file.write((uint8_t *)header, sizeof(header));
-+    file.write((uint8_t *)Themes::customColors(), Themes::numColors() * sizeof(uint32_t));
++    for (uint32_t i = 0; i < Themes::numColors(); i++) {
++        uint32_t color = Themes::getCustomColor(i);
++        file.write((uint8_t *)&color, sizeof(color));
++    }
 +    file.close();
 +    customColorsSaved = true;
 +}
@@ -667,7 +574,7 @@
  }
  
  /**
-@@ -502,7 +773,7 @@
+@@ -502,7 +776,7 @@
  {
      if (activeButton) {
          lv_obj_set_style_border_width(activeButton, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -676,7 +583,7 @@
              lv_obj_set_style_bg_img_recolor_opa(activeButton, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
          lv_obj_set_style_bg_img_recolor(activeButton, colorGray, LV_PART_MAIN | LV_STATE_DEFAULT);
      }
-@@ -719,7 +990,7 @@
+@@ -719,7 +993,7 @@
      Themes::recolorText(objects.home_sd_card_label, cardDetected);
      Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
  
@@ -685,7 +592,7 @@
      lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
      lv_obj_set_style_bg_img_recolor_opa(objects.nodes_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
      lv_obj_set_style_bg_img_recolor_opa(objects.groups_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
-@@ -4100,6 +4371,14 @@
+@@ -4100,6 +4374,14 @@
          }
          case eTheme: {
              uint32_t value = lv_dropdown_get_selected(objects.settings_theme_dropdown);
