@@ -1,0 +1,16 @@
+--- a/src/libs/lodepng/lodepng.c
++++ b/src/libs/lodepng/lodepng.c
+@@ -5790,7 +5790,12 @@
+     lodepng_free(idat);
+ 
+     if(!state->error) {
+-        lv_draw_buf_t * decoded = lv_draw_buf_create_ex(image_cache_draw_buf_handlers, *w, *h, LV_COLOR_FORMAT_ARGB8888, 4 * *w);
++        /*The scanlines are unpacked in the PNG's own color format first, which needs more than 4 bytes
++         *per pixel for 16 bit RGB/RGBA images: make the buffer large enough for it*/
++        size_t raw_size = lodepng_get_raw_size(*w, *h, &state->info_png.color);
++        uint32_t stride = 4 * *w;
++        if(raw_size > (size_t)stride * *h) stride = (uint32_t)((raw_size + *h - 1) / *h);
++        lv_draw_buf_t * decoded = lv_draw_buf_create_ex(image_cache_draw_buf_handlers, *w, *h, LV_COLOR_FORMAT_ARGB8888, stride);
+         if(decoded) {
+             *out = (unsigned char*)decoded;
+             outsize = decoded->data_size;
