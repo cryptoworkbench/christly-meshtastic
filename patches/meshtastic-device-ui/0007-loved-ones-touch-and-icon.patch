@@ -1,0 +1,74 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -930,7 +930,7 @@
+ #elif defined(HAS_SDCARD)
+ using SdFileT = FsFile;
+ #endif
+-constexpr int32_t lovedOnesBarHeight = 36;
++constexpr int32_t lovedOnesBarHeight = 48;
+ constexpr size_t lovedOnesMaxPngFile = 2 * 1024 * 1024;
+ constexpr uint32_t lovedOnesMaxPngPixels = 1024 * 1024;
+ 
+@@ -996,7 +996,8 @@
+     if (dsc.data)
+         return &dsc;
+ 
+-    const uint16_t red = ((0xe8 >> 3) << 11) | ((0x3a >> 2) << 5) | (0x5a >> 3);
++    // white, so the theme can recolor it like the other home button images
++    const uint16_t white = 0xffff;
+     uint16_t *rgb = (uint16_t *)data;
+     uint8_t *alpha = data + size * size * 2;
+     for (int y = 0; y < size; y++) {
+@@ -1011,7 +1012,7 @@
+                     inside += (a * a * a - fx * fx * fy * fy * fy) <= 0;
+                 }
+             }
+-            rgb[y * size + x] = red;
++            rgb[y * size + x] = white;
+             alpha[y * size + x] = inside * 255 / 16;
+         }
+     }
+@@ -1194,7 +1195,7 @@
+     lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+     add_style_home_button_style(btn);
+     lv_obj_set_style_bg_image_src(btn, heartIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_image_recolor_opa(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    Themes::recolorButton(btn, true);
+     lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+     lv_obj_add_event_cb(btn, ui_event_loved_ones, LV_EVENT_CLICKED, NULL);
+@@ -1222,11 +1223,11 @@
+     static const char *buttonText[] = {"<", ">", "X"};
+     lv_obj_t **button[] = {&lovedOnes.prev, &lovedOnes.next, &lovedOnes.close};
+     lv_align_t align[] = {LV_ALIGN_BOTTOM_LEFT, LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_BOTTOM_RIGHT};
+-    int32_t offset[] = {0, -40, 0};
++    int32_t offset[] = {0, -56, 0};
+     for (int i = 0; i < 3; i++) {
+         lv_obj_t *btn = lv_btn_create(panel);
+         *button[i] = btn;
+-        lv_obj_set_size(btn, 36, 30);
++        lv_obj_set_size(btn, 50, 42);
+         lv_obj_align(btn, align[i], offset[i], 0);
+         lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
+@@ -1242,9 +1243,9 @@
+     lv_obj_set_size(lovedOnes.caption, LV_PCT(100), lv_font_get_line_height(lv_obj_get_style_text_font(panel, LV_PART_MAIN)));
+     lv_label_set_long_mode(lovedOnes.caption, LV_LABEL_LONG_DOT);
+     lv_obj_set_style_text_align(lovedOnes.caption, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_pad_left(lovedOnes.caption, 40, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_pad_right(lovedOnes.caption, 80, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_align(lovedOnes.caption, LV_ALIGN_BOTTOM_MID, 0, -6);
++    lv_obj_set_style_pad_left(lovedOnes.caption, 54, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_right(lovedOnes.caption, 110, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align(lovedOnes.caption, LV_ALIGN_BOTTOM_MID, 0, -12);
+ }
+ 
+ void TFTView_320x240::showLovedOnes(void)
+@@ -1677,6 +1678,7 @@
+     Themes::recolorText(objects.home_mqtt_label, db.module_config.mqtt.enabled);
+     Themes::recolorText(objects.home_sd_card_label, cardDetected);
+     Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
++    Themes::recolorButton(lovedOnes.button, true);
+ 
+     lv_opa_t opa = Themes::mainButtonImageRecolorOpa();
+     lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
