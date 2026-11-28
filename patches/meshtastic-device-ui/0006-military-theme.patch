@@ -1,0 +1,262 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -397,7 +397,8 @@
+ static const char *customColorsFile = "/prefs/uicolors.dat";
+ static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
+ static const char *savedThemesFile = "/prefs/uithemes.dat";
+-static const uint32_t savedThemesMagic = 0x33544853; // "SHT3"
++static const uint32_t savedThemesMagicV1 = 0x33544853; // "SHT3": stores active saved theme + 1
++static const uint32_t savedThemesMagic = 0x34544853;   // "SHT4": stores the theme choice
+ static const uint32_t maxSavedThemes = 10;
+ 
+ struct ThemePalette {
+@@ -406,8 +407,40 @@
+     std::vector<uint32_t> colors;
+ };
+ static ThemePalette customPalette;            // the editable "Custom" theme
+-static std::vector<ThemePalette> savedThemes; // listed after "Custom" in the theme dropdown
+-static int activeSavedTheme = -1;             // saved theme in use while the theme is eCustom
++static std::vector<ThemePalette> savedThemes; // listed between "Light" and "Custom" in the theme dropdown
++static const ThemePalette militaryPalette = {"Military", Themes::eDark, {0xff742e00, 0xff856630, 0xff801f03, 0xff58580c}};
++
++// theme in use; dark, light and custom equal their meshtastic_Theme value, saved theme i is eChoiceSaved + i
++enum ThemeChoice : uint32_t { eChoiceDark, eChoiceLight, eChoiceCustom, eChoiceMilitary, eChoiceSaved = 16 };
++static uint32_t themeChoice = eChoiceMilitary;
++
++// theme dropdown: Military, Dark, Light, saved themes, Custom
++static uint32_t choiceForIndex(uint32_t index)
++{
++    if (index == 0)
++        return eChoiceMilitary;
++    if (index <= 2)
++        return index - 1;
++    if (index - 3 < savedThemes.size())
++        return eChoiceSaved + index - 3;
++    return eChoiceCustom;
++}
++
++static uint32_t indexForChoice(uint32_t choice)
++{
++    if (choice == eChoiceMilitary)
++        return 0;
++    if (choice == eChoiceCustom)
++        return 3 + savedThemes.size();
++    if (choice >= eChoiceSaved)
++        return 3 + choice - eChoiceSaved;
++    return choice + 1;
++}
++
++static Themes::Theme themeForChoice(uint32_t choice)
++{
++    return choice < eChoiceCustom ? Themes::Theme(choice) : Themes::eCustom;
++}
+ 
+ static ThemePalette capturePalette(const char *name)
+ {
+@@ -426,6 +459,16 @@
+         Themes::setCustomColor(i, palette.colors[i]);
+ }
+ 
++static void applyThemeChoice(uint32_t choice)
++{
++    if (choice == eChoiceMilitary)
++        applyPalette(militaryPalette);
++    else if (choice == eChoiceCustom)
++        applyPalette(customPalette);
++    else if (choice >= eChoiceSaved)
++        applyPalette(savedThemes[choice - eChoiceSaved]);
++}
++
+ static struct {
+     lv_obj_t *panel;
+     lv_obj_t *slot;
+@@ -473,12 +516,12 @@
+     customPalette = capturePalette("");
+ }
+ 
+-static void readSavedThemes(File &file)
++static void readSavedThemes(File &file, uint32_t uiTheme)
+ {
+-
+-    uint32_t header[4]; // magic, number of themes, active theme + 1, number of colors
+-    bool valid = file.read((uint8_t *)header, sizeof(header)) == sizeof(header) && header[0] == savedThemesMagic &&
+-                 header[1] <= maxSavedThemes && header[2] <= header[1] && header[3] == Themes::numColors();
++    uint32_t header[4]; // magic, number of themes, theme choice, number of colors
++    bool valid = file.read((uint8_t *)header, sizeof(header)) == sizeof(header) &&
++                 (header[0] == savedThemesMagic || header[0] == savedThemesMagicV1) && header[1] <= maxSavedThemes &&
++                 header[3] == Themes::numColors();
+     for (uint32_t i = 0; valid && i < header[1]; i++) {
+         ThemePalette theme;
+         theme.colors.resize(header[3]);
+@@ -489,29 +532,50 @@
+         theme.name[sizeof(theme.name) - 1] = '\0';
+         savedThemes.push_back(theme);
+     }
+-    if (valid) {
+-        activeSavedTheme = int(header[2]) - 1;
+-    } else {
++    if (!valid) {
+         ILOG_WARN("ignoring incompatible %s", savedThemesFile);
+         savedThemes.clear();
++        return;
++    }
++
++    uint32_t choice = header[2];
++    if (header[0] == savedThemesMagicV1)
++        choice = (uiTheme == Themes::eCustom && header[2] > 0) ? eChoiceSaved + header[2] - 1 : uiTheme;
++
++    // saved copies of the military theme are replaced by the built-in one
++    for (uint32_t i = savedThemes.size(); i-- > 0;) {
++        if (savedThemes[i].base != militaryPalette.base || savedThemes[i].colors != militaryPalette.colors)
++            continue;
++        savedThemes.erase(savedThemes.begin() + i);
++        if (choice == eChoiceSaved + i)
++            choice = eChoiceMilitary;
++        else if (choice > eChoiceSaved + i)
++            choice--;
+     }
++    if (choice <= eChoiceMilitary || (choice >= eChoiceSaved && choice - eChoiceSaved < savedThemes.size()))
++        themeChoice = choice;
+ }
+ 
+ /**
+- * @brief Load the saved themes from flash, and use the active one if the theme is eCustom
++ * @brief Load the saved themes and the theme choice from flash (the military theme if there is none) and apply it
+  */
+ void TFTView_320x240::loadSavedThemes(void)
+ {
+     savedThemes.clear();
+-    activeSavedTheme = -1;
++    themeChoice = eChoiceMilitary;
+     File file = fileSystem.open(savedThemesFile, "r");
+     if (file) {
+-        readSavedThemes(file);
++        readSavedThemes(file, db.uiConfig.theme);
+         file.close();
+     }
+     updateThemeOptions();
+-    if (db.uiConfig.theme == Themes::eCustom && activeSavedTheme >= 0)
+-        applyPalette(savedThemes[activeSavedTheme]);
++    applyThemeChoice(themeChoice);
++
++    meshtastic_Theme theme = meshtastic_Theme(themeForChoice(themeChoice));
++    if (theme != db.uiConfig.theme) {
++        db.uiConfig.theme = theme;
++        controller->storeUIConfig(db.uiConfig);
++    }
+ }
+ 
+ void TFTView_320x240::saveSavedThemes(void)
+@@ -522,7 +586,7 @@
+         ILOG_ERROR("cannot write %s", savedThemesFile);
+         return;
+     }
+-    uint32_t header[4] = {savedThemesMagic, (uint32_t)savedThemes.size(), uint32_t(activeSavedTheme + 1), Themes::numColors()};
++    uint32_t header[4] = {savedThemesMagic, (uint32_t)savedThemes.size(), themeChoice, Themes::numColors()};
+     file.write((uint8_t *)header, sizeof(header));
+     for (auto &theme : savedThemes) {
+         file.write((uint8_t *)theme.name, sizeof(theme.name));
+@@ -534,20 +598,19 @@
+ 
+ void TFTView_320x240::updateThemeOptions(void)
+ {
+-    std::string themes = std::string(_("Dark\nLight")) + "\n" + _("Custom");
++    std::string themes = std::string(_("Military")) + "\n" + _("Dark\nLight");
+     for (auto &theme : savedThemes)
+         themes += std::string("\n") + theme.name;
++    themes += std::string("\n") + _("Custom");
+     lv_dropdown_set_options(objects.settings_theme_dropdown, themes.c_str());
+ }
+ 
+ /**
+- * @brief Theme dropdown index of the theme in use (saved themes follow "Custom")
++ * @brief Theme dropdown index of the theme in use
+  */
+ uint32_t TFTView_320x240::themeIndex(void)
+ {
+-    if (db.uiConfig.theme == Themes::eCustom && activeSavedTheme >= 0)
+-        return Themes::eCustom + 1 + activeSavedTheme;
+-    return db.uiConfig.theme;
++    return indexForChoice(themeChoice);
+ }
+ 
+ void TFTView_320x240::saveCustomColors(void)
+@@ -699,7 +762,7 @@
+     colorEditor.applyTimer = lv_timer_create(
+         [](lv_timer_t *timer) {
+             lv_timer_pause(timer);
+-            THIS->setTheme(Themes::eCustom);
++            THIS->setTheme(THIS->themeIndex());
+             lv_obj_report_style_change(NULL);
+         },
+         250, NULL);
+@@ -762,7 +825,7 @@
+         savedThemes.push_back(theme);
+         it = savedThemes.end() - 1;
+     }
+-    activeSavedTheme = it - savedThemes.begin();
++    themeChoice = eChoiceSaved + (it - savedThemes.begin());
+     saveSavedThemes();
+     updateThemeOptions();
+     lv_obj_add_flag(colorEditor.namePanel, LV_OBJ_FLAG_HIDDEN);
+@@ -4659,7 +4722,7 @@
+     lv_label_set_text(objects.basic_settings_theme_label, buf2);
+ 
+     // change theme and redraw UI
+-    Themes::set(Themes::Theme(std::min<uint32_t>(value, Themes::eCustom)));
++    Themes::set(themeForChoice(choiceForIndex(value)));
+     updateTheme();
+ }
+ 
+@@ -4995,37 +5058,29 @@
+             break;
+         }
+         case eTheme: {
+-            uint32_t value = lv_dropdown_get_selected(objects.settings_theme_dropdown);
+-            uint32_t current = THIS->themeIndex();
+-            if (value == Themes::eCustom && value != current) {
+-                if (customColorsSaved) {
+-                    applyPalette(customPalette);
+-                } else {
+-                    Themes::initCustom(Themes::get());
++            uint32_t choice = choiceForIndex(lv_dropdown_get_selected(objects.settings_theme_dropdown));
++            if (choice != themeChoice) {
++                if (choice == eChoiceCustom && !customColorsSaved) {
++                    // start the custom theme from the current one
++                    if (Themes::get() != Themes::eCustom)
++                        Themes::initCustom(Themes::get());
+                     THIS->saveCustomColors();
+                 }
+-            }
+-            if (value == Themes::eCustom) {
+-                // open after this handler has re-enabled the settings panels
+-                lv_async_call([](void *) { THIS->showColorEditor(); }, nullptr);
+-            }
+-            if (value > Themes::eCustom && value != current)
+-                applyPalette(savedThemes[value - Themes::eCustom - 1]);
+-
+-            int saved = value > Themes::eCustom ? int(value - Themes::eCustom - 1) : -1;
+-            if (saved != activeSavedTheme) {
+-                activeSavedTheme = saved;
++                applyThemeChoice(choice);
++                themeChoice = choice;
+                 THIS->saveSavedThemes();
+-            }
+-            if (value != current) {
+-                THIS->setTheme(value);
+-                meshtastic_Theme theme = meshtastic_Theme(std::min<uint32_t>(value, Themes::eCustom));
++                THIS->setTheme(THIS->themeIndex());
++                meshtastic_Theme theme = meshtastic_Theme(themeForChoice(choice));
+                 if (theme != THIS->db.uiConfig.theme) {
+                     THIS->db.uiConfig.theme = theme;
+                     THIS->controller->storeUIConfig(THIS->db.uiConfig);
+                 }
+                 lv_obj_set_style_bg_img_recolor(objects.settings_button, colorMesh, LV_PART_MAIN | LV_STATE_DEFAULT);
+             }
++            if (choice == eChoiceCustom) {
++                // open after this handler has re-enabled the settings panels
++                lv_async_call([](void *) { THIS->showColorEditor(); }, nullptr);
++            }
+ 
+             lv_obj_add_flag(objects.settings_theme_panel, LV_OBJ_FLAG_HIDDEN);
+             lv_group_focus_obj(objects.basic_settings_theme_button);
