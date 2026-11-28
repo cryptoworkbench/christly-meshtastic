@@ -1,0 +1,436 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -323,6 +323,12 @@
+     // custom theme color editor
+     void loadCustomColors(void);
+     void saveCustomColors(void);
++    void loadSavedThemes(void);
++    void saveSavedThemes(void);
++    void updateThemeOptions(void);
++    uint32_t themeIndex(void);
++    void showSaveThemePrompt(void);
++    void saveTheme(void);
+     void createColorEditor(void);
+     void showColorEditor(void);
+     void closeColorEditor(bool save);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -238,7 +238,8 @@
+ 
+     // set theme
+     loadCustomColors();
+-    setTheme(db.uiConfig.theme);
++    loadSavedThemes();
++    setTheme(themeIndex());
+ 
+     // grey out bell until we got the ringtone (0 = silent)
+     Themes::recolorButton(objects.home_bell_button, false);
+@@ -390,14 +391,40 @@
+     }
+ 
+     lv_label_set_text(objects.meshtastic_label, "SHTF");
+-
+-    std::string themes = std::string(_("Dark\nLight")) + "\n" + _("Custom");
+-    lv_dropdown_set_options(objects.settings_theme_dropdown, themes.c_str());
+ }
+ 
+ static bool customColorsSaved = false; // true if a custom palette exists on flash
+ static const char *customColorsFile = "/prefs/uicolors.dat";
+ static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
++static const char *savedThemesFile = "/prefs/uithemes.dat";
++static const uint32_t savedThemesMagic = 0x33544853; // "SHT3"
++static const uint32_t maxSavedThemes = 10;
++
++struct ThemePalette {
++    char name[16];
++    uint32_t base;
++    std::vector<uint32_t> colors;
++};
++static ThemePalette customPalette;            // the editable "Custom" theme
++static std::vector<ThemePalette> savedThemes; // listed after "Custom" in the theme dropdown
++static int activeSavedTheme = -1;             // saved theme in use while the theme is eCustom
++
++static ThemePalette capturePalette(const char *name)
++{
++    ThemePalette palette = {};
++    lv_snprintf(palette.name, sizeof(palette.name), "%s", name);
++    palette.base = Themes::getCustomBase();
++    for (uint32_t i = 0; i < Themes::numColors(); i++)
++        palette.colors.push_back(Themes::getCustomColor(i));
++    return palette;
++}
++
++static void applyPalette(const ThemePalette &palette)
++{
++    Themes::initCustom(Themes::Theme(palette.base));
++    for (uint32_t i = 0; i < palette.colors.size(); i++)
++        Themes::setCustomColor(i, palette.colors[i]);
++}
+ 
+ static struct {
+     lv_obj_t *panel;
+@@ -406,14 +433,18 @@
+     lv_obj_t *value[3];
+     lv_obj_t *swatch;
+     lv_obj_t *hex;
++    lv_obj_t *saveAs;
+     lv_obj_t *reset;
+     lv_obj_t *cancel;
+     lv_obj_t *ok;
++    lv_obj_t *namePanel;
++    lv_obj_t *nameLabel;
++    lv_obj_t *name;
++    lv_obj_t *nameCancel;
++    lv_obj_t *nameSave;
+     lv_timer_t *applyTimer;
+-    std::vector<uint32_t> slots;  // dropdown index -> theme color index
+-    std::vector<uint32_t> backup; // palette when the editor was opened
+-    Themes::Theme backupBase;
+-    bool updating; // ignore value changes caused by updateColorEditor()
++    std::vector<uint32_t> slots; // dropdown index -> theme color index
++    bool updating;               // ignore value changes caused by updateColorEditor()
+ } colorEditor;
+ 
+ /**
+@@ -439,6 +470,84 @@
+         ILOG_WARN("ignoring incompatible %s", customColorsFile);
+     }
+     file.close();
++    customPalette = capturePalette("");
++}
++
++static void readSavedThemes(File &file)
++{
++
++    uint32_t header[4]; // magic, number of themes, active theme + 1, number of colors
++    bool valid = file.read((uint8_t *)header, sizeof(header)) == sizeof(header) && header[0] == savedThemesMagic &&
++                 header[1] <= maxSavedThemes && header[2] <= header[1] && header[3] == Themes::numColors();
++    for (uint32_t i = 0; valid && i < header[1]; i++) {
++        ThemePalette theme;
++        theme.colors.resize(header[3]);
++        size_t size = theme.colors.size() * sizeof(uint32_t);
++        valid = file.read((uint8_t *)theme.name, sizeof(theme.name)) == sizeof(theme.name) &&
++                file.read((uint8_t *)&theme.base, sizeof(theme.base)) == sizeof(theme.base) &&
++                theme.base < Themes::eCustom && file.read((uint8_t *)theme.colors.data(), size) == size;
++        theme.name[sizeof(theme.name) - 1] = '\0';
++        savedThemes.push_back(theme);
++    }
++    if (valid) {
++        activeSavedTheme = int(header[2]) - 1;
++    } else {
++        ILOG_WARN("ignoring incompatible %s", savedThemesFile);
++        savedThemes.clear();
++    }
++}
++
++/**
++ * @brief Load the saved themes from flash, and use the active one if the theme is eCustom
++ */
++void TFTView_320x240::loadSavedThemes(void)
++{
++    savedThemes.clear();
++    activeSavedTheme = -1;
++    File file = fileSystem.open(savedThemesFile, "r");
++    if (file) {
++        readSavedThemes(file);
++        file.close();
++    }
++    updateThemeOptions();
++    if (db.uiConfig.theme == Themes::eCustom && activeSavedTheme >= 0)
++        applyPalette(savedThemes[activeSavedTheme]);
++}
++
++void TFTView_320x240::saveSavedThemes(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(savedThemesFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", savedThemesFile);
++        return;
++    }
++    uint32_t header[4] = {savedThemesMagic, (uint32_t)savedThemes.size(), uint32_t(activeSavedTheme + 1), Themes::numColors()};
++    file.write((uint8_t *)header, sizeof(header));
++    for (auto &theme : savedThemes) {
++        file.write((uint8_t *)theme.name, sizeof(theme.name));
++        file.write((uint8_t *)&theme.base, sizeof(theme.base));
++        file.write((uint8_t *)theme.colors.data(), theme.colors.size() * sizeof(uint32_t));
++    }
++    file.close();
++}
++
++void TFTView_320x240::updateThemeOptions(void)
++{
++    std::string themes = std::string(_("Dark\nLight")) + "\n" + _("Custom");
++    for (auto &theme : savedThemes)
++        themes += std::string("\n") + theme.name;
++    lv_dropdown_set_options(objects.settings_theme_dropdown, themes.c_str());
++}
++
++/**
++ * @brief Theme dropdown index of the theme in use (saved themes follow "Custom")
++ */
++uint32_t TFTView_320x240::themeIndex(void)
++{
++    if (db.uiConfig.theme == Themes::eCustom && activeSavedTheme >= 0)
++        return Themes::eCustom + 1 + activeSavedTheme;
++    return db.uiConfig.theme;
+ }
+ 
+ void TFTView_320x240::saveCustomColors(void)
+@@ -457,11 +566,12 @@
+     }
+     file.close();
+     customColorsSaved = true;
++    customPalette = capturePalette("");
+ }
+ 
+ /**
+  * @brief Create the custom theme color editor: color slot selection, RGB sliders,
+- *        color preview, hex input and Reset/Cancel/OK buttons
++ *        color preview, hex input, Save as/Reset/Cancel/OK buttons and the "Save as" name prompt
+  */
+ void TFTView_320x240::createColorEditor(void)
+ {
+@@ -520,7 +630,7 @@
+     colorEditor.swatch = swatch;
+     lv_obj_remove_style_all(swatch);
+     lv_obj_set_pos(swatch, 0, 112);
+-    lv_obj_set_size(swatch, 60, 30);
++    lv_obj_set_size(swatch, 40, 30);
+     lv_obj_set_style_bg_opa(swatch, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_border_width(swatch, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_border_color(swatch, lv_color_hex(0xff808080), LV_PART_MAIN | LV_STATE_DEFAULT);
+@@ -528,34 +638,62 @@
+ 
+     lv_obj_t *hexLabel = lv_label_create(panel);
+     lv_label_set_text(hexLabel, "#");
+-    lv_obj_set_pos(hexLabel, 76, 118);
++    lv_obj_set_pos(hexLabel, 48, 118);
+ 
+     lv_obj_t *hex = lv_textarea_create(panel);
+     colorEditor.hex = hex;
+     lv_textarea_set_one_line(hex, true);
+     lv_textarea_set_max_length(hex, 6);
+     lv_textarea_set_accepted_chars(hex, "0123456789abcdefABCDEF");
+-    lv_obj_set_pos(hex, 90, 112);
+-    lv_obj_set_size(hex, 100, 30);
++    lv_obj_set_pos(hex, 60, 112);
++    lv_obj_set_size(hex, 88, 30);
+     lv_obj_set_style_pad_ver(hex, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_add_event_cb(hex, ui_event_color_editor, LV_EVENT_VALUE_CHANGED, NULL);
+ 
+-    static const char *buttonText[] = {"Reset", "Cancel", "OK"};
+-    lv_obj_t **button[] = {&colorEditor.reset, &colorEditor.cancel, &colorEditor.ok};
+-    for (int i = 0; i < 3; i++) {
+-        lv_obj_t *btn = lv_btn_create(panel);
+-        *button[i] = btn;
+-        lv_obj_set_pos(btn, i * 78, 152);
+-        lv_obj_set_size(btn, 70, 30);
++    auto button = [](lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w) {
++        lv_obj_t *btn = lv_btn_create(parent);
++        lv_obj_set_pos(btn, x, y);
++        lv_obj_set_size(btn, w, 30);
+         lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_t *label = lv_label_create(btn);
+-        lv_label_set_text(label, _(buttonText[i]));
++        lv_label_set_text(label, text);
+         lv_obj_center(label);
+         lv_obj_add_event_cb(btn, ui_event_color_editor, LV_EVENT_CLICKED, NULL);
+-    }
++        return btn;
++    };
++    colorEditor.saveAs = button(panel, _("Save as"), 156, 112, 74);
++    colorEditor.reset = button(panel, _("Reset"), 0, 152, 70);
++    colorEditor.cancel = button(panel, _("Cancel"), 78, 152, 70);
++    colorEditor.ok = button(panel, _("OK"), 156, 152, 70);
++
++    // "Save as" name prompt, covering the editor
++    lv_obj_t *namePanel = lv_obj_create(panel);
++    colorEditor.namePanel = namePanel;
++    lv_obj_remove_style_all(namePanel);
++    lv_obj_set_size(namePanel, LV_PCT(100), LV_PCT(100));
++    add_style_settings_panel_style(namePanel);
++    lv_obj_set_style_border_width(namePanel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(namePanel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(namePanel, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_flag(namePanel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(namePanel, LV_OBJ_FLAG_SCROLLABLE);
++
++    colorEditor.nameLabel = lv_label_create(namePanel);
++    lv_obj_set_pos(colorEditor.nameLabel, 0, 30);
++
++    lv_obj_t *name = lv_textarea_create(namePanel);
++    colorEditor.name = name;
++    lv_textarea_set_one_line(name, true);
++    lv_textarea_set_max_length(name, sizeof(ThemePalette::name) - 1);
++    lv_obj_set_pos(name, 0, 60);
++    lv_obj_set_size(name, LV_PCT(100), 34);
++    lv_obj_set_style_pad_ver(name, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    colorEditor.nameCancel = button(namePanel, _("Cancel"), 78, 152, 70);
++    colorEditor.nameSave = button(namePanel, _("Save"), 156, 152, 70);
+ 
+     // apply edited colors to the whole UI shortly after the last change
+     colorEditor.applyTimer = lv_timer_create(
+@@ -573,11 +711,10 @@
+     if (!colorEditor.panel)
+         createColorEditor();
+ 
+-    colorEditor.backup.assign(Themes::customColors(), Themes::customColors() + Themes::numColors());
+-    colorEditor.backupBase = Themes::getCustomBase();
+     uint32_t slot = lv_dropdown_get_selected(colorEditor.slot);
+     updateColorEditor(Themes::getCustomColor(colorEditor.slots[slot]), nullptr);
+ 
++    lv_obj_add_flag(colorEditor.namePanel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_clear_flag(colorEditor.panel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_foreground(colorEditor.panel);
+     lv_group_focus_obj(colorEditor.slot);
+@@ -586,16 +723,60 @@
+     activeSettings = eTheme;
+ }
+ 
++void TFTView_320x240::showSaveThemePrompt(void)
++{
++    char name[sizeof(ThemePalette::name)];
++    for (uint32_t n = savedThemes.size() + 1;; n++) {
++        lv_snprintf(name, sizeof(name), "Theme %u", (unsigned int)n);
++        if (std::none_of(savedThemes.begin(), savedThemes.end(),
++                         [&](const ThemePalette &theme) { return strcmp(theme.name, name) == 0; }))
++            break;
++    }
++    lv_label_set_text(colorEditor.nameLabel, _("Save theme as:"));
++    lv_textarea_set_text(colorEditor.name, name);
++    lv_obj_clear_flag(colorEditor.namePanel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(colorEditor.name);
++}
++
++/**
++ * @brief Store the edited colors as Custom theme and as a new (or same named) saved theme, and use the latter
++ */
++void TFTView_320x240::saveTheme(void)
++{
++    std::string name = lv_textarea_get_text(colorEditor.name);
++    name.erase(0, name.find_first_not_of(' '));
++    name.erase(name.find_last_not_of(' ') + 1);
++    if (name.empty())
++        return;
++
++    auto it = std::find_if(savedThemes.begin(), savedThemes.end(),
++                           [&](const ThemePalette &theme) { return name == theme.name; });
++    if (it == savedThemes.end() && savedThemes.size() >= maxSavedThemes) {
++        lv_label_set_text_fmt(colorEditor.nameLabel, _("Max. %d saved themes"), (int)maxSavedThemes);
++        return;
++    }
++    ThemePalette theme = capturePalette(name.c_str());
++    if (it != savedThemes.end()) {
++        *it = theme;
++    } else {
++        savedThemes.push_back(theme);
++        it = savedThemes.end() - 1;
++    }
++    activeSavedTheme = it - savedThemes.begin();
++    saveSavedThemes();
++    updateThemeOptions();
++    lv_obj_add_flag(colorEditor.namePanel, LV_OBJ_FLAG_HIDDEN);
++    closeColorEditor(true);
++}
++
+ void TFTView_320x240::closeColorEditor(bool save)
+ {
+     lv_timer_pause(colorEditor.applyTimer);
+-    if (save) {
++    if (save)
+         saveCustomColors();
+-    } else {
+-        std::copy(colorEditor.backup.begin(), colorEditor.backup.end(), Themes::customColors());
+-        Themes::setCustomBase(colorEditor.backupBase);
+-    }
+-    setTheme(Themes::eCustom);
++    else
++        applyPalette(customPalette);
++    setTheme(themeIndex());
+     lv_obj_report_style_change(NULL);
+ 
+     lv_obj_add_flag(colorEditor.panel, LV_OBJ_FLAG_HIDDEN);
+@@ -641,6 +822,19 @@
+         THIS->closeColorEditor(target == colorEditor.ok);
+         return;
+     }
++    if (target == colorEditor.saveAs) {
++        THIS->showSaveThemePrompt();
++        return;
++    }
++    if (target == colorEditor.nameSave) {
++        THIS->saveTheme();
++        return;
++    }
++    if (target == colorEditor.nameCancel) {
++        lv_obj_add_flag(colorEditor.namePanel, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(colorEditor.saveAs);
++        return;
++    }
+ 
+     uint32_t color;
+     if (target == colorEditor.reset) {
+@@ -2595,7 +2789,7 @@
+ {
+     lv_event_code_t event_code = lv_event_get_code(e);
+     if (event_code == LV_EVENT_CLICKED && THIS->activeSettings == eNone) {
+-        lv_dropdown_set_selected(objects.settings_theme_dropdown, THIS->db.uiConfig.theme);
++        lv_dropdown_set_selected(objects.settings_theme_dropdown, THIS->themeIndex());
+         lv_obj_clear_flag(objects.settings_theme_panel, LV_OBJ_FLAG_HIDDEN);
+         lv_group_focus_obj(objects.settings_theme_dropdown);
+         THIS->disablePanel(objects.controller_panel);
+@@ -4465,7 +4659,7 @@
+     lv_label_set_text(objects.basic_settings_theme_label, buf2);
+ 
+     // change theme and redraw UI
+-    Themes::set(Themes::Theme(value));
++    Themes::set(Themes::Theme(std::min<uint32_t>(value, Themes::eCustom)));
+     updateTheme();
+ }
+ 
+@@ -4802,18 +4996,34 @@
+         }
+         case eTheme: {
+             uint32_t value = lv_dropdown_get_selected(objects.settings_theme_dropdown);
+-            if (value == Themes::eCustom && value != THIS->db.uiConfig.theme && !customColorsSaved) {
+-                Themes::initCustom(Themes::get());
+-                THIS->saveCustomColors();
++            uint32_t current = THIS->themeIndex();
++            if (value == Themes::eCustom && value != current) {
++                if (customColorsSaved) {
++                    applyPalette(customPalette);
++                } else {
++                    Themes::initCustom(Themes::get());
++                    THIS->saveCustomColors();
++                }
+             }
+             if (value == Themes::eCustom) {
+                 // open after this handler has re-enabled the settings panels
+                 lv_async_call([](void *) { THIS->showColorEditor(); }, nullptr);
+             }
+-            if (value != THIS->db.uiConfig.theme) {
++            if (value > Themes::eCustom && value != current)
++                applyPalette(savedThemes[value - Themes::eCustom - 1]);
++
++            int saved = value > Themes::eCustom ? int(value - Themes::eCustom - 1) : -1;
++            if (saved != activeSavedTheme) {
++                activeSavedTheme = saved;
++                THIS->saveSavedThemes();
++            }
++            if (value != current) {
+                 THIS->setTheme(value);
+-                THIS->db.uiConfig.theme = meshtastic_Theme(value);
+-                THIS->controller->storeUIConfig(THIS->db.uiConfig);
++                meshtastic_Theme theme = meshtastic_Theme(std::min<uint32_t>(value, Themes::eCustom));
++                if (theme != THIS->db.uiConfig.theme) {
++                    THIS->db.uiConfig.theme = theme;
++                    THIS->controller->storeUIConfig(THIS->db.uiConfig);
++                }
+                 lv_obj_set_style_bg_img_recolor(objects.settings_button, colorMesh, LV_PART_MAIN | LV_STATE_DEFAULT);
+             }
+ 
