@@ -28,6 +28,10 @@ def readProps(prefsLoc):
             subprocess.check_output(["git", "diff", "HEAD"]).decode("utf-8").strip()
         )
         suffix = sha
+        # A pinned suffix keeps the version (and thus the build flags) stable across commits,
+        # so local rebuilds don't recompile everything
+        if "suffix" in version:
+            suffix = sha = version["suffix"]
         # if isDirty:
         #     # short for 'dirty', we want to keep our verstrings source for protobuf reasons
         #     suffix = sha + "-d"
