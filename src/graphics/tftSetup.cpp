@@ -8,6 +8,9 @@
 #include "comms/PacketServer.h"
 #include "graphics/DeviceScreen.h"
 #include "graphics/driver/DisplayDriverConfig.h"
+#ifdef VIEW_320x240
+#include "generated/ui_320x240/screens.h"
+#endif
 
 #ifdef ARCH_PORTDUINO
 #include "PortduinoGlue.h"
@@ -27,6 +30,20 @@ CallbackObserver<DeviceScreen, void *> tftSleepObserver =
 CallbackObserver<DeviceScreen, esp_sleep_wakeup_cause_t> endSleepObserver =
     CallbackObserver<DeviceScreen, esp_sleep_wakeup_cause_t>(deviceScreen, &DeviceScreen::wakeUp);
 #endif
+
+// Replace the stock boot screen texts (URL and firmware version) with our own title and subtitle
+static void customizeBootScreen(void)
+{
+#ifdef VIEW_320x240
+    lv_label_set_text(objects.meshtastic_url, "SHTF");
+    lv_obj_set_y(objects.meshtastic_url, -55); // leave room for a wrapped subtitle below
+
+    lv_label_set_long_mode(objects.firmware_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(objects.firmware_label, LV_PCT(95));
+    lv_obj_set_style_text_align(objects.firmware_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
+    lv_label_set_text(objects.firmware_label, "Trust in your lord and saviour: Jezus Christ");
+#endif
+}
 
 void tft_task_handler(void *param = nullptr)
 {
@@ -128,6 +145,7 @@ void tftSetup(void)
 #endif
 
     if (deviceScreen) {
+        customizeBootScreen();
 #ifdef ARCH_ESP32
         tftSleepObserver.observe(&notifyLightSleep);
         endSleepObserver.observe(&notifyLightSleepEnd);
