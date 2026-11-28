@@ -1,0 +1,473 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -225,6 +225,13 @@
+     void showLockScreen(void);
+     void leaveLockScreen(void);
+     static void pinKeyPressed(char key);
++    void loadLockConfig(void);
++    bool saveLockConfig(const char *pin, bool lockMessages);
++    void updateLockLabel(void);
++    void createPinKeypads(void);
++    void showPinKeyboard(void);
++    static void ui_event_pin_keyboard(lv_event_t *e);
++    static void ui_event_lock_cancel_button(lv_event_t *e);
+     void setInputGroup(void);
+     void setInputButtonLabel(void);
+     void updateGroupChannel(uint8_t chId);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -255,11 +255,9 @@
+     // set timeout
+     THIS->setTimeout(db.uiConfig.screen_timeout);
+ 
+-    // set screen/settings lock
+-    char buf[40];
+-    lv_snprintf(buf, 40, _("Lock: %s/%s"), db.uiConfig.screen_lock ? _("on") : _("off"),
+-                db.uiConfig.settings_lock ? _("on") : _("off"));
+-    lv_label_set_text(objects.basic_settings_screen_lock_label, buf);
++    // set screen/settings/messages lock
++    loadLockConfig();
++    updateLockLabel();
+     if (firstSetup && db.uiConfig.screen_lock) {
+         // require the PIN after boot too, not only after the screen went off
+         screenLocked = true;
+@@ -1367,6 +1365,7 @@
+     apply_hotfix();
+     apply_custom_layout();
+     createLovedOnesButton();
++    createPinKeypads();
+ 
+     activeMsgContainer = objects.messages_container;
+     // setup the two channel label panels with arrays that allow indexing
+@@ -1465,8 +1464,36 @@
+  * @param p main panel to set active
+  * @param tp top panel to set active
+  */
++static const uint32_t maxPinLength = 16;
++static const char *lockConfigFile = "/prefs/uilock.dat";
++static char lockPin[maxPinLength + 1];
++static bool messagesLock = false;
++static char pinEntered[maxPinLength + 1];
++static const uint32_t lockKeypadOkButton = 11;
++static lv_obj_t *lockCancelButton = nullptr;
++static lv_obj_t *pinKeyboard = nullptr;
++static lv_obj_t *messagesLockSwitch = nullptr;
++
++// panel to open once the messages lock is unlocked
++static struct {
++    lv_obj_t *button, *panel, *topPanel;
++} pendingMessages = {};
++static bool messagesUnlocking = false;
++
++static bool isMessagesPanel(lv_obj_t *panel)
++{
++    return panel && (panel == objects.chats_panel || panel == objects.messages_panel);
++}
++
+ void TFTView_320x240::ui_set_active(lv_obj_t *b, lv_obj_t *p, lv_obj_t *tp)
+ {
++    // messages lock: ask for the PIN whenever messages are opened from another panel
++    if (messagesLock && !messagesUnlocking && isMessagesPanel(p) && !isMessagesPanel(activePanel)) {
++        pendingMessages = {b, p, tp};
++        showLockScreen();
++        return;
++    }
++
+     if (activeButton) {
+         lv_obj_set_style_border_width(activeButton, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+         if (Themes::mainButtonImageRecolorOpa() == 0)
+@@ -1528,8 +1555,166 @@
+     }
+ }
+ 
+-static const char *pinDigits[7] = {"o o o o o o", "* o o o o o", "* * o o o o", "* * * o o o",
+-                                   "* * * * o o", "* * * * * o", "* * * * * *"};
++
++static void showPinDigits(uint32_t count)
++{
++    char buf[2 * maxPinLength + 1];
++    for (uint32_t i = 0; i < count; i++) {
++        buf[2 * i] = '*';
++        buf[2 * i + 1] = ' ';
++    }
++    buf[count ? 2 * count - 1 : 0] = '\0';
++    lv_label_set_text(objects.lock_screen_digits_label, count ? buf : _("enter PIN"));
++}
++
++/**
++ * @brief the PIN (any length, leading zeros allowed) and the messages lock don't fit the UI config
++ *        protobuf, so they are kept in their own file: "<PIN>\n<messages lock 0/1>\n"
++ */
++void TFTView_320x240::loadLockConfig(void)
++{
++    lockPin[0] = '\0';
++    messagesLock = false;
++    File file = fileSystem.open(lockConfigFile, "r");
++    if (file) {
++        char buf[maxPinLength + 8] = {};
++        file.read((uint8_t *)buf, sizeof(buf) - 1);
++        file.close();
++        size_t len = strspn(buf, "0123456789");
++        if (len <= maxPinLength && buf[len] == '\n') {
++            memcpy(lockPin, buf, len);
++            lockPin[len] = '\0';
++            messagesLock = buf[len + 1] == '1';
++        } else {
++            ILOG_WARN("ignoring invalid %s", lockConfigFile);
++        }
++    } else if (db.uiConfig.pin_code) {
++        lv_snprintf(lockPin, sizeof(lockPin), "%06d", db.uiConfig.pin_code); // set by older firmware
++    }
++}
++
++bool TFTView_320x240::saveLockConfig(const char *pin, bool lockMessages)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(lockConfigFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", lockConfigFile);
++        return false;
++    }
++    char buf[maxPinLength + 8];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%s\n%c\n", pin, lockMessages ? '1' : '0');
++    bool ok = file.write((const uint8_t *)buf, len) == len;
++    file.close();
++    if (ok) {
++        lv_snprintf(lockPin, sizeof(lockPin), "%s", pin);
++        messagesLock = lockMessages;
++    }
++    return ok;
++}
++
++void TFTView_320x240::updateLockLabel(void)
++{
++    char buf[48];
++    lv_snprintf(buf, sizeof(buf), _("Lock: %s/%s/%s"), db.uiConfig.screen_lock ? _("on") : _("off"),
++                db.uiConfig.settings_lock ? _("on") : _("off"), messagesLock ? _("on") : _("off"));
++    lv_label_set_text(objects.basic_settings_screen_lock_label, buf);
++}
++
++/**
++ * @brief lock screen keypad with an OK key (the PIN length is not fixed), a cancel button for the
++ *        settings lock, and a digits-only keyboard for the PIN field in the lock settings
++ */
++void TFTView_320x240::createPinKeypads(void)
++{
++    static const char *lockKeypadMap[] = {"1", "2", "3", "\n", "4", "5", "6", "\n", "7", "8", "9", "\n", "Del", "0", "OK", ""};
++    lv_buttonmatrix_set_map(objects.screen_lock_button_matrix, lockKeypadMap);
++
++    lockCancelButton = lv_button_create(objects.lock_screen);
++    lv_obj_set_size(lockCancelButton, 40, 40);
++    lv_obj_align(lockCancelButton, LV_ALIGN_TOP_RIGHT, -6, 6);
++    lv_obj_set_style_radius(lockCancelButton, 20, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(lockCancelButton, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(lockCancelButton, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(lockCancelButton, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *cancelLabel = lv_label_create(lockCancelButton);
++    lv_label_set_text(cancelLabel, "X");
++    lv_obj_center(cancelLabel);
++    lv_obj_add_event_cb(lockCancelButton, ui_event_lock_cancel_button, LV_EVENT_CLICKED, NULL);
++
++    lv_textarea_set_max_length(objects.settings_screen_lock_password_textarea, maxPinLength);
++    lv_textarea_set_placeholder_text(objects.settings_screen_lock_password_textarea, "PIN");
++
++    // add a "Messages Lock" row below "Settings Lock" and move the PIN row down
++    lv_obj_t *panel = objects.settings_screen_lock_panel;
++    lv_obj_set_y(panel, 26);
++    lv_obj_set_height(panel, lv_obj_get_height(panel) + 35);
++    for (uint32_t i = 0; i < lv_obj_get_child_count(panel); i++) {
++        lv_obj_t *child = lv_obj_get_child(panel, i);
++        int32_t y = lv_obj_get_style_y(child, LV_PART_MAIN);
++        if (lv_obj_get_style_align(child, LV_PART_MAIN) != LV_ALIGN_BOTTOM_MID && y >= 70)
++            lv_obj_set_y(child, y + 35);
++    }
++    lv_obj_t *label = lv_label_create(panel);
++    lv_label_set_text(label, _("Messages Lock"));
++    lv_obj_set_pos(label, 0, 73);
++    messagesLockSwitch = lv_switch_create(panel);
++    lv_obj_set_size(messagesLockSwitch, 50, 25);
++    lv_obj_align(messagesLockSwitch, LV_ALIGN_TOP_RIGHT, 5, 70);
++    lv_obj_set_style_bg_color(messagesLockSwitch, lv_color_hex(0xffb4b4b4), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(messagesLockSwitch, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(messagesLockSwitch, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(messagesLockSwitch, lv_color_hex(0xffffffff), LV_PART_KNOB | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(messagesLockSwitch, lv_color_hex(0xff67ea94), LV_PART_INDICATOR | LV_STATE_CHECKED);
++    lv_obj_set_style_bg_color(messagesLockSwitch, lv_color_hex(0xff67ea94), LV_PART_INDICATOR | LV_STATE_PRESSED);
++
++    static const char *pinKeyboardMap[] = {"1", "2", "3", LV_SYMBOL_BACKSPACE, "\n", "4", "5", "6", LV_SYMBOL_OK, "\n",
++                                           "7", "8", "9", "0",                 ""};
++    constexpr auto k = (lv_buttonmatrix_ctrl_t)1, ok = (lv_buttonmatrix_ctrl_t)(LV_KEYBOARD_CTRL_BUTTON_FLAGS | 1);
++    static const lv_buttonmatrix_ctrl_t pinKeyboardCtrl[] = {k, k, k, k, k, k, k, ok, k, k, k, k};
++    pinKeyboard = lv_keyboard_create(objects.main_screen);
++    lv_keyboard_set_map(pinKeyboard, LV_KEYBOARD_MODE_USER_1, pinKeyboardMap, pinKeyboardCtrl);
++    lv_keyboard_set_mode(pinKeyboard, LV_KEYBOARD_MODE_USER_1);
++    lv_keyboard_set_popovers(pinKeyboard, false);
++    lv_obj_set_size(pinKeyboard, LV_PCT(70), LV_PCT(45));
++    lv_obj_set_style_bg_color(pinKeyboard, lv_obj_get_style_bg_color(objects.keyboard, LV_PART_MAIN), LV_PART_MAIN);
++    lv_obj_set_style_text_color(pinKeyboard, lv_obj_get_style_text_color(objects.keyboard, LV_PART_MAIN), LV_PART_MAIN);
++    lv_obj_set_style_text_font(pinKeyboard, lv_obj_get_style_text_font(objects.keyboard, LV_PART_MAIN), LV_PART_MAIN);
++    lv_obj_add_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(pinKeyboard, ui_event_pin_keyboard, LV_EVENT_READY, NULL);
++}
++
++void TFTView_320x240::showPinKeyboard(void)
++{
++    lv_obj_t *textArea = objects.settings_screen_lock_password_textarea;
++    if (!lv_obj_has_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN)) {
++        lv_obj_add_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
++        return;
++    }
++    lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_update_layout(pinKeyboard);
++
++    // above the PIN field if there's room, otherwise below it
++    lv_area_t text_coords;
++    lv_obj_get_coords(textArea, &text_coords);
++    int32_t kb_h = lv_obj_get_height(pinKeyboard);
++    int32_t y = text_coords.y1 - kb_h - 2 >= 0 ? text_coords.y1 - kb_h - 2 : text_coords.y2 + 3;
++    lv_obj_align(pinKeyboard, LV_ALIGN_TOP_MID, 0, y);
++    lv_obj_move_foreground(pinKeyboard);
++
++    lv_keyboard_set_textarea(pinKeyboard, textArea);
++    lv_group_focus_obj(textArea);
++}
++
++void TFTView_320x240::ui_event_pin_keyboard(lv_event_t *e)
++{
++    lv_obj_add_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
++}
++
++void TFTView_320x240::ui_event_lock_cancel_button(lv_event_t *e)
++{
++    pinKeyPressed('X');
++}
+ 
+ /**
+  * @brief show the PIN screen with an empty PIN; the keypad takes the keyboard focus so that
+@@ -1538,7 +1723,18 @@
+ void TFTView_320x240::showLockScreen(void)
+ {
+     pinKeys = 0;
+-    lv_label_set_text(objects.lock_screen_digits_label, pinDigits[0]);
++    showPinDigits(0);
++    // cancel only makes sense for the settings lock; the screen lock has to be unlocked
++    if (screenLocked) {
++        lv_obj_add_flag(lockCancelButton, LV_OBJ_FLAG_HIDDEN);
++    } else {
++        lv_color_t color = lv_obj_get_style_border_color(objects.screen_lock_button_matrix, LV_PART_ITEMS);
++        lv_obj_set_style_border_color(lockCancelButton, color, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(lockCancelButton, color, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_font(lockCancelButton, lv_obj_get_style_text_font(objects.screen_lock_button_matrix, LV_PART_ITEMS),
++                                   LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_remove_flag(lockCancelButton, LV_OBJ_FLAG_HIDDEN);
++    }
+     lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+     lv_group_focus_obj(objects.screen_lock_button_matrix);
+ }
+@@ -1546,7 +1742,7 @@
+ void TFTView_320x240::leaveLockScreen(void)
+ {
+     pinKeys = 0;
+-    lv_label_set_text(objects.lock_screen_digits_label, pinDigits[0]);
++    showPinDigits(0);
+     lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
+     focusActivePanel();
+ }
+@@ -2645,9 +2841,8 @@
+             lv_group_focus_obj(objects.nodes_hl_name_area);
+             break;
+         case 7:
+-            THIS->showKeyboard(objects.settings_screen_lock_password_textarea);
+-            lv_group_focus_obj(objects.settings_screen_lock_password_textarea);
+-            break;
++            THIS->showPinKeyboard(); // digits only, not the full keyboard
++            return;
+         case 8:
+             THIS->showKeyboard(objects.settings_wifi_ssid_textarea);
+             lv_group_focus_obj(objects.settings_wifi_ssid_textarea);
+@@ -2930,9 +3125,8 @@
+ {
+     lv_event_code_t event_code = lv_event_get_code(e);
+     if (event_code == LV_EVENT_CLICKED && THIS->activeSettings == eNone) {
+-        char buf[10];
+-        lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
+-        lv_textarea_set_text(objects.settings_screen_lock_password_textarea, buf);
++        lv_textarea_set_text(objects.settings_screen_lock_password_textarea, lockPin);
++        lv_obj_set_state(messagesLockSwitch, LV_STATE_CHECKED, messagesLock);
+         if (THIS->db.uiConfig.screen_lock) {
+             lv_obj_add_state(objects.settings_screen_lock_switch, LV_STATE_CHECKED);
+         } else {
+@@ -3274,11 +3468,12 @@
+         if (key)
+             pinKeyPressed(*key);
+     } else if (event_code == LV_EVENT_KEY) {
+-        // hardware keyboard
++        // hardware keyboard; after a digit, select OK so that Enter confirms the PIN
+         uint32_t key = lv_event_get_key(e);
+-        if (key >= '0' && key <= '9')
++        if (key >= '0' && key <= '9') {
+             pinKeyPressed((char)key);
+-        else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL)
++            lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, lockKeypadOkButton);
++        } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL)
+             pinKeyPressed('D');
+         else if (key == LV_KEY_ESC)
+             pinKeyPressed('X');
+@@ -3287,55 +3482,50 @@
+ 
+ void TFTView_320x240::pinKeyPressed(char key)
+ {
+-    static char pinEntered[7]{};
+     switch (key) {
+     case 'X': {
+         pinKeys = 0;
+-        lv_label_set_text(objects.lock_screen_digits_label, pinDigits[pinKeys]);
+-        if (!screenLocked) {
++        showPinDigits(0);
++        if (screenLocked) {
++            break;
++        } else if (pendingMessages.panel) {
++            // cancelled messages unlock: stay on the current panel
++            pendingMessages = {};
++        } else {
+             // cancelled settings unlock: don't leave the (hidden) settings panel open
+             THIS->ui_set_active(objects.home_button, objects.home_panel, objects.top_panel);
+-            THIS->leaveLockScreen();
+         }
++        THIS->leaveLockScreen();
+         break;
+     }
+-    case '0':
+-    case '1':
+-    case '2':
+-    case '3':
+-    case '4':
+-    case '5':
+-    case '6':
+-    case '7':
+-    case '8':
+-    case '9': {
+-        if (pinKeys < 6) {
+-            pinEntered[pinKeys++] = key;
+-            lv_label_set_text(objects.lock_screen_digits_label, pinDigits[pinKeys]);
+-            if (pinKeys == 6) {
+-                char buf[10];
+-                lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
+-                if (strcmp(pinEntered, buf) == 0) {
+-                    screenLocked = false;
+-                    lv_obj_clear_flag(objects.tab_page_basic_settings, LV_OBJ_FLAG_HIDDEN);
+-                    THIS->leaveLockScreen();
+-                } else {
+-                    // wrong PIN: start over instead of blocking further input
+-                    pinKeys = 0;
+-                    lv_label_set_text(objects.lock_screen_digits_label, pinDigits[pinKeys]);
+-                }
++    case 'O': {
++        pinEntered[pinKeys] = '\0';
++        if (strcmp(pinEntered, lockPin) == 0) {
++            screenLocked = false;
++            lv_obj_clear_flag(objects.tab_page_basic_settings, LV_OBJ_FLAG_HIDDEN);
++            THIS->leaveLockScreen();
++            if (pendingMessages.panel) {
++                messagesUnlocking = true;
++                THIS->ui_set_active(pendingMessages.button, pendingMessages.panel, pendingMessages.topPanel);
++                messagesUnlocking = false;
++                pendingMessages = {};
+             }
++        } else {
++            pinKeys = 0;
++            lv_label_set_text(objects.lock_screen_digits_label, _("wrong PIN"));
+         }
+         break;
+     }
+     case 'D': {
+-        if (pinKeys > 0) {
+-            pinEntered[--pinKeys] = '\0';
+-            lv_label_set_text(objects.lock_screen_digits_label, pinDigits[pinKeys]);
+-        }
++        if (pinKeys > 0)
++            showPinDigits(--pinKeys);
+         break;
+     }
+     default:
++        if (key >= '0' && key <= '9' && pinKeys < maxPinLength) {
++            pinEntered[pinKeys++] = key;
++            showPinDigits(pinKeys);
++        }
+         break;
+     }
+ }
+@@ -5083,19 +5273,22 @@
+             const char *pin = lv_textarea_get_text(objects.settings_screen_lock_password_textarea);
+             bool screenLock = lv_obj_has_state(objects.settings_screen_lock_switch, LV_STATE_CHECKED);
+             bool settingsLock = lv_obj_has_state(objects.settings_settings_lock_switch, LV_STATE_CHECKED);
+-            if ((screenLock || settingsLock) && (atol(pin) == 0 || strlen(pin) != 6))
+-                return; // require pin != "000000"
++            bool lockMessages = lv_obj_has_state(messagesLockSwitch, LV_STATE_CHECKED);
++            if ((screenLock || settingsLock || lockMessages) && strlen(pin) == 0)
++                return; // a lock needs a PIN
++            if (!THIS->saveLockConfig(pin, lockMessages))
++                return;
++            // the PIN now lives in the lock config file
+             if ((screenLock != THIS->db.uiConfig.screen_lock) || settingsLock != THIS->db.uiConfig.settings_lock ||
+-                atol(pin) != THIS->db.uiConfig.pin_code) {
++                THIS->db.uiConfig.pin_code != 0) {
+                 THIS->db.uiConfig.screen_lock = screenLock;
+                 THIS->db.uiConfig.settings_lock = settingsLock;
+-                THIS->db.uiConfig.pin_code = atol(pin);
++                THIS->db.uiConfig.pin_code = 0;
+                 THIS->controller->storeUIConfig(THIS->db.uiConfig);
+             }
+ 
+-            char buf[40];
+-            lv_snprintf(buf, 40, _("Lock: %s/%s"), screenLock ? _("on") : _("off"), settingsLock ? _("on") : _("off"));
+-            lv_label_set_text(objects.basic_settings_screen_lock_label, buf);
++            THIS->updateLockLabel();
++            lv_obj_add_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
+             lv_obj_add_flag(objects.settings_screen_lock_panel, LV_OBJ_FLAG_HIDDEN);
+ 
+             break;
+@@ -5365,6 +5558,7 @@
+             break;
+         }
+         case eScreenLock: {
++            lv_obj_add_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
+             lv_obj_add_flag(objects.settings_screen_lock_panel, LV_OBJ_FLAG_HIDDEN);
+             lv_group_focus_obj(objects.basic_settings_screen_lock_button);
+             break;
+@@ -6894,9 +7088,10 @@
+ void TFTView_320x240::blankScreen(bool enable)
+ {
+     ILOG_DEBUG("%s screen (%s)", enable ? "blank" : "unblank", screenLocked ? "locked" : "timeout");
+-    if (enable)
++    if (enable) {
++        pendingMessages = {};
+         lv_screen_load_anim(objects.blank_screen, LV_SCR_LOAD_ANIM_FADE_OUT, 1000, 0, false);
+-    else {
++    } else {
+         if (objects.main_screen && db.uiConfig.screen_lock) {
+             screenLocked = true;
+             screenUnlockRequest = true; // keep the display on while the PIN screen is shown
+@@ -6916,6 +7111,7 @@
+         lv_group_focus_obj(objects.blank_screen_button);
+         screenLocked = true;
+         screenUnlockRequest = false;
++        pendingMessages = {};
+     } else {
+         if (objects.main_screen && THIS->db.uiConfig.screen_lock) {
+             ILOG_DEBUG("showing lock screen");
+@@ -6931,9 +7127,10 @@
+                 lv_event_t e = {.code = LV_EVENT_CLICKED};
+                 ui_event_cancel(&e);
+             }
+-            if (THIS->db.uiConfig.settings_lock &&
+-                (THIS->activePanel == objects.controller_panel || THIS->activePanel == ui_AdvancedSettingsPanel)) {
+-                // re-lock settings that were unlocked before the screen went off
++            if ((THIS->db.uiConfig.settings_lock &&
++                 (THIS->activePanel == objects.controller_panel || THIS->activePanel == ui_AdvancedSettingsPanel)) ||
++                (messagesLock && isMessagesPanel(THIS->activePanel))) {
++                // re-lock settings/messages that were unlocked before the screen went off
+                 THIS->ui_set_active(objects.home_button, objects.home_panel, objects.top_panel);
+             }
+             screenLocked = false;
