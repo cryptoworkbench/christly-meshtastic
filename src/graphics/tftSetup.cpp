@@ -41,7 +41,7 @@ static void customizeBootScreen(void)
     lv_label_set_long_mode(objects.firmware_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(objects.firmware_label, LV_PCT(95));
     lv_obj_set_style_text_align(objects.firmware_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    lv_label_set_text(objects.firmware_label, "Trust in your lord and saviour: Jezus Christ");
+    lv_label_set_text(objects.firmware_label, "Trust in your lord and saviour\nJezus Christ");
 #endif
 }
 
