@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling and a "Loved ones" photo viewer. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer and a calculator. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -55,6 +55,10 @@ A **Loved ones** button with a heart icon on the home tab opens a photo viewer f
 - Full-size phone photos work: JPEGs are streamed from the card and scaled down while decoding, so they fit in memory. PNGs are limited to 1 megapixel.
 
 Making this reliable also fixed two crashes in the LVGL graphics library (JPEG scaling in tjpgd, and a heap overflow when decoding 16-bit PNGs).
+
+### Calculator
+
+A **Calculator** button on the home tab opens a calculator with a display and a 5×4 grid of buttons as large as the Loved ones buttons: digits, `.`, `+/-`, `+ - * /`, `=`, `C` (clear), `Del` and `X` (close). Operations are applied in the order they are entered, like a pocket calculator; dividing by zero shows "Error". On the T-Deck keyboard, digits and `+ - * / .` can be typed directly, Enter gives the result, Backspace deletes, `C` clears and Esc closes.
 
 ## Building
 
