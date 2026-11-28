@@ -1,0 +1,69 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -346,6 +346,49 @@
+         lv_label_set_text(objects.firmware_label, msg);
+ }
+ 
++static int32_t mirror_coord(int32_t x)
++{
++    return LV_COORD_IS_PCT(x) ? lv_pct(-LV_COORD_GET_PCT(x)) : -x;
++}
++
++/**
++ * @brief SHTF customizations: move the button panel from the left to the right side
++ *        (shifting all other main screen objects accordingly) and rename the home title
++ */
++static void apply_custom_layout(void)
++{
++    const int32_t buttonPanelWidth = lv_pct(12);
++    uint32_t count = lv_obj_get_child_count(objects.main_screen);
++    for (uint32_t i = 0; i < count; i++) {
++        lv_obj_t *obj = lv_obj_get_child(objects.main_screen, i);
++        if (obj == objects.button_panel) {
++            lv_obj_set_align(obj, LV_ALIGN_TOP_RIGHT);
++            lv_obj_set_x(obj, 0);
++            continue;
++        }
++        int32_t x = lv_obj_get_style_x(obj, LV_PART_MAIN);
++        switch (lv_obj_get_style_align(obj, LV_PART_MAIN)) {
++        case LV_ALIGN_DEFAULT:
++        case LV_ALIGN_TOP_LEFT:
++            if (x == buttonPanelWidth)
++                lv_obj_set_x(obj, 0);
++            break;
++        case LV_ALIGN_TOP_RIGHT:
++            if (x == 0)
++                lv_obj_set_x(obj, lv_pct(-12));
++            break;
++        case LV_ALIGN_TOP_MID:
++        case LV_ALIGN_CENTER:
++            lv_obj_set_x(obj, mirror_coord(x));
++            break;
++        default:
++            break;
++        }
++    }
++
++    lv_label_set_text(objects.meshtastic_label, "SHTF");
++}
++
+ /**
+  * @brief Initialize all screens and apply customizations
+  *
+@@ -356,6 +399,7 @@
+     state = MeshtasticView::eInitScreens;
+     ui_init();
+     apply_hotfix();
++    apply_custom_layout();
+ 
+     activeMsgContainer = objects.messages_container;
+     // setup the two channel label panels with arrays that allow indexing
+@@ -4438,7 +4482,7 @@
+ void TFTView_320x240::showUserWidget(UserWidgetFunc createWidget)
+ {
+     lv_obj_t *obj = lv_obj_create(objects.main_screen);
+-    lv_obj_set_pos(obj, 39, 25);
++    lv_obj_set_pos(obj, 0, 25);
+     lv_obj_set_size(obj, LV_PCT(88), LV_PCT(90));
+     lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
