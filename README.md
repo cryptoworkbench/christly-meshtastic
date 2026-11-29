@@ -18,7 +18,7 @@ The mesh networking, radio and protocol code is unchanged from upstream, so the 
 ### Christian theme
 
 - The Meshtastic logos on the boot screen, in the top bar and on the slider knobs are replaced by a cross with rounded ends.
-- The boot screen reads **WSHTF** with the line _"Trust in your lord and saviour Jezus Christ"_.
+- The boot screen reads **WSHTF** with the line _"trust in the lord and saviour son of God Jezus Christ"_.
 - The home tab is titled **WSHTF**.
 - The vertical control row (Home, Nodes, Group Channels, Messages, Map, Settings) is on the right side of the screen instead of the left. _Settings → Control Row_ switches it between right and left on the fly; the choice is stored in `/prefs/uilayout.dat`.
 
