@@ -1,0 +1,57 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -2423,6 +2423,7 @@
+      [](double v) { return v * 9 / 5 + 32; }},
+     {"cm", "in", [](double v) { return v / 2.54; }, [](double v) { return v * 2.54; }},
+     {"kcal", "kJ", [](double v) { return v * 4.184; }, [](double v) { return v / 4.184; }},
++    {"kJ", "kWh", [](double v) { return v / 3600; }, [](double v) { return v * 3600; }},
+ };
+ constexpr uint32_t unitPairCount = sizeof(unitPairs) / sizeof(unitPairs[0]);
+ static const char *unitNumberChars = "0123456789.-";
+@@ -2480,16 +2481,23 @@
+ }
+ 
+ // the pair selector names follow the order of each pair, e.g. "km-mi" once swapped
++// (in rows of unitPairsPerRow; the button numbers stay the pair numbers, the "\n" rows don't count)
++constexpr uint32_t unitPairsPerRow = 3;
++constexpr uint32_t unitPairRows = (unitPairCount + unitPairsPerRow - 1) / unitPairsPerRow;
++
+ static void updateUnitPairNames(void)
+ {
+     static char names[unitPairCount][16];
+-    static const char *map[unitPairCount + 1];
++    static const char *map[unitPairCount + unitPairRows];
++    uint32_t n = 0;
+     for (uint32_t i = 0; i < unitPairCount; i++) {
++        if (i && i % unitPairsPerRow == 0)
++            map[n++] = "\n";
+         lv_snprintf(names[i], sizeof(names[i]), "%s-%s", unitSwapped[i] ? unitPairs[i].right : unitPairs[i].left,
+                     unitSwapped[i] ? unitPairs[i].left : unitPairs[i].right);
+-        map[i] = names[i];
++        map[n++] = names[i];
+     }
+-    map[unitPairCount] = "";
++    map[n] = "";
+     lv_buttonmatrix_set_map(units.pairs, map); // resets the button controls
+     lv_buttonmatrix_set_button_ctrl_all(units.pairs,
+                                         (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_CLICK_TRIG));
+@@ -2619,7 +2627,9 @@
+     lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+ 
+-    constexpr int32_t gap = 6, rowH = 30, row2 = gap + rowH + 8, row3 = row2 + rowH + 8, swapW = 64, swapH = 36;
++    // the pair selector rows are a bit lower than the other rows
++    constexpr int32_t gap = 6, rowH = 30, pairsH = unitPairRows * 26, row2 = gap + pairsH + 6, row3 = row2 + rowH + 6,
++                      swapW = 64, swapH = 36;
+     lv_obj_t *close = lv_btn_create(panel);
+     lv_obj_set_pos(close, w - gap - 40, gap);
+     lv_obj_set_size(close, 40, rowH);
+@@ -2636,7 +2646,7 @@
+     lv_obj_t *pairs = units.pairs = lv_buttonmatrix_create(panel);
+     lv_buttonmatrix_set_one_checked(pairs, true);
+     lv_obj_set_pos(pairs, gap, gap);
+-    lv_obj_set_size(pairs, w - 3 * gap - 40, rowH);
++    lv_obj_set_size(pairs, w - 3 * gap - 40, pairsH);
+     lv_obj_set_style_pad_all(pairs, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_pad_gap(pairs, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_radius(pairs, 13, LV_PART_MAIN | LV_STATE_DEFAULT);
