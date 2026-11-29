@@ -1,0 +1,260 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1843,13 +1843,108 @@
+ constexpr uint32_t currencyDefaultEntries = 3;
+ static const char *currencyFile = "/prefs/uicurrency.dat";
+ static const char *currencyNumberChars = "0123456789.";
++static const char *currencyRateChars = "0123456789./";
+ 
+ struct CurrencyEntry {
+     char from[5]; // input currency
+     char to[5];   // output currency
+-    char rate[13];
++    char rate[13]; // the multiplier as a fraction, "27/25" (older files: "1.08")
+ };
+ 
++static uint64_t currencyGcd(uint64_t a, uint64_t b)
++{
++    while (b) {
++        uint64_t t = a % b;
++        a = b;
++        b = t;
++    }
++    return a;
++}
++
++// a decimal number ("1.08") as a fraction (108 / 100); false when it isn't one
++static bool currencyDecimal(const char *text, const char *end, uint64_t &num, uint64_t &den)
++{
++    num = 0;
++    den = 1;
++    bool digits = false, point = false;
++    for (const char *c = text; c < end; c++) {
++        if (*c == '.' && !point) {
++            point = true;
++        } else if (*c >= '0' && *c <= '9' && num < 100000000000ull && den < 100000000000ull) {
++            num = num * 10 + (*c - '0');
++            if (point)
++                den *= 10;
++            digits = true;
++        } else {
++            return false;
++        }
++    }
++    return digits;
++}
++
++/**
++ * @brief a multiplier as a fraction in lowest terms: "1.08" is 27/25, "25/27" stays, "1.5/2" is 3/4;
++ *        false unless it is more than 0
++ */
++static bool currencyFraction(const char *rate, uint64_t &num, uint64_t &den)
++{
++    const char *slash = strchr(rate, '/');
++    uint64_t n2 = 1, d2 = 1;
++    if (!currencyDecimal(rate, slash ? slash : rate + strlen(rate), num, den))
++        return false;
++    if (slash && !currencyDecimal(slash + 1, slash + 1 + strlen(slash + 1), n2, d2))
++        return false;
++    // num/den divided by n2/d2
++    num *= d2;
++    den *= n2;
++    if (!num || !den)
++        return false;
++    uint64_t g = currencyGcd(num, den);
++    num /= g;
++    den /= g;
++    return true;
++}
++
++// the multiplier as it is shown: a short decimal when it is one (27/25 as 1.08), else the fraction
++static void currencyRateText(const char *rate, char *buf, size_t size)
++{
++    uint64_t num, den;
++    if (!currencyFraction(rate, num, den)) {
++        lv_snprintf(buf, size, "%s", rate);
++        return;
++    }
++    // a power of ten that den divides, with at most 6 decimals
++    uint64_t ten = 1;
++    int decimals = 0;
++    while (ten % den && decimals < 6) {
++        ten *= 10;
++        decimals++;
++    }
++    if (ten % den) {
++        snprintf(buf, size, "%llu/%llu", (unsigned long long)num, (unsigned long long)den);
++        return;
++    }
++    uint64_t scaled = num * (ten / den);
++    if (decimals)
++        snprintf(buf, size, "%llu.%0*llu", (unsigned long long)(scaled / ten), decimals, (unsigned long long)(scaled % ten));
++    else
++        snprintf(buf, size, "%llu", (unsigned long long)scaled);
++}
++
++// the multiplier stored as its fraction in lowest terms; false when it doesn't fit
++static bool currencyStoreFraction(char *rate, size_t size)
++{
++    uint64_t num, den;
++    if (!currencyFraction(rate, num, den))
++        return false;
++    char buf[48];
++    snprintf(buf, sizeof(buf), den == 1 ? "%llu" : "%llu/%llu", (unsigned long long)num, (unsigned long long)den);
++    if (strlen(buf) >= size)
++        return false;
++    lv_snprintf(rate, size, "%s", buf);
++    return true;
++}
++
+ static std::vector<CurrencyEntry> currencyEntries;
+ 
+ // button actions (user data); entries and their edit buttons are numbered from 100 and 200
+@@ -1860,6 +1955,7 @@
+     eCurrencyDelete,
+     eCurrencyCancel,
+     eCurrencyBack,
++    eCurrencySwap,
+     eCurrencyEntry = 100,
+     eCurrencyEdit = 200
+ };
+@@ -1891,12 +1987,13 @@
+ 
+ static bool currencyEntrySet(const CurrencyEntry &entry)
+ {
+-    return entry.from[0] && entry.to[0] && atof(entry.rate) > 0;
++    uint64_t num, den;
++    return entry.from[0] && entry.to[0] && currencyFraction(entry.rate, num, den);
+ }
+ 
+ /**
+- * @brief saved entries, one line each with the input currency, output currency and multiplier
+- *        separated by tabs; without a saved file the default number of empty entries
++ * @brief saved entries, one line each with the input currency, output currency and multiplier (a
++ *        fraction) separated by tabs; without a saved file the default number of empty entries
+  */
+ static void loadCurrencyEntries(void)
+ {
+@@ -2023,7 +2120,9 @@
+ 
+ static void entryText(const CurrencyEntry &entry, char *buf, size_t size)
+ {
+-    lv_snprintf(buf, size, "%s > %s  x %s", entry.from, entry.to, entry.rate);
++    char rate[32];
++    currencyRateText(entry.rate, rate, sizeof(rate));
++    lv_snprintf(buf, size, "%s > %s  x %s", entry.from, entry.to, rate);
+ }
+ 
+ /**
+@@ -2041,7 +2140,7 @@
+         lv_obj_set_size(row, LV_PCT(100), 34);
+         lv_obj_remove_flag(row, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+ 
+-        char text[sizeof(CurrencyEntry) + 16];
++        char text[sizeof(CurrencyEntry) + 32];
+         bool set = currencyEntrySet(entry);
+         if (set)
+             entryText(entry, text, sizeof(text));
+@@ -2087,7 +2186,10 @@
+     CurrencyEntry entry = i < currencyEntries.size() ? currencyEntries[i] : CurrencyEntry{};
+     lv_textarea_set_text(currency.from, entry.from);
+     lv_textarea_set_text(currency.to, entry.to);
+-    lv_textarea_set_text(currency.rate, entry.rate);
++    char rate[32] = "";
++    if (entry.rate[0])
++        currencyRateText(entry.rate, rate, sizeof(rate));
++    lv_textarea_set_text(currency.rate, rate);
+     setCurrencyDeleteArmed(false);
+     if (i < currencyEntries.size())
+         lv_obj_remove_flag(currency.remove, LV_OBJ_FLAG_HIDDEN);
+@@ -2102,6 +2204,8 @@
+     lv_snprintf(entry.from, sizeof(entry.from), "%s", lv_textarea_get_text(currency.from));
+     lv_snprintf(entry.to, sizeof(entry.to), "%s", lv_textarea_get_text(currency.to));
+     lv_snprintf(entry.rate, sizeof(entry.rate), "%s", lv_textarea_get_text(currency.rate));
++    // kept as a fraction, so that swapping the currencies turns it round exactly
++    currencyStoreFraction(entry.rate, sizeof(entry.rate));
+     if (currency.entry < currencyEntries.size())
+         currencyEntries[currency.entry] = entry;
+     else
+@@ -2127,7 +2231,9 @@
+     const char *amountText = lv_textarea_get_text(currency.amount);
+     char buf[64] = "";
+     if (*amountText) {
+-        double value = atof(amountText) * atof(entry.rate);
++        uint64_t num = 0, den = 1;
++        currencyFraction(entry.rate, num, den);
++        double value = atof(amountText) * num / den;
+         char number[40];
+         snprintf(number, sizeof(number), value >= 1 || value == 0 ? "%.2f" : "%.4g", value);
+         lv_snprintf(buf, sizeof(buf), "= %s %s", number, entry.to);
+@@ -2142,7 +2248,7 @@
+ {
+     currency.entry = i;
+     const CurrencyEntry &entry = currencyEntries[i];
+-    char text[sizeof(CurrencyEntry) + 16];
++    char text[sizeof(CurrencyEntry) + 32];
+     entryText(entry, text, sizeof(text));
+     lv_label_set_text(currency.title, text);
+     lv_label_set_text(currency.amountCurrency, entry.from);
+@@ -2151,6 +2257,31 @@
+     showCurrencyPage(currency.convertPage, currency.amount);
+ }
+ 
++// the convert page's swap: the other way round, EUR > USD x 27/25 becoming USD > EUR x 25/27, kept
++static void swapCurrencyEntry(void)
++{
++    CurrencyEntry &entry = currencyEntries[currency.entry];
++    uint64_t num, den;
++    if (!currencyFraction(entry.rate, num, den))
++        return;
++    char rate[48];
++    snprintf(rate, sizeof(rate), num == 1 ? "%llu" : "%llu/%llu", (unsigned long long)den, (unsigned long long)num);
++    if (strlen(rate) >= sizeof(entry.rate))
++        return;
++    char from[sizeof(entry.from)];
++    memcpy(from, entry.from, sizeof(from));
++    memcpy(entry.from, entry.to, sizeof(from));
++    memcpy(entry.to, from, sizeof(from));
++    lv_snprintf(entry.rate, sizeof(entry.rate), "%s", rate);
++    saveCurrencyEntries();
++    // the amount stays and is converted the other way
++    char text[sizeof(CurrencyEntry) + 32];
++    entryText(entry, text, sizeof(text));
++    lv_label_set_text(currency.title, text);
++    lv_label_set_text(currency.amountCurrency, entry.from);
++    updateCurrencyResult();
++}
++
+ static void closeCurrency(void)
+ {
+     hideCurrencyKeyboard();
+@@ -2202,6 +2333,8 @@
+         saveCurrencyEntry();
+     } else if (action == eCurrencyDelete) {
+         deleteCurrencyEntry();
++    } else if (action == eCurrencySwap) {
++        swapCurrencyEntry();
+     } else if (action == eCurrencyCancel || action == eCurrencyBack) {
+         showCurrencyList(currency.entry);
+     }
+@@ -2327,7 +2460,7 @@
+     currency.to = currencyField(editPage, gap + 70, gap, 56, sizeof(CurrencyEntry::to) - 1, printableChars(), _("To"));
+     currencyLabel(editPage, "x", gap + 126 + 3, gap + 7, 10);
+     currency.rate = currencyField(editPage, gap + 140, gap, w - 2 * gap - 140, sizeof(CurrencyEntry::rate) - 1,
+-                                        currencyNumberChars, _("Multiplier"));
++                                        currencyRateChars, _("Multiplier"));
+     constexpr int32_t buttonW = 76;
+     currency.remove = currencyButton(editPage, _("Delete"), gap, row2, buttonW, rowH, eCurrencyDelete);
+     currencyButton(editPage, _("Cancel"), w - 2 * (gap + buttonW), row2, buttonW, rowH, eCurrencyCancel);
+@@ -2338,7 +2471,10 @@
+     // convert page: back and the entry, the amount in the input currency, the result
+     lv_obj_t *convertPage = currency.convertPage = page();
+     currencyButton(convertPage, "<", gap, gap, 40, rowH, eCurrencyBack);
+-    currency.title = currencyLabel(convertPage, "", gap + 48, gap + 7, w - 2 * gap - 48);
++    currency.title = currencyLabel(convertPage, "", gap + 48, gap + 7, w - 2 * gap - 48 - 58);
++    // swap, with the exchange arrows of the icon
++    lv_obj_t *swap = currencyButton(convertPage, "", w - gap - 52, gap, 52, rowH, eCurrencySwap);
++    lv_obj_set_style_bg_image_src(swap, currencyIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+     currency.amount =
+         currencyField(convertPage, gap, row2, w - 2 * gap - 56, 12, currencyNumberChars, _("Amount"));
+     currency.amountCurrency = currencyLabel(convertPage, "", w - gap - 50, row2 + 7, 50);
