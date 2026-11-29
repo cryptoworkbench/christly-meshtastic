@@ -39,6 +39,8 @@ The upstream screen and settings locks didn't work on the T-Deck: the PIN screen
 - The settings and messages locks can be cancelled (✕); the screen lock can only be unlocked with the password.
 - Settings or messages that were unlocked are locked again when the screen goes off.
 
+The **Screen Timeout** setting (after which the screen goes off and the screen lock comes back) has an on/off switch; while it's off, the time slider (5 s to 15 min) is grayed out and can't be moved.
+
 The password, its type and the messages lock are stored in `/prefs/uilock.dat` on the device. A 6-digit PIN set with upstream firmware keeps working until a new one is saved.
 
 ### Theme handling

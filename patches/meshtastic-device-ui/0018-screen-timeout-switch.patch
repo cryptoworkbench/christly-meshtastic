@@ -1,0 +1,105 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -2351,6 +2351,8 @@
+     showCurrencyList(0);
+ }
+ 
++static void createTimeoutSwitch(void);
++
+ /**
+  * @brief Initialize all screens and apply customizations
+  *
+@@ -2367,6 +2369,7 @@
+     createCurrencyButton();
+     createPinKeypads();
+     createControlRowSetting();
++    createTimeoutSwitch();
+ 
+     activeMsgContainer = objects.messages_container;
+     // setup the two channel label panels with arrays that allow indexing
+@@ -2830,6 +2833,9 @@
+     lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+ }
+ 
++static lv_obj_t *timeoutSwitch = nullptr; // screen timeout on/off
++static void setTimeoutSwitch(bool on);
++
+ static void styleLockSwitch(lv_obj_t *obj)
+ {
+     lv_obj_set_style_bg_color(obj, lv_color_hex(0xffb4b4b4), LV_PART_MAIN | LV_STATE_DEFAULT);
+@@ -4891,15 +4897,10 @@
+     lv_event_code_t event_code = lv_event_get_code(e);
+     if (event_code == LV_EVENT_CLICKED && THIS->activeSettings == eNone) {
+         uint32_t timeout = THIS->db.uiConfig.screen_timeout;
+-        char buf[32];
+-        if (timeout == 0)
+-            lv_snprintf(buf, sizeof(buf), _("Timeout: off"));
+-        else
+-            lv_snprintf(buf, sizeof(buf), _("Timeout: %ds"), timeout);
+-        lv_label_set_text(objects.settings_screen_timeout_label, buf);
++        lv_slider_set_value(objects.screen_timeout_slider, timeout ? timeout : 30, LV_ANIM_OFF);
++        setTimeoutSwitch(timeout != 0);
+         lv_obj_clear_flag(objects.settings_screen_timeout_panel, LV_OBJ_FLAG_HIDDEN);
+-        lv_slider_set_value(objects.screen_timeout_slider, timeout, LV_ANIM_OFF);
+-        lv_group_focus_obj(objects.screen_timeout_slider);
++        lv_group_focus_obj(timeout ? objects.screen_timeout_slider : timeoutSwitch);
+         THIS->disablePanel(objects.controller_panel);
+         THIS->disablePanel(objects.tab_page_basic_settings);
+         THIS->activeSettings = eScreenTimeout;
+@@ -7036,6 +7037,8 @@
+             uint32_t value = lv_slider_get_value(objects.screen_timeout_slider);
+             if (value > 5)
+                 value -= value % 5;
++            if (!lv_obj_has_state(timeoutSwitch, LV_STATE_CHECKED))
++                value = 0; // off
+             if (value != THIS->db.uiConfig.screen_timeout) {
+                 THIS->setTimeout(value);
+                 THIS->db.uiConfig.screen_timeout = value;
+@@ -7400,6 +7403,47 @@
+ 
+ // end button event handlers
+ 
++/**
++ * @brief screen timeout on/off switch on the top row of the timeout panel; when off, the slider is
++ *        grayed out and can't be moved
++ */
++static void setTimeoutSwitch(bool on)
++{
++    lv_obj_set_state(timeoutSwitch, LV_STATE_CHECKED, on);
++    lv_obj_set_state(objects.screen_timeout_slider, LV_STATE_DISABLED, !on);
++    if (on)
++        lv_obj_send_event(objects.screen_timeout_slider, LV_EVENT_VALUE_CHANGED, NULL); // label
++    else
++        lv_label_set_text(objects.settings_screen_timeout_label, _("Timeout: off"));
++}
++
++static void createTimeoutSwitch(void)
++{
++    lv_obj_t *label = objects.settings_screen_timeout_label;
++    lv_obj_set_style_align(label, LV_ALIGN_TOP_LEFT, LV_PART_MAIN);
++    lv_obj_set_pos(label, 0, 4);
++    timeoutSwitch = lv_switch_create(objects.settings_screen_timeout_panel);
++    lv_obj_set_size(timeoutSwitch, 50, 25);
++    lv_obj_align(timeoutSwitch, LV_ALIGN_TOP_RIGHT, 0, 0);
++    styleLockSwitch(timeoutSwitch);
++    lv_obj_add_event_cb(
++        timeoutSwitch, [](lv_event_t *e) { setTimeoutSwitch(lv_obj_has_state(timeoutSwitch, LV_STATE_CHECKED)); },
++        LV_EVENT_VALUE_CHANGED, NULL);
++
++    // 5 s to 15 min; off is the switch now; the slider moves below the switch row, so the panel grows
++    lv_obj_t *slider = objects.screen_timeout_slider;
++    lv_slider_set_range(slider, 5, 900);
++    lv_obj_set_y(slider, 40);
++    lv_obj_set_height(objects.settings_screen_timeout_panel, 140);
++    lv_color_t gray = lv_color_hex(0xff808080);
++    lv_obj_set_style_bg_color(slider, lv_color_hex(0xff505050), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_border_color(slider, gray, LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_bg_color(slider, gray, LV_PART_INDICATOR | LV_STATE_DISABLED);
++    lv_obj_set_style_bg_grad_dir(slider, LV_GRAD_DIR_NONE, LV_PART_INDICATOR | LV_STATE_DISABLED);
++    lv_obj_set_style_border_color(slider, gray, LV_PART_INDICATOR | LV_STATE_DISABLED);
++    lv_obj_set_style_bg_color(slider, gray, LV_PART_KNOB | LV_STATE_DISABLED);
++}
++
+ void TFTView_320x240::ui_event_screen_timeout_slider(lv_event_t *e)
+ {
+     lv_obj_t *slider = lv_event_get_target_obj(e);
