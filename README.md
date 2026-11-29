@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter and a timer. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation and a timer. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -75,6 +75,10 @@ The on-screen keyboard only appears when a field is tapped, below the fields. On
 ### Unit conversion
 
 A **Unit conversion** button below Currency conversion converts both ways between miles and kilometres, °F and °C, centimetres and inches, and kcal and kJ: pick the pair at the top, then type in either field and the other one shows the converted value (up to 3 decimals). The swap button below the fields exchanges the two units, so either one can be on the left; each pair keeps its order (its name at the top follows it, e.g. `km-mi`), and the last pair is reopened, also after a reboot (`/prefs/uiunits.dat`). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
+
+### Modular exponentiation
+
+A **Modular exponentiation** button (above Timer) computes `b ^ e % m` while you type, with the left-to-right square-and-multiply algorithm. Base and exponent take up to 10 digits; the modulus can be up to 4294967295 (32 bits, so every product fits in 64 bits). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, Enter goes to the next field and Esc closes.
 
 ### Timer
 
