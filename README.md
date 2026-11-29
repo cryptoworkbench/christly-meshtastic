@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator and a currency converter. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter and a unit converter. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -71,6 +71,10 @@ A **Currency conversion** button below Calculator opens a list of conversion ent
 - Tapping an entry that is set up opens the convert page: type the amount and the result appears below it (`= 270.00 USD`); `<` goes back to the list.
 
 The on-screen keyboard only appears when a field is tapped, below the fields. On the T-Deck keyboard just type into the field with the cursor; Enter moves From → To → Multiplier and then saves. In the Multiplier and Amount fields the keys with a digit printed on them type that digit, with or without Shift or Alt: `w e r s d f z x c` = 1–9, `m` = `.` and space = 0. Shift + microphone (the key with the 0 printed on it) types 0 everywhere; on its own or with Alt the microphone key sends nothing. The entries are saved on the device.
+
+### Unit conversion
+
+A **Unit conversion** button below Currency conversion converts both ways between miles and kilometres, °F and °C, and centimetres and inches: pick the pair at the top, then type in either field and the other one shows the converted value (up to 3 decimals). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
 
 ## Building
 
