@@ -21,6 +21,10 @@
 #endif
 #include "concurrency/OSThread.h"
 #include "gps/RTC.h"
+#include "mesh/NodeDB.h"
+#if !MESHTASTIC_EXCLUDE_GPS
+#include "gps/GPS.h"
+#endif
 
 DeviceScreen *deviceScreen = nullptr;
 
@@ -72,6 +76,92 @@ void setClockTime(uint32_t utc)
 {
     if (clockSetter)
         clockSetter->request(utc);
+}
+
+// our position for the GPS logger of the UI (a weak function there): false without a fix
+bool getGpsFix(int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *time, uint32_t *sats)
+{
+    meshtastic_Position p = localPosition;
+#ifdef ARCH_PORTDUINO
+    // to try the logger in the simulator: WSHTF_FAKE_GPS=lat,lon walks around that place
+    static const char *fake = getenv("WSHTF_FAKE_GPS");
+    double lat0, lon0;
+    if (fake && p.latitude_i == 0 && p.longitude_i == 0 && sscanf(fake, "%lf,%lf", &lat0, &lon0) == 2) {
+        double a = millis() / 1000 * 0.004;
+        p.latitude_i = (lat0 + 0.006 * sin(a) + 0.002 * sin(5 * a)) * 1e7;
+        p.longitude_i = (lon0 + 0.01 * cos(a)) * 1e7;
+        p.altitude = 10;
+        p.time = getTime() > 1000000 ? getTime() : millis() / 1000;
+        p.sats_in_view = 9;
+    }
+#endif
+    if (p.latitude_i == 0 && p.longitude_i == 0)
+        return false;
+    *lat = p.latitude_i;
+    *lon = p.longitude_i;
+    *alt = p.altitude;
+    *time = p.timestamp ? p.timestamp : p.time;
+    *sats = p.sats_in_view;
+    return true;
+}
+
+// sets the GPS update interval from the main thread while the GPS logger of the UI logs, and back to
+// the configured one afterwards (only in memory: the saved configuration stays as it is)
+class GpsIntervalSetter : public concurrency::OSThread
+{
+  public:
+    GpsIntervalSetter() : OSThread("GpsIntervalSetter") {}
+
+    void request(uint32_t secs)
+    {
+        pending = secs;
+        setIntervalFromNow(0);
+    }
+
+  protected:
+    int32_t runOnce() override
+    {
+        uint32_t secs = pending;
+        if (secs == UINT32_MAX)
+            return INT32_MAX;
+        pending = UINT32_MAX;
+        if (secs) {
+            if (!overridden || config.position.gps_update_interval != ours)
+                configured = config.position.gps_update_interval;
+            overridden = true;
+            ours = config.position.gps_update_interval = secs;
+        } else if (overridden) {
+            overridden = false;
+            // unless it was changed in the settings meanwhile
+            if (config.position.gps_update_interval == ours)
+                config.position.gps_update_interval = configured;
+        } else {
+            return INT32_MAX;
+        }
+        LOG_INFO("GPS update interval %us for the GPS logger", config.position.gps_update_interval);
+#if !MESHTASTIC_EXCLUDE_GPS
+        // start a fix now instead of after the old interval
+        if (gps && config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED &&
+            !config.position.fixed_position)
+            gps->enable();
+#endif
+        return INT32_MAX;
+    }
+
+  private:
+    volatile uint32_t pending = UINT32_MAX;
+    bool overridden = false;
+    uint32_t configured = 0;
+    uint32_t ours = 0;
+};
+
+static GpsIntervalSetter *gpsIntervalSetter = nullptr;
+
+// GPS logger of the UI (a weak function there): 0 is back to the configured interval
+void setGpsUpdateInterval(uint32_t secs)
+{
+    if (gpsIntervalSetter)
+        gpsIntervalSetter->request(secs);
 }
 
 #ifndef TFT_TASK_STACK_SIZE
@@ -202,6 +292,7 @@ void tftSetup(void)
     if (deviceScreen) {
         customizeBootScreen();
         clockSetter = new ClockSetter();
+        gpsIntervalSetter = new GpsIntervalSetter();
 #ifdef ARCH_ESP32
         tftSleepObserver.observe(&notifyLightSleep);
         endSleepObserver.observe(&notifyLightSleepEnd);

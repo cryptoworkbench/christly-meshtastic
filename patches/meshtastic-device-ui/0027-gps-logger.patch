@@ -1,0 +1,1627 @@
+--- a/include/graphics/map/MapPanel.h
++++ b/include/graphics/map/MapPanel.h
+@@ -51,6 +51,8 @@
+     void update(uint32_t id, bool filtered);
+     void remove(uint32_t id);
+     uint32_t getObjectsOnMap(void) { return objectsOnMap; }
++    // global pixel position (at the current zoom) of the panel's top left corner, for drawing over the map
++    void getOrigin(int32_t &x, int32_t &y) const;
+     // images
+     void setHomeLocationImage(lv_obj_t *img);
+     void setGpsPositionImage(lv_obj_t *img);
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -18,6 +18,10 @@
+     void init(IClientBase *client) override;
+     bool setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig) override;
+     void task_handler(void) override;
++    // for the GPS logger
++    bool hasSdCard(void) const { return cardDetected; }
++    const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
++    void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
+ 
+     // methods to update view
+     void setMyInfo(uint32_t nodeNum) override;
+@@ -376,6 +380,10 @@
+     void createAlarmButton(void);
+     void createAlarm(void);
+     static void ui_event_alarm(lv_event_t *e);
++    void createGpsLoggerButton(void);
++    void createGpsLogger(void);
++    static void ui_event_gps_logger(lv_event_t *e);
++    static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+     void createModExp(void);
+     static void ui_event_mod_exp(lv_event_t *e);
+--- a/source/graphics/map/MapPanel.cpp
++++ b/source/graphics/map/MapPanel.cpp
+@@ -519,6 +519,14 @@
+     mapObjects.erase(id);
+ }
+ 
++void MapPanel::getOrigin(int32_t &x, int32_t &y) const
++{
++    // the scrolled location is always at the center of the panel
++    int32_t size = MapTileSettings::getTileSize();
++    x = (int32_t)scrolled.xTile * size + scrolled.xPos - widthPixel / 2;
++    y = (int32_t)scrolled.yTile * size + scrolled.yPos - heightPixel / 2;
++}
++
+ void MapPanel::setHomeLocationImage(lv_obj_t *img)
+ {
+     homeLocationImage = img;
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -4008,6 +4008,1556 @@
+     showAlarmList(0);
+ }
+ 
++// "GPS logger": logs our position as a track at an interval that is also the GPS update interval while
++// logging, and saves single points; tracks and points are kept on the SD card and can be shown on the map
++
++// our position and the GPS update interval; defined by the firmware (tftSetup.cpp), absent elsewhere
++bool getGpsFix(int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *time, uint32_t *sats) __attribute__((weak));
++void setGpsUpdateInterval(uint32_t secs) __attribute__((weak)); // 0: back to the configured interval
++
++static const char *gpsDir = "/GPS LOGGER";
++static const char *gpsTrackDir = "/GPS LOGGER/tracks";
++static const char *gpsCurrentFile = "/GPS LOGGER/current.csv"; // the track being logged, until it's saved
++static const char *gpsPointsFile = "/GPS LOGGER/points.csv";
++static const char *gpsPrefsFile = "/prefs/uigpslog.dat";
++static TFTView_320x240 *gpsView; // for the static functions below
++constexpr size_t gpsMaxPathPoints = 20000; // per track on the map
++
++// the intervals to choose from, each with its color on the map
++static const struct {
++    uint16_t secs;
++    uint32_t color;
++    const char *name;
++} gpsIntervals[] = {{1, 0xffe53935, "1 s"},    {2, 0xfffb8c00, "2 s"},    {5, 0xfffdd835, "5 s"},
++                    {10, 0xff7cb342, "10 s"},  {15, 0xff00897b, "15 s"},  {30, 0xff00acc1, "30 s"},
++                    {60, 0xff1e88e5, "1 min"}, {120, 0xff5e35b1, "2 min"}, {300, 0xffd81b60, "5 min"}};
++constexpr uint32_t gpsIntervalCount = sizeof(gpsIntervals) / sizeof(gpsIntervals[0]);
++constexpr uint32_t gpsPlainColor = 0xffff2d95; // tracks without the color key
++constexpr uint32_t gpsPointColor = 0xff1565c0; // saved points
++
++enum GpsStyle : uint8_t { eGpsPoints, eGpsArrows, eGpsLine };
++static const char *gpsStyleNames[] = {"Points", "Arrows", "Line"};
++
++// a point of a track on the map: Web Mercator position (0 .. 2^32 around the world) and its interval
++struct GpsPathPoint {
++    uint32_t mx;
++    uint32_t my;
++    uint16_t secs;
++};
++
++struct GpsTrack {
++    std::string name; // file name without .csv
++    uint32_t points;
++    uint32_t seconds;
++    uint32_t meters;
++    bool shown;
++    std::vector<GpsPathPoint> path; // loaded while shown
++    int32_t latMin, latMax, lonMin, lonMax;
++};
++
++struct GpsPoint {
++    uint32_t time;
++    int32_t lat, lon, alt;
++    std::string name;
++};
++
++static struct {
++    // logging
++    bool logging;
++    bool asking;          // the Save / Discard / Continue question is open, logging waits
++    bool pending;         // a track in gpsCurrentFile that isn't saved (from before a restart)
++    uint32_t interval;    // index in gpsIntervals
++    uint32_t startMs;     // millis() when logging (re)started
++    uint32_t elapsedMs;   // logged before that
++    uint32_t lastLogMs;   // millis() of the last logged point
++    uint32_t lastFixTime; // time of the last fix seen
++    uint32_t lastFixMs;   // millis() when it was seen
++    uint32_t sats;
++    int32_t lastLat, lastLon;
++    uint32_t points;
++    float meters;
++    GpsTrack current; // the track being logged, shown on the map
++    // saved tracks and points
++    std::vector<GpsTrack> tracks;
++    std::vector<GpsPoint> savedPoints;
++    bool loaded;
++    bool recoverChecked;
++    // map
++    uint8_t style;
++    bool colors;
++    bool showPoints;
++    // ui
++    lv_obj_t *button; // home tab tile
++    lv_obj_t *label;  // its name, with the logging time
++    lv_obj_t *panel;
++    lv_obj_t *tab[3];
++    lv_obj_t *page[3];
++    lv_obj_t *close;
++    uint32_t activeTab;
++    std::vector<lv_obj_t *> chain; // focus order on the keyboard
++    // logger tab
++    lv_obj_t *status;
++    lv_obj_t *info;
++    lv_obj_t *minus, *plus, *intervalLabel, *swatch;
++    lv_obj_t *startStop;
++    // tracks tab
++    lv_obj_t *styleButton, *colorButton;
++    lv_obj_t *trackList, *trackNote;
++    lv_obj_t *trackDetail, *trackTitle, *trackInfo, *trackRemove;
++    uint32_t trackEntry;
++    // points tab
++    lv_obj_t *savePoint, *pointsSwitch;
++    lv_obj_t *pointList, *pointNote;
++    lv_obj_t *pointDetail, *pointTitle, *pointInfo, *pointRemove;
++    uint32_t pointEntry;
++    bool removeArmed;
++    // question
++    lv_obj_t *question, *questionTitle, *questionText, *discard;
++    bool discardArmed;
++} gpsLog;
++
++static void toMercator(int32_t lat, int32_t lon, uint32_t &mx, uint32_t &my)
++{
++    double x = (lon * 1e-7 + 180.0) / 360.0;
++    double latRad = std::max(-85.05, std::min(85.05, lat * 1e-7)) * M_PI / 180.0;
++    double y = (1.0 - std::log(std::tan(latRad) + 1.0 / std::cos(latRad)) / M_PI) / 2.0;
++    mx = (uint32_t)(std::max(0.0, std::min(1.0, x)) * 4294967295.0);
++    my = (uint32_t)(std::max(0.0, std::min(1.0, y)) * 4294967295.0);
++}
++
++static float gpsDistance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2)
++{
++    constexpr float rad = M_PI / 180 * 1e-7;
++    float dLat = (lat2 - lat1) * rad;
++    float dLon = (lon2 - lon1) * rad * std::cos((lat1 / 2 + lat2 / 2) * rad);
++    return 6371000.0f * std::sqrt(dLat * dLat + dLon * dLon);
++}
++
++static uint32_t gpsIntervalColor(uint16_t secs)
++{
++    for (auto &i : gpsIntervals)
++        if (secs <= i.secs)
++            return i.color;
++    return gpsIntervals[gpsIntervalCount - 1].color;
++}
++
++static void durationText(uint32_t secs, char *buf, size_t size)
++{
++    if (secs >= 3600)
++        lv_snprintf(buf, size, "%u:%02u:%02u", (unsigned)(secs / 3600), (unsigned)(secs / 60 % 60), (unsigned)(secs % 60));
++    else
++        lv_snprintf(buf, size, "%u:%02u", (unsigned)(secs / 60), (unsigned)(secs % 60));
++}
++
++static const char *pointsWord(uint32_t n)
++{
++    return n == 1 ? _("point") : _("points");
++}
++
++static void distanceText(float meters, char *buf, size_t size)
++{
++    if (gpsView->deviceConfig().display.units == meshtastic_Config_DisplayConfig_DisplayUnits_IMPERIAL)
++        snprintf(buf, size, "%.2f mi", meters / 1609.344f); // lv_snprintf can't do floats
++    else if (meters < 1000)
++        lv_snprintf(buf, size, "%u m", (unsigned)meters);
++    else
++        snprintf(buf, size, "%.2f km", meters / 1000);
++}
++
++enum GpsFileMode { eGpsRead, eGpsWrite, eGpsAppend };
++
++static SdFileT gpsOpen(const char *path, GpsFileMode mode)
++{
++#if defined(ARCH_PORTDUINO) || defined(HAS_SD_MMC)
++    return SDFs.open(path, mode == eGpsRead ? FILE_READ : mode == eGpsWrite ? FILE_WRITE : FILE_APPEND);
++#else
++    return SDFs.open(path, mode == eGpsRead    ? O_RDONLY
++                           : mode == eGpsWrite ? (O_WRONLY | O_CREAT | O_TRUNC)
++                                               : (O_WRONLY | O_CREAT | O_APPEND));
++#endif
++}
++
++// calls fn with each line of the file (without the line end) until it returns false
++static bool gpsForEachLine(const char *path, const std::function<bool(char *)> &fn)
++{
++    SdFileT file = gpsOpen(path, eGpsRead);
++    if (!file)
++        return false;
++    char line[160], chunk[512];
++    size_t len = 0;
++    bool more = true;
++    int n;
++    while (more && (n = file.read((uint8_t *)chunk, sizeof(chunk))) > 0) {
++        for (int i = 0; more && i < n; i++) {
++            if (chunk[i] == '\n') {
++                line[len] = '\0';
++                len = 0;
++                more = fn(line);
++            } else if (chunk[i] != '\r' && len < sizeof(line) - 1) {
++                line[len++] = chunk[i];
++            }
++        }
++    }
++    if (more && len) {
++        line[len] = '\0';
++        fn(line);
++    }
++    file.close();
++    return true;
++}
++
++static bool gpsWriteLine(SdFileT &file, const char *line)
++{
++    size_t len = strlen(line);
++    return file.write((const uint8_t *)line, len) == len;
++}
++
++// track point line: "time,lat,lon,alt,interval" (lat/lon in 1e-7 degrees, interval in seconds)
++static bool parseTrackLine(const char *line, uint32_t &time, int32_t &lat, int32_t &lon, int32_t &alt, uint32_t &secs)
++{
++    long t, la, lo, al, s;
++    if (line[0] == '#' || sscanf(line, "%ld,%ld,%ld,%ld,%ld", &t, &la, &lo, &al, &s) != 5)
++        return false;
++    time = t;
++    lat = la;
++    lon = lo;
++    alt = al;
++    secs = s;
++    return true;
++}
++
++static void loadGpsPrefs(void)
++{
++    gpsLog.interval = 2; // 5 s
++    gpsLog.style = eGpsLine;
++    gpsLog.colors = true;
++    gpsLog.showPoints = true;
++    File file = fileSystem.open(gpsPrefsFile, "r");
++    if (!file)
++        return;
++    char buf[32] = {};
++    file.read((uint8_t *)buf, sizeof(buf) - 1);
++    file.close();
++    unsigned interval, style, colors, points;
++    if (sscanf(buf, "%u %u %u %u", &interval, &style, &colors, &points) == 4) {
++        gpsLog.interval = std::min<unsigned>(interval, gpsIntervalCount - 1);
++        gpsLog.style = std::min<unsigned>(style, eGpsLine);
++        gpsLog.colors = colors;
++        gpsLog.showPoints = points;
++    }
++}
++
++static void saveGpsPrefs(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(gpsPrefsFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", gpsPrefsFile);
++        return;
++    }
++    char buf[32];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u %u %u\n", (unsigned)gpsLog.interval, (unsigned)gpsLog.style,
++                             gpsLog.colors ? 1u : 0u, gpsLog.showPoints ? 1u : 0u);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void addPathPoint(GpsTrack &track, int32_t lat, int32_t lon, uint32_t secs)
++{
++    if (track.path.empty()) {
++        track.latMin = track.latMax = lat;
++        track.lonMin = track.lonMax = lon;
++    }
++    track.latMin = std::min(track.latMin, lat);
++    track.latMax = std::max(track.latMax, lat);
++    track.lonMin = std::min(track.lonMin, lon);
++    track.lonMax = std::max(track.lonMax, lon);
++    if (track.path.size() < gpsMaxPathPoints) {
++        GpsPathPoint p;
++        toMercator(lat, lon, p.mx, p.my);
++        p.secs = secs;
++        track.path.push_back(p);
++    }
++}
++
++static std::string trackPath(const std::string &name)
++{
++    return std::string(gpsTrackDir) + "/" + name + ".csv";
++}
++
++static bool loadTrackPath(GpsTrack &track, const char *path)
++{
++    track.path.clear();
++    return gpsForEachLine(path, [&track](char *line) {
++        uint32_t time, secs;
++        int32_t lat, lon, alt;
++        if (parseTrackLine(line, time, lat, lon, alt, secs))
++            addPathPoint(track, lat, lon, secs);
++        return true;
++    });
++}
++
++// a saved track starts with "# points seconds meters"
++static void listTracks(void)
++{
++    std::vector<std::string> shown;
++    for (auto &t : gpsLog.tracks)
++        if (t.shown)
++            shown.push_back(t.name);
++    gpsLog.tracks.clear();
++    SdFileT dir = SDFs.open(gpsTrackDir);
++    if (!dir)
++        return;
++    while (true) {
++        SdFileT entry = dir.openNextFile();
++        if (!entry)
++            break;
++#if defined(ARCH_PORTDUINO) || defined(HAS_SD_MMC)
++        std::string name = entry.name();
++        name = name.substr(name.find_last_of('/') + 1);
++#else
++        char buf[128];
++        entry.getName(buf, sizeof(buf));
++        std::string name = buf;
++#endif
++        bool isDir = entry.isDirectory();
++        entry.close();
++        if (!isDir && name[0] != '.' && lowercaseExtension(name) == "csv") {
++            GpsTrack track{};
++            track.name = name.substr(0, name.size() - 4);
++            gpsLog.tracks.push_back(track);
++        }
++    }
++    dir.close();
++    // newest first (the names start with the date)
++    std::sort(gpsLog.tracks.begin(), gpsLog.tracks.end(), [](const GpsTrack &a, const GpsTrack &b) { return a.name > b.name; });
++    for (auto &t : gpsLog.tracks) {
++        gpsForEachLine(trackPath(t.name).c_str(), [&t](char *line) {
++            unsigned points, seconds, meters;
++            if (sscanf(line, "# %u %u %u", &points, &seconds, &meters) == 3) {
++                t.points = points;
++                t.seconds = seconds;
++                t.meters = meters;
++            }
++            return false;
++        });
++        if (std::find(shown.begin(), shown.end(), t.name) != shown.end()) {
++            t.shown = true;
++            loadTrackPath(t, trackPath(t.name).c_str());
++        }
++    }
++}
++
++// saved point line: "time,lat,lon,alt,name"
++static void loadPoints(void)
++{
++    gpsLog.savedPoints.clear();
++    gpsForEachLine(gpsPointsFile, [](char *line) {
++        long t, la, lo, al;
++        int n = 0;
++        if (sscanf(line, "%ld,%ld,%ld,%ld,%n", &t, &la, &lo, &al, &n) == 4 && n > 0)
++            gpsLog.savedPoints.push_back({(uint32_t)t, (int32_t)la, (int32_t)lo, (int32_t)al, std::string(line + n)});
++        return true;
++    });
++}
++
++static bool savePoints(void)
++{
++    SDFs.mkdir(gpsDir);
++    SdFileT file = gpsOpen(gpsPointsFile, eGpsWrite);
++    if (!file)
++        return false;
++    for (auto &p : gpsLog.savedPoints) {
++        char line[96];
++        lv_snprintf(line, sizeof(line), "%lu,%ld,%ld,%ld,%s\n", (unsigned long)p.time, (long)p.lat, (long)p.lon, (long)p.alt,
++                    p.name.c_str());
++        gpsWriteLine(file, line);
++    }
++    file.close();
++    return true;
++}
++
++static void loadGpsFiles(void)
++{
++    if (gpsLog.loaded)
++        return;
++    gpsLog.loaded = true;
++    listTracks();
++    loadPoints();
++}
++
++static uint32_t loggedSeconds(void)
++{
++    uint32_t ms = gpsLog.elapsedMs;
++    if (gpsLog.logging && !gpsLog.asking)
++        ms += millis() - gpsLog.startMs;
++    return ms / 1000;
++}
++
++static void invalidateGpsMap(void)
++{
++    if (objects.raw_map_panel && !lv_obj_has_flag(objects.raw_map_panel, LV_OBJ_FLAG_HIDDEN))
++        lv_obj_invalidate(objects.raw_map_panel);
++}
++
++static void updateGpsTile(void)
++{
++    char buf[40];
++    if (gpsLog.logging) {
++        char time[16];
++        durationText(loggedSeconds(), time, sizeof(time));
++        lv_snprintf(buf, sizeof(buf), "%s\n%s %s", _("GPS logger"), gpsLog.asking ? _("stopped") : _("rec"), time);
++    } else if (gpsLog.pending) {
++        lv_snprintf(buf, sizeof(buf), "%s\n%s", _("GPS logger"), _("unsaved"));
++    } else {
++        lv_snprintf(buf, sizeof(buf), "%s", _("GPS logger"));
++    }
++    if (strcmp(lv_label_get_text(gpsLog.label), buf))
++        lv_label_set_text(gpsLog.label, buf);
++}
++
++static void updateGpsStatus(void)
++{
++    if (!gpsLog.panel)
++        return;
++    char time[16], dist[16], buf[160];
++    uint32_t secs = loggedSeconds();
++    durationText(secs, time, sizeof(time));
++    if (gpsLog.logging) {
++        lv_label_set_text_fmt(gpsLog.status, "%s %s", gpsLog.asking ? _("Stopped") : _("Logging"), time);
++        lv_obj_set_style_text_color(gpsLog.status, lv_color_hex(0xffe53935), LV_PART_MAIN | LV_STATE_DEFAULT);
++    } else {
++        lv_label_set_text(gpsLog.status, gpsLog.pending ? _("Unsaved track") : _("Not logging"));
++        lv_obj_set_style_text_color(gpsLog.status, lv_color_hex(0xff909090), LV_PART_MAIN | LV_STATE_DEFAULT);
++    }
++
++    distanceText(gpsLog.meters, dist, sizeof(dist));
++    size_t len = 0;
++    buf[0] = '\0';
++    if (!gpsView->hasSdCard())
++        len += lv_snprintf(buf, sizeof(buf), "%s\n", _("No SD card: tracks and points are kept there"));
++    if (gpsView->deviceConfig().position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED)
++        len += lv_snprintf(buf + len, sizeof(buf) - len, "%s\n", _("GPS is off: Settings > Position"));
++    if (gpsLog.logging || gpsLog.pending)
++        len += lv_snprintf(buf + len, sizeof(buf) - len, "%u %s, %s\n", (unsigned)gpsLog.points, pointsWord(gpsLog.points), dist);
++    if (gpsLog.logging && !gpsLog.asking) {
++        if (gpsLog.lastFixMs && millis() - gpsLog.lastFixMs < 30000 + 2000u * gpsIntervals[gpsLog.interval].secs)
++            lv_snprintf(buf + len, sizeof(buf) - len, _("GPS fix %us ago, %u sats"), (unsigned)((millis() - gpsLog.lastFixMs) / 1000),
++                        (unsigned)gpsLog.sats);
++        else
++            lv_snprintf(buf + len, sizeof(buf) - len, "%s", _("Waiting for a GPS fix..."));
++    } else if (!gpsLog.logging && !gpsLog.pending) {
++        lv_snprintf(buf + len, sizeof(buf) - len, "%s", _("The interval is also how often the GPS updates while logging."));
++    }
++    lv_label_set_text(gpsLog.info, buf);
++
++    lv_label_set_text(gpsLog.intervalLabel, _(gpsIntervals[gpsLog.interval].name));
++    lv_obj_set_style_bg_color(gpsLog.swatch, lv_color_hex(gpsIntervals[gpsLog.interval].color), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_state(gpsLog.minus, LV_STATE_DISABLED, gpsLog.interval == 0);
++    lv_obj_set_state(gpsLog.plus, LV_STATE_DISABLED, gpsLog.interval == gpsIntervalCount - 1);
++    lv_label_set_text(lv_obj_get_child(gpsLog.startStop, 0), gpsLog.logging ? _("Stop") : gpsLog.pending ? _("Save / discard...") : _("Start logging"));
++    lv_obj_set_style_bg_color(gpsLog.startStop, lv_color_hex(gpsLog.logging ? 0xffe53935 : 0xff2e7d32), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_state(gpsLog.startStop, LV_STATE_DISABLED, !gpsView->hasSdCard() && !gpsLog.logging && !gpsLog.pending);
++}
++
++static void logGpsPoint(int32_t lat, int32_t lon, int32_t alt, uint32_t time)
++{
++    uint32_t secs = gpsIntervals[gpsLog.interval].secs;
++    char line[80];
++    lv_snprintf(line, sizeof(line), "%lu,%ld,%ld,%ld,%u\n", (unsigned long)time, (long)lat, (long)lon, (long)alt, (unsigned)secs);
++    SdFileT file = gpsOpen(gpsCurrentFile, eGpsAppend);
++    if (!file) {
++        ILOG_ERROR("cannot write %s", gpsCurrentFile);
++        return;
++    }
++    gpsWriteLine(file, line);
++    file.close();
++    if (gpsLog.points)
++        gpsLog.meters += gpsDistance(gpsLog.lastLat, gpsLog.lastLon, lat, lon);
++    gpsLog.points++;
++    gpsLog.lastLat = lat;
++    gpsLog.lastLon = lon;
++    gpsLog.lastLogMs = millis();
++    addPathPoint(gpsLog.current, lat, lon, secs);
++    invalidateGpsMap();
++}
++
++/**
++ * @brief once a second: log a fresh fix when the interval has passed, and update the tile and status
++ */
++static void recoverTrack(void);
++
++static void gpsLoggerTick(lv_timer_t *timer)
++{
++    // a track that was being logged before a restart waits to be saved, discarded or continued
++    if (!gpsLog.recoverChecked && gpsView->hasSdCard()) {
++        gpsLog.recoverChecked = true;
++        if (!gpsLog.logging && SDFs.exists(gpsCurrentFile))
++            recoverTrack();
++    }
++    if (gpsLog.logging && !gpsLog.asking && getGpsFix) {
++        int32_t lat, lon, alt;
++        uint32_t time, sats;
++        if (getGpsFix(&lat, &lon, &alt, &time, &sats) && time != gpsLog.lastFixTime) {
++            gpsLog.lastFixTime = time;
++            gpsLog.lastFixMs = millis();
++            gpsLog.sats = sats;
++            // a little early is fine: the GPS fixes don't come exactly on time
++            if (!gpsLog.points || millis() - gpsLog.lastLogMs + 500 >= 1000u * gpsIntervals[gpsLog.interval].secs)
++                logGpsPoint(lat, lon, alt, time);
++        }
++    }
++    updateGpsTile();
++    if (gpsLog.panel && !lv_obj_has_flag(gpsLog.panel, LV_OBJ_FLAG_HIDDEN) && gpsLog.activeTab == 0)
++        updateGpsStatus();
++}
++
++static void startLogging(bool resume)
++{
++    if (!resume) {
++        SDFs.mkdir(gpsDir);
++        SDFs.remove(gpsCurrentFile);
++        gpsLog.points = 0;
++        gpsLog.meters = 0;
++        gpsLog.elapsedMs = 0;
++        gpsLog.current.path.clear();
++    }
++    gpsLog.logging = true;
++    gpsLog.asking = false;
++    gpsLog.pending = false;
++    gpsLog.startMs = millis();
++    gpsLog.lastLogMs = millis();
++    gpsLog.lastFixMs = 0;
++    if (setGpsUpdateInterval)
++        setGpsUpdateInterval(gpsIntervals[gpsLog.interval].secs);
++}
++
++static void endLogging(void)
++{
++    gpsLog.elapsedMs = loggedSeconds() * 1000;
++    gpsLog.logging = false;
++    gpsLog.asking = false;
++    gpsLog.pending = false;
++    gpsLog.points = 0;
++    gpsLog.meters = 0;
++    gpsLog.current.path.clear();
++    if (setGpsUpdateInterval)
++        setGpsUpdateInterval(0);
++    invalidateGpsMap();
++}
++
++// name of a new track: its start in local time, or "Track N" without a clock
++static std::string newTrackName(uint32_t start)
++{
++    char buf[40];
++    time_t t = start;
++    if (VALID_TIME(t)) {
++        std::tm tm{};
++        localtime_r(&t, &tm);
++        strftime(buf, sizeof(buf), "%Y-%m-%d %H.%M", &tm);
++    } else {
++        lv_snprintf(buf, sizeof(buf), "Track %u", (unsigned)gpsLog.tracks.size() + 1);
++    }
++    std::string name = buf;
++    for (int i = 2; SDFs.exists(trackPath(name).c_str()); i++)
++        name = std::string(buf) + " (" + std::to_string(i) + ")";
++    return name;
++}
++
++// copies the logged track with its summary line to the tracks folder
++static bool saveTrack(void)
++{
++    uint32_t first = 0, points = 0;
++    gpsForEachLine(gpsCurrentFile, [&](char *line) {
++        uint32_t time, secs;
++        int32_t lat, lon, alt;
++        if (parseTrackLine(line, time, lat, lon, alt, secs) && !points++)
++            first = time;
++        return true;
++    });
++    if (!points)
++        return true; // nothing to keep
++    SDFs.mkdir(gpsTrackDir);
++    std::string name = newTrackName(first);
++    SdFileT file = gpsOpen(trackPath(name).c_str(), eGpsWrite);
++    if (!file)
++        return false;
++    char line[64];
++    lv_snprintf(line, sizeof(line), "# %u %u %u\n", (unsigned)points, (unsigned)loggedSeconds(), (unsigned)gpsLog.meters);
++    bool ok = gpsWriteLine(file, line);
++    gpsForEachLine(gpsCurrentFile, [&](char *line) {
++        if (line[0] && line[0] != '#') {
++            ok &= gpsWriteLine(file, line);
++            ok &= gpsWriteLine(file, "\n");
++        }
++        return true;
++    });
++    file.close();
++    if (ok) {
++        SDFs.remove(gpsCurrentFile);
++        if (gpsLog.loaded)
++            listTracks();
++    }
++    return ok;
++}
++
++// a logged track still in gpsCurrentFile after a restart: its points and length, to save, discard or continue
++static void recoverTrack(void)
++{
++    uint32_t first = 0, last = 0;
++    gpsLog.points = 0;
++    gpsLog.meters = 0;
++    gpsLog.current.path.clear();
++    gpsForEachLine(gpsCurrentFile, [&](char *line) {
++        uint32_t time, secs;
++        int32_t lat, lon, alt;
++        if (parseTrackLine(line, time, lat, lon, alt, secs)) {
++            if (gpsLog.points++)
++                gpsLog.meters += gpsDistance(gpsLog.lastLat, gpsLog.lastLon, lat, lon);
++            else
++                first = time;
++            last = time;
++            gpsLog.lastLat = lat;
++            gpsLog.lastLon = lon;
++            addPathPoint(gpsLog.current, lat, lon, secs);
++        }
++        return true;
++    });
++    gpsLog.pending = gpsLog.points > 0;
++    gpsLog.elapsedMs = (last - first) * 1000;
++}
++
++static void showGpsTab(uint32_t tab);
++static void showTrackList(uint32_t focus);
++static void showPointList(uint32_t focus);
++
++static void closeGpsLogger(void)
++{
++    lv_obj_add_flag(gpsLog.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(gpsLog.button);
++}
++
++static void moveGpsFocus(lv_obj_t *obj, int32_t step)
++{
++    auto &chain = gpsLog.chain;
++    auto it = std::find(chain.begin(), chain.end(), obj);
++    if (it == chain.end())
++        return;
++    int32_t i = it - chain.begin();
++    do // over disabled and hidden ones
++        i += step;
++    while (i >= 0 && i < (int32_t)chain.size() &&
++           (lv_obj_has_state(chain[i], LV_STATE_DISABLED) || lv_obj_has_flag(chain[i], LV_OBJ_FLAG_HIDDEN)));
++    if (i >= 0 && i < (int32_t)chain.size())
++        lv_group_focus_obj(chain[i]);
++}
++
++static void showGpsQuestion(bool show);
++
++/**
++ * @brief keys in the GPS logger: the arrows go along the page, Esc goes back (question, details) or
++ *        closes
++ */
++static void gpsKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (key == LV_KEY_ESC) {
++        if (!lv_obj_has_flag(gpsLog.question, LV_OBJ_FLAG_HIDDEN))
++            showGpsQuestion(false);
++        else if (gpsLog.activeTab == 1 && !lv_obj_has_flag(gpsLog.trackDetail, LV_OBJ_FLAG_HIDDEN))
++            showTrackList(gpsLog.trackEntry);
++        else if (gpsLog.activeTab == 2 && !lv_obj_has_flag(gpsLog.pointDetail, LV_OBJ_FLAG_HIDDEN))
++            showPointList(gpsLog.pointEntry);
++        else
++            closeGpsLogger();
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveGpsFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *gpsButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
++                           uintptr_t data = 0)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff808080), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
++    lv_obj_add_event_cb(btn, gpsKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return btn;
++}
++
++static lv_obj_t *gpsSwitch(lv_obj_t *parent, bool on, lv_event_cb_t cb, uintptr_t data)
++{
++    lv_obj_t *sw = lv_switch_create(parent);
++    lv_obj_set_size(sw, 46, 26);
++    lv_obj_set_state(sw, LV_STATE_CHECKED, on);
++    lv_obj_set_style_outline_color(sw, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(sw, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_add_event_cb(sw, cb, LV_EVENT_VALUE_CHANGED, (void *)data);
++    lv_obj_add_event_cb(sw, gpsKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return sw;
++}
++
++// a scrolling list of rows, each a button with a title and a line below it, and optionally a switch
++static lv_obj_t *gpsListRow(lv_obj_t *list, const char *title, const char *detail, lv_event_cb_t cb, uintptr_t data,
++                            lv_obj_t **sw = nullptr, bool on = false, lv_event_cb_t swCb = nullptr)
++{
++    int32_t rowW = lv_obj_get_content_width(list);
++    lv_obj_t *row = lv_obj_create(list);
++    lv_obj_remove_style_all(row);
++    lv_obj_set_size(row, LV_PCT(100), 40);
++    lv_obj_remove_flag(row, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    int32_t btnW = sw ? rowW - 54 : rowW;
++    lv_obj_t *btn = gpsButton(row, "", 0, 0, btnW, 40, cb, data);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xff202020), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(btn, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *name = lv_obj_get_child(btn, 0);
++    lv_label_set_text(name, title);
++    lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
++    lv_obj_set_width(name, btnW - 12);
++    lv_obj_align(name, LV_ALIGN_TOP_LEFT, 0, 1);
++    lv_obj_t *line = lv_label_create(btn);
++    lv_label_set_text(line, detail);
++    lv_label_set_long_mode(line, LV_LABEL_LONG_DOT);
++    lv_obj_set_width(line, btnW - 12);
++    lv_obj_set_style_text_font(line, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(line, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align(line, LV_ALIGN_BOTTOM_LEFT, 0, -1);
++    gpsLog.chain.push_back(btn);
++    if (sw) {
++        *sw = gpsSwitch(row, on, swCb, data);
++        lv_obj_align(*sw, LV_ALIGN_RIGHT_MID, 0, 0);
++        gpsLog.chain.push_back(*sw);
++    }
++    return btn;
++}
++
++static void setGpsRemoveArmed(lv_obj_t *btn, bool armed)
++{
++    gpsLog.removeArmed = armed;
++    lv_label_set_text(lv_obj_get_child(btn, 0), armed ? _("Sure?") : _("Delete"));
++    lv_obj_set_style_bg_color(btn, lv_color_hex(armed ? 0xffc62828 : 0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++}
++
++// the focus chain starts with the tabs
++static void startGpsChain(void)
++{
++    gpsLog.chain.assign(gpsLog.tab, gpsLog.tab + 3);
++    gpsLog.chain.push_back(gpsLog.close);
++}
++
++static void showTrackOnMap(GpsTrack &t)
++{
++    if (!t.shown) {
++        t.shown = true;
++        loadTrackPath(t, trackPath(t.name).c_str());
++    }
++    if (!t.path.empty())
++        gpsView->showMapArea(t.latMin, t.lonMin, t.latMax, t.lonMax);
++}
++
++static void showTrackDetail(uint32_t i)
++{
++    GpsTrack &t = gpsLog.tracks[i];
++    gpsLog.trackEntry = i;
++    lv_obj_add_flag(gpsLog.trackList, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(gpsLog.trackNote, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(gpsLog.styleButton, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(gpsLog.colorButton, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.trackDetail, LV_OBJ_FLAG_HIDDEN);
++    lv_label_set_text(gpsLog.trackTitle, t.name.c_str());
++
++    // the intervals it was logged with
++    loadTrackPath(t, trackPath(t.name).c_str());
++    std::set<uint16_t> secs;
++    for (auto &p : t.path)
++        secs.insert(p.secs);
++    char time[16], dist[16], buf[200];
++    durationText(t.seconds, time, sizeof(time));
++    distanceText(t.meters, dist, sizeof(dist));
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %s\n%s, %s\n%s:", (unsigned)t.points, pointsWord(t.points), time, dist, _("Interval"));
++    for (uint16_t s : secs)
++        len += lv_snprintf(buf + len, sizeof(buf) - len, s >= 60 && s % 60 == 0 ? " %um" : " %us", s >= 60 && s % 60 == 0 ? s / 60 : s);
++    lv_label_set_text(gpsLog.trackInfo, buf);
++    if (!t.shown)
++        t.path.clear();
++    setGpsRemoveArmed(gpsLog.trackRemove, false);
++
++    startGpsChain();
++    for (uint32_t c = 0; c < lv_obj_get_child_count(gpsLog.trackDetail); c++) {
++        lv_obj_t *child = lv_obj_get_child(gpsLog.trackDetail, c);
++        if (lv_obj_check_type(child, &lv_button_class))
++            gpsLog.chain.push_back(child);
++    }
++    lv_group_focus_obj(gpsLog.chain[4]);
++}
++
++static void updateStyleButtons(void)
++{
++    lv_label_set_text_fmt(lv_obj_get_child(gpsLog.styleButton, 0), "%s: %s", _("Show"), _(gpsStyleNames[gpsLog.style]));
++    lv_obj_set_state(gpsLog.colorButton, LV_STATE_CHECKED, gpsLog.colors);
++}
++
++/**
++ * @brief tracks tab: how tracks look on the map, and the saved tracks, newest first, with a switch to
++ *        show each on the map; a tap shows its details
++ */
++static void showTrackList(uint32_t focus)
++{
++    lv_obj_add_flag(gpsLog.trackDetail, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.trackList, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.trackNote, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.styleButton, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.colorButton, LV_OBJ_FLAG_HIDDEN);
++    updateStyleButtons();
++    lv_obj_clean(gpsLog.trackList);
++    startGpsChain();
++    gpsLog.chain.push_back(gpsLog.styleButton);
++    gpsLog.chain.push_back(gpsLog.colorButton);
++    lv_obj_t *target = nullptr;
++    for (uint32_t i = 0; i < gpsLog.tracks.size(); i++) {
++        GpsTrack &t = gpsLog.tracks[i];
++        char time[16], dist[16], detail[48];
++        durationText(t.seconds, time, sizeof(time));
++        distanceText(t.meters, dist, sizeof(dist));
++        lv_snprintf(detail, sizeof(detail), "%u pts, %s, %s", (unsigned)t.points, time, dist);
++        lv_obj_t *sw;
++        lv_obj_t *btn = gpsListRow(
++            gpsLog.trackList, t.name.c_str(), detail, [](lv_event_t *e) { showTrackDetail((uintptr_t)lv_event_get_user_data(e)); },
++            i, &sw, t.shown, [](lv_event_t *e) {
++                GpsTrack &t = gpsLog.tracks[(uintptr_t)lv_event_get_user_data(e)];
++                t.shown = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
++                if (t.shown)
++                    loadTrackPath(t, trackPath(t.name).c_str());
++                else
++                    t.path.clear();
++                invalidateGpsMap();
++            });
++        if (i == focus)
++            target = btn;
++    }
++    if (!gpsView->hasSdCard())
++        lv_label_set_text(gpsLog.trackNote, _("No SD card"));
++    else
++        lv_label_set_text(gpsLog.trackNote, gpsLog.tracks.empty() ? _("No saved tracks yet") : "");
++    lv_group_focus_obj(target ? target : gpsLog.tab[1]);
++}
++
++static void showPointDetail(uint32_t i)
++{
++    GpsPoint &p = gpsLog.savedPoints[i];
++    gpsLog.pointEntry = i;
++    lv_obj_add_flag(gpsLog.pointList, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(gpsLog.pointNote, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(lv_obj_get_parent(gpsLog.pointsSwitch), LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(gpsLog.savePoint, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.pointDetail, LV_OBJ_FLAG_HIDDEN);
++    lv_label_set_text(gpsLog.pointTitle, p.name.c_str());
++    char buf[120], when[32] = "";
++    time_t t = p.time;
++    if (VALID_TIME(t)) {
++        std::tm tm{};
++        localtime_r(&t, &tm);
++        strftime(when, sizeof(when), "%Y-%m-%d %H:%M", &tm);
++    }
++    snprintf(buf, sizeof(buf), "%.5f %.5f\n%s %ld m\n%s", p.lat * 1e-7, p.lon * 1e-7, _("Altitude"), (long)p.alt, when);
++    lv_label_set_text(gpsLog.pointInfo, buf);
++    setGpsRemoveArmed(gpsLog.pointRemove, false);
++    startGpsChain();
++    for (uint32_t c = 0; c < lv_obj_get_child_count(gpsLog.pointDetail); c++) {
++        lv_obj_t *child = lv_obj_get_child(gpsLog.pointDetail, c);
++        if (lv_obj_check_type(child, &lv_button_class))
++            gpsLog.chain.push_back(child);
++    }
++    lv_group_focus_obj(gpsLog.chain[4]);
++}
++
++/**
++ * @brief points tab: save the current position, a switch to show the points on the map, and the
++ *        saved points, newest first; a tap shows its details
++ */
++static void showPointList(uint32_t focus)
++{
++    lv_obj_add_flag(gpsLog.pointDetail, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.pointList, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.pointNote, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(lv_obj_get_parent(gpsLog.pointsSwitch), LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(gpsLog.savePoint, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_set_state(gpsLog.pointsSwitch, LV_STATE_CHECKED, gpsLog.showPoints);
++    lv_obj_set_state(gpsLog.savePoint, LV_STATE_DISABLED, !gpsView->hasSdCard());
++    lv_obj_clean(gpsLog.pointList);
++    startGpsChain();
++    gpsLog.chain.push_back(gpsLog.savePoint);
++    gpsLog.chain.push_back(gpsLog.pointsSwitch);
++    lv_obj_t *target = nullptr;
++    for (int32_t i = gpsLog.savedPoints.size() - 1; i >= 0; i--) {
++        GpsPoint &p = gpsLog.savedPoints[i];
++        char detail[48];
++        snprintf(detail, sizeof(detail), "%.5f %.5f", p.lat * 1e-7, p.lon * 1e-7);
++        lv_obj_t *btn = gpsListRow(gpsLog.pointList, p.name.c_str(), detail,
++                                   [](lv_event_t *e) { showPointDetail((uintptr_t)lv_event_get_user_data(e)); }, i);
++        if ((uint32_t)i == focus)
++            target = btn;
++    }
++    if (!gpsView->hasSdCard())
++        lv_label_set_text(gpsLog.pointNote, _("No SD card"));
++    else
++        lv_label_set_text(gpsLog.pointNote, gpsLog.savedPoints.empty() ? _("No saved points yet") : "");
++    lv_group_focus_obj(target ? target : gpsLog.tab[2]);
++}
++
++static void saveCurrentPoint(void)
++{
++    int32_t lat, lon, alt;
++    uint32_t time, sats;
++    if (!getGpsFix || !getGpsFix(&lat, &lon, &alt, &time, &sats)) {
++        lv_label_set_text(gpsLog.pointNote, _("No GPS fix yet"));
++        return;
++    }
++    uint32_t number = 1;
++    for (auto &p : gpsLog.savedPoints) {
++        unsigned n;
++        if (sscanf(p.name.c_str(), "Point %u", &n) == 1)
++            number = std::max<uint32_t>(number, n + 1);
++    }
++    char name[40];
++    time_t t = time;
++    size_t len = lv_snprintf(name, sizeof(name), "Point %u", (unsigned)number);
++    if (VALID_TIME(t)) {
++        std::tm tm{};
++        localtime_r(&t, &tm);
++        strftime(name + len, sizeof(name) - len, ", %d-%m %H:%M", &tm);
++    }
++    gpsLog.savedPoints.push_back({time, lat, lon, alt, name});
++    if (!savePoints()) {
++        gpsLog.savedPoints.pop_back();
++        lv_label_set_text(gpsLog.pointNote, _("Cannot write to the SD card"));
++        return;
++    }
++    invalidateGpsMap();
++    showPointList(gpsLog.savedPoints.size() - 1);
++}
++
++static void showGpsTab(uint32_t tab)
++{
++    gpsLog.activeTab = tab;
++    for (uint32_t i = 0; i < 3; i++) {
++        lv_obj_set_state(gpsLog.tab[i], LV_STATE_CHECKED, i == tab);
++        if (i == tab)
++            lv_obj_remove_flag(gpsLog.page[i], LV_OBJ_FLAG_HIDDEN);
++        else
++            lv_obj_add_flag(gpsLog.page[i], LV_OBJ_FLAG_HIDDEN);
++    }
++    if (tab == 0) {
++        startGpsChain();
++        for (lv_obj_t *obj : {gpsLog.minus, gpsLog.plus, gpsLog.startStop})
++            gpsLog.chain.push_back(obj);
++        updateGpsStatus();
++        lv_group_focus_obj(gpsLog.tab[0]);
++    } else if (tab == 1) {
++        loadGpsFiles();
++        showTrackList(UINT32_MAX);
++    } else {
++        loadGpsFiles();
++        showPointList(UINT32_MAX);
++    }
++}
++
++static void setDiscardArmed(bool armed)
++{
++    gpsLog.discardArmed = armed;
++    lv_label_set_text(lv_obj_get_child(gpsLog.discard, 0), armed ? _("Sure?") : _("Discard"));
++    lv_obj_set_style_bg_color(gpsLog.discard, lv_color_hex(armed ? 0xffc62828 : 0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++}
++
++static std::vector<lv_obj_t *> gpsChainBeforeQuestion;
++
++/**
++ * @brief Save, Discard or Continue when logging is stopped (or for a track from before a restart);
++ *        logging waits while it's open
++ */
++static void showGpsQuestion(bool show)
++{
++    if (show) {
++        if (gpsLog.logging && !gpsLog.asking) {
++            gpsLog.elapsedMs += millis() - gpsLog.startMs;
++            gpsLog.asking = true;
++        }
++        char time[16], dist[16];
++        durationText(loggedSeconds(), time, sizeof(time));
++        distanceText(gpsLog.meters, dist, sizeof(dist));
++        lv_label_set_text(gpsLog.questionTitle, gpsLog.logging ? _("Stop logging?") : _("Unsaved track"));
++        lv_label_set_text_fmt(gpsLog.questionText, "%u %s, %s, %s", (unsigned)gpsLog.points, pointsWord(gpsLog.points), time, dist);
++        setDiscardArmed(false);
++        lv_obj_remove_flag(gpsLog.question, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(gpsLog.question);
++        gpsChainBeforeQuestion = gpsLog.chain;
++        gpsLog.chain.clear();
++        for (uint32_t c = 0; c < lv_obj_get_child_count(gpsLog.question); c++) {
++            lv_obj_t *child = lv_obj_get_child(gpsLog.question, c);
++            if (lv_obj_check_type(child, &lv_button_class))
++                gpsLog.chain.push_back(child);
++        }
++        lv_group_focus_obj(gpsLog.chain[0]);
++    } else {
++        // Continue
++        lv_obj_add_flag(gpsLog.question, LV_OBJ_FLAG_HIDDEN);
++        gpsLog.chain = gpsChainBeforeQuestion;
++        if (gpsLog.logging) {
++            gpsLog.asking = false;
++            gpsLog.startMs = millis();
++        } else if (gpsLog.pending) {
++            startLogging(true);
++        }
++        updateGpsStatus();
++        updateGpsTile();
++        lv_group_focus_obj(gpsLog.startStop);
++    }
++}
++
++static void answerGpsQuestion(bool save)
++{
++    if (!save && !gpsLog.discardArmed) {
++        setDiscardArmed(true);
++        return;
++    }
++    if (save && !saveTrack()) {
++        lv_label_set_text(gpsLog.questionText, _("Cannot write to the SD card"));
++        return;
++    }
++    if (!save)
++        SDFs.remove(gpsCurrentFile);
++    endLogging();
++    lv_obj_add_flag(gpsLog.question, LV_OBJ_FLAG_HIDDEN);
++    gpsLog.chain = gpsChainBeforeQuestion;
++    updateGpsStatus();
++    updateGpsTile();
++    lv_group_focus_obj(gpsLog.startStop);
++}
++
++// RGB565A8 GPS logger icon: a map pin over a dotted trail, white like the heart icon
++static const lv_image_dsc_t *gpsLoggerIcon(void)
++{
++    constexpr int size = appIconSize;
++    static uint8_t *data;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++) {
++                for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
++                    // pin: a circle with a hole, narrowing down to its tip at (22, 26)
++                    float d2 = (px - 22) * (px - 22) + (py - 11) * (py - 11);
++                    bool head = d2 <= 8 * 8 && d2 >= 3.2f * 3.2f;
++                    bool point = py >= 11 && py <= 26 && std::fabs(px - 22) <= 7.2f * (26 - py) / 15 && d2 >= 3.2f * 3.2f;
++                    // trail of dots from the pin's tip to the bottom left
++                    bool dots = false;
++                    for (auto &dot : {std::make_pair(18.0f, 29.5f), std::make_pair(12.0f, 31.0f), std::make_pair(6.5f, 28.0f)})
++                        dots |= (px - dot.first) * (px - dot.first) + (py - dot.second) * (py - dot.second) <= 2.2f * 2.2f;
++                    inside += head || point || dots;
++                }
++            }
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++void TFTView_320x240::createGpsLoggerButton(void)
++{
++    gpsView = this;
++    gpsLog.button = createAppTile(gpsLoggerIcon(), _("GPS logger"), ui_event_gps_logger, &gpsLog.label);
++    loadGpsPrefs();
++    updateGpsTile();
++    lv_timer_create(gpsLoggerTick, 1000, NULL);
++}
++
++/**
++ * @brief the GPS logger over the whole home panel (like the alarms), with three tabs: the logger
++ *        (status, interval, start / stop), the saved tracks and the saved points
++ */
++void TFTView_320x240::createGpsLogger(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    gpsLog.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 6, rowH = 30, closeW = 36;
++    int32_t top = gap + rowH + 6, pageH = h - top;
++
++    // tabs and close
++    static const char *tabNames[] = {"Logger", "Tracks", "Points"};
++    int32_t tabW = (w - 2 * gap - closeW - 3 * 4) / 3;
++    for (uint32_t i = 0; i < 3; i++) {
++        lv_obj_t *tab = gpsLog.tab[i] = gpsButton(panel, _(tabNames[i]), gap + i * (tabW + 4), gap, tabW, rowH,
++                                                  [](lv_event_t *e) { showGpsTab((uintptr_t)lv_event_get_user_data(e)); }, i);
++        lv_obj_set_style_bg_color(tab, lv_color_hex(0xff505050), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(tab, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_CHECKED);
++        lv_obj_set_style_text_color(tab, lv_color_hex(0xff000000), LV_PART_MAIN | LV_STATE_CHECKED);
++    }
++    gpsLog.close = gpsButton(panel, "X", w - gap - closeW, gap, closeW, rowH, [](lv_event_t *e) { closeGpsLogger(); });
++
++    for (uint32_t i = 0; i < 3; i++) {
++        lv_obj_t *page = gpsLog.page[i] = lv_obj_create(panel);
++        lv_obj_remove_style_all(page);
++        lv_obj_set_pos(page, 0, top);
++        lv_obj_set_size(page, w, pageH);
++        lv_obj_remove_flag(page, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    }
++
++    // logger tab: status, details, the interval with its color on the map, start / stop
++    lv_obj_t *page = gpsLog.page[0];
++    gpsLog.status = lv_label_create(page);
++    lv_obj_set_style_text_font(gpsLog.status, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(gpsLog.status, gap, 0);
++    gpsLog.info = lv_label_create(page);
++    lv_obj_set_width(gpsLog.info, w - 2 * gap);
++    lv_label_set_long_mode(gpsLog.info, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(gpsLog.info, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(gpsLog.info, gap, 28);
++
++    int32_t intervalY = pageH - gap - 2 * rowH - 10;
++    lv_obj_t *every = lv_label_create(page);
++    lv_label_set_text(every, _("GPS every"));
++    lv_obj_set_pos(every, gap, intervalY + 7);
++    int32_t valueX = w - gap - 2 * 40 - 4 - 84;
++    gpsLog.minus = gpsButton(page, "-", valueX, intervalY, 40, rowH, [](lv_event_t *e) {
++        if (gpsLog.interval > 0)
++            gpsLog.interval--;
++        // the new interval is used from now on, also by a track being logged
++        if (gpsLog.logging && setGpsUpdateInterval)
++            setGpsUpdateInterval(gpsIntervals[gpsLog.interval].secs);
++        saveGpsPrefs();
++        updateGpsStatus();
++    });
++    gpsLog.swatch = lv_obj_create(page);
++    lv_obj_remove_style_all(gpsLog.swatch);
++    lv_obj_set_size(gpsLog.swatch, 12, 12);
++    lv_obj_set_style_radius(gpsLog.swatch, LV_RADIUS_CIRCLE, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(gpsLog.swatch, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(gpsLog.swatch, valueX + 40 + 8, intervalY + rowH / 2 - 6);
++    gpsLog.intervalLabel = lv_label_create(page);
++    lv_obj_set_width(gpsLog.intervalLabel, 60);
++    lv_obj_set_style_text_align(gpsLog.intervalLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(gpsLog.intervalLabel, valueX + 40 + 22, intervalY + 7);
++    gpsLog.plus = gpsButton(page, "+", w - gap - 40, intervalY, 40, rowH, [](lv_event_t *e) {
++        if (gpsLog.interval < gpsIntervalCount - 1)
++            gpsLog.interval++;
++        if (gpsLog.logging && setGpsUpdateInterval)
++            setGpsUpdateInterval(gpsIntervals[gpsLog.interval].secs);
++        saveGpsPrefs();
++        updateGpsStatus();
++    });
++    gpsLog.startStop = gpsButton(page, "", gap, pageH - gap - rowH - 4, w - 2 * gap, rowH + 4, [](lv_event_t *e) {
++        if (gpsLog.logging || gpsLog.pending) {
++            showGpsQuestion(true);
++        } else {
++            startLogging(false);
++            updateGpsStatus();
++            updateGpsTile();
++        }
++    });
++
++    // tracks tab: map style and color key, the list, or the details of a track
++    page = gpsLog.page[1];
++    int32_t halfW = (w - 2 * gap - 6) / 2;
++    gpsLog.styleButton = gpsButton(page, "", gap, 0, halfW, rowH, [](lv_event_t *e) {
++        gpsLog.style = (gpsLog.style + 1) % 3;
++        saveGpsPrefs();
++        updateStyleButtons();
++        invalidateGpsMap();
++    });
++    gpsLog.colorButton = gpsButton(page, _("Interval colors"), gap + halfW + 6, 0, halfW, rowH, [](lv_event_t *e) {
++        gpsLog.colors = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
++        saveGpsPrefs();
++        invalidateGpsMap();
++    });
++    lv_obj_add_flag(gpsLog.colorButton, LV_OBJ_FLAG_CHECKABLE);
++    lv_obj_set_style_bg_color(gpsLog.colorButton, lv_color_hex(0xff505050), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(gpsLog.colorButton, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_CHECKED);
++    lv_obj_set_style_text_color(gpsLog.colorButton, lv_color_hex(0xff000000), LV_PART_MAIN | LV_STATE_CHECKED);
++
++    auto list = [&](lv_obj_t *page, int32_t y) {
++        lv_obj_t *obj = lv_obj_create(page);
++        lv_obj_remove_style_all(obj);
++        lv_obj_set_pos(obj, gap, y);
++        lv_obj_set_size(obj, w - 2 * gap, pageH - y - 2);
++        lv_obj_set_flex_flow(obj, LV_FLEX_FLOW_COLUMN);
++        lv_obj_set_style_pad_row(obj, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_all(obj, 2, LV_PART_MAIN | LV_STATE_DEFAULT); // room for the focus outline
++        lv_obj_set_scroll_dir(obj, LV_DIR_VER);
++        lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
++        return obj;
++    };
++    auto note = [&](lv_obj_t *page, int32_t y) {
++        lv_obj_t *obj = lv_label_create(page);
++        lv_obj_set_width(obj, w - 2 * gap);
++        lv_obj_set_style_text_color(obj, lv_color_hex(0xff909090), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_pos(obj, gap, y);
++        lv_label_set_text(obj, "");
++        return obj;
++    };
++    auto detail = [&](lv_obj_t *page, lv_obj_t **title, lv_obj_t **info, lv_obj_t **remove, lv_event_cb_t onMap,
++                      lv_event_cb_t onRemove, lv_event_cb_t onBack) {
++        lv_obj_t *obj = lv_obj_create(page);
++        lv_obj_remove_style_all(obj);
++        lv_obj_set_size(obj, w, pageH);
++        lv_obj_remove_flag(obj, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++        lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
++        *title = lv_label_create(obj);
++        lv_obj_set_width(*title, w - 2 * gap);
++        lv_label_set_long_mode(*title, LV_LABEL_LONG_DOT);
++        lv_obj_set_pos(*title, gap, 0);
++        *info = lv_label_create(obj);
++        lv_obj_set_width(*info, w - 2 * gap);
++        lv_label_set_long_mode(*info, LV_LABEL_LONG_WRAP);
++        lv_obj_set_style_text_font(*info, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_pos(*info, gap, 24);
++        int32_t buttonW = (w - 2 * gap - 2 * 6) / 3, y = pageH - gap - rowH;
++        gpsButton(obj, _("On map"), gap, y, buttonW, rowH, onMap);
++        *remove = gpsButton(obj, _("Delete"), gap + buttonW + 6, y, buttonW, rowH, onRemove);
++        gpsButton(obj, _("Back"), gap + 2 * (buttonW + 6), y, buttonW, rowH, onBack);
++        return obj;
++    };
++
++    gpsLog.trackList = list(page, rowH + 4);
++    gpsLog.trackNote = note(page, rowH + 12);
++    gpsLog.trackDetail = detail(
++        page, &gpsLog.trackTitle, &gpsLog.trackInfo, &gpsLog.trackRemove,
++        [](lv_event_t *e) { showTrackOnMap(gpsLog.tracks[gpsLog.trackEntry]); },
++        [](lv_event_t *e) {
++            if (!gpsLog.removeArmed) {
++                setGpsRemoveArmed(gpsLog.trackRemove, true);
++                return;
++            }
++            SDFs.remove(trackPath(gpsLog.tracks[gpsLog.trackEntry].name).c_str());
++            gpsLog.tracks.erase(gpsLog.tracks.begin() + gpsLog.trackEntry);
++            invalidateGpsMap();
++            showTrackList(gpsLog.tracks.empty() ? UINT32_MAX : std::min<uint32_t>(gpsLog.trackEntry, gpsLog.tracks.size() - 1));
++        },
++        [](lv_event_t *e) { showTrackList(gpsLog.trackEntry); });
++
++    // points tab: save the position and show the points on the map, the list, or the details of a point
++    page = gpsLog.page[2];
++    gpsLog.savePoint = gpsButton(page, _("Save position"), gap, 0, w - 2 * gap - 100, rowH, [](lv_event_t *e) { saveCurrentPoint(); });
++    lv_obj_t *onMap = lv_obj_create(page);
++    lv_obj_remove_style_all(onMap);
++    lv_obj_set_size(onMap, 92, rowH);
++    lv_obj_set_pos(onMap, w - gap - 92, 0);
++    lv_obj_remove_flag(onMap, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    lv_obj_t *onMapLabel = lv_label_create(onMap);
++    lv_label_set_text(onMapLabel, _("Map"));
++    lv_obj_align(onMapLabel, LV_ALIGN_LEFT_MID, 0, 0);
++    gpsLog.pointsSwitch = gpsSwitch(onMap, gpsLog.showPoints, [](lv_event_t *e) {
++        gpsLog.showPoints = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
++        saveGpsPrefs();
++        invalidateGpsMap();
++    }, 0);
++    lv_obj_align(gpsLog.pointsSwitch, LV_ALIGN_RIGHT_MID, 0, 0);
++    gpsLog.pointList = list(page, rowH + 4);
++    gpsLog.pointNote = note(page, rowH + 12);
++    gpsLog.pointDetail = detail(
++        page, &gpsLog.pointTitle, &gpsLog.pointInfo, &gpsLog.pointRemove,
++        [](lv_event_t *e) {
++            GpsPoint &p = gpsLog.savedPoints[gpsLog.pointEntry];
++            if (!gpsLog.showPoints) {
++                gpsLog.showPoints = true;
++                saveGpsPrefs();
++            }
++            gpsView->showMapArea(p.lat, p.lon, p.lat, p.lon);
++        },
++        [](lv_event_t *e) {
++            if (!gpsLog.removeArmed) {
++                setGpsRemoveArmed(gpsLog.pointRemove, true);
++                return;
++            }
++            gpsLog.savedPoints.erase(gpsLog.savedPoints.begin() + gpsLog.pointEntry);
++            savePoints();
++            invalidateGpsMap();
++            showPointList(gpsLog.savedPoints.empty() ? UINT32_MAX : std::min<uint32_t>(gpsLog.pointEntry, gpsLog.savedPoints.size() - 1));
++        },
++        [](lv_event_t *e) { showPointList(gpsLog.pointEntry); });
++
++    // the question when logging stops, over the tabs
++    lv_obj_t *question = gpsLog.question = lv_obj_create(panel);
++    add_style_panel_style(question);
++    lv_obj_set_size(question, w - 4 * gap, 132);
++    lv_obj_center(question);
++    lv_obj_set_style_border_width(question, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(question, lv_color_hex(0xff909090), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(question, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(question, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(question, LV_OBJ_FLAG_HIDDEN);
++    int32_t qw = w - 4 * gap - 4;
++    gpsLog.questionTitle = lv_label_create(question);
++    lv_obj_set_style_text_font(gpsLog.questionTitle, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align(gpsLog.questionTitle, LV_ALIGN_TOP_MID, 0, 10);
++    gpsLog.questionText = lv_label_create(question);
++    lv_obj_set_width(gpsLog.questionText, qw - 2 * gap);
++    lv_obj_set_style_text_align(gpsLog.questionText, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_long_mode(gpsLog.questionText, LV_LABEL_LONG_WRAP);
++    lv_obj_align(gpsLog.questionText, LV_ALIGN_TOP_MID, 0, 44);
++    int32_t qButtonW = (qw - 2 * gap - 2 * 6) / 3, qy = 132 - 4 - gap - rowH;
++    lv_obj_t *save = gpsButton(question, _("Save"), gap, qy, qButtonW, rowH, [](lv_event_t *e) { answerGpsQuestion(true); });
++    lv_obj_set_style_bg_color(save, lv_color_hex(0xff2e7d32), LV_PART_MAIN | LV_STATE_DEFAULT);
++    gpsLog.discard = gpsButton(question, _("Discard"), gap + qButtonW + 6, qy, qButtonW, rowH,
++                               [](lv_event_t *e) { answerGpsQuestion(false); });
++    gpsButton(question, _("Continue"), gap + 2 * (qButtonW + 6), qy, qButtonW, rowH, [](lv_event_t *e) { showGpsQuestion(false); });
++}
++
++void TFTView_320x240::ui_event_gps_logger(lv_event_t *e)
++{
++    if (!gpsLog.panel)
++        THIS->createGpsLogger();
++    lv_obj_clear_flag(gpsLog.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(gpsLog.panel);
++    if (lv_obj_has_flag(gpsLog.question, LV_OBJ_FLAG_HIDDEN)) {
++        showGpsTab(gpsLog.activeTab);
++        if (gpsLog.pending) // from before a restart
++            showGpsQuestion(true);
++    } else {
++        lv_group_focus_obj(gpsLog.chain[0]);
++    }
++}
++
++/**
++ * @brief shows the map with the given area in view: the largest zoom where it fits, centered
++ */
++void TFTView_320x240::showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax)
++{
++    ui_set_active(objects.map_button, objects.map_panel, objects.top_map_panel);
++    loadMap();
++    lv_obj_update_layout(objects.raw_map_panel);
++    int32_t w = lv_obj_get_width(objects.raw_map_panel) - 40, h = lv_obj_get_height(objects.raw_map_panel) - 40;
++    uint32_t x0, y0, x1, y1;
++    toMercator(latMax, lonMin, x0, y0);
++    toMercator(latMin, lonMax, x1, y1);
++    int zoom = 17;
++    uint64_t size = MapTileSettings::getTileSize();
++    while (zoom > 2 && (((uint64_t)(x1 - x0) * (size << zoom)) >> 32 > (uint64_t)w ||
++                        ((uint64_t)(y1 - y0) * (size << zoom)) >> 32 > (uint64_t)h))
++        zoom--;
++    // stay where we are instead of following the GPS
++    lv_obj_set_state(objects.gps_lock_button, LV_STATE_CHECKED, false);
++    map->setLocked(false);
++    map->setZoom(zoom);
++    lv_slider_set_value(objects.zoom_slider, zoom, LV_ANIM_OFF);
++    map->setScrolledPosition((latMin / 2 + latMax / 2) * 1e-7f, (lonMin / 2 + lonMax / 2) * 1e-7f);
++    updateLocationMap(map->getObjectsOnMap());
++    lv_group_focus_obj(objects.nav_button);
++}
++
++/**
++ * @brief draws the shown tracks, the track being logged and the saved points over the map, with the
++ *        color key of the intervals when tracks are colored by them
++ */
++void TFTView_320x240::ui_event_gps_overlay(lv_event_t *e)
++{
++    if (!THIS->map)
++        return;
++    std::vector<const GpsTrack *> tracks;
++    for (auto &t : gpsLog.tracks)
++        if (t.shown && !t.path.empty())
++            tracks.push_back(&t);
++    if (!gpsLog.current.path.empty() && (gpsLog.logging || gpsLog.pending))
++        tracks.push_back(&gpsLog.current);
++    bool points = gpsLog.showPoints && !gpsLog.savedPoints.empty();
++    if (tracks.empty() && !points)
++        return;
++
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_obj_t *panel = lv_event_get_target_obj(e);
++    lv_area_t area;
++    lv_obj_get_coords(panel, &area);
++    int32_t originX, originY;
++    THIS->map->getOrigin(originX, originY);
++    originX -= area.x1;
++    originY -= area.y1;
++    uint64_t world = (uint64_t)MapTileSettings::getTileSize() << MapTileSettings::getZoomLevel();
++    auto screen = [&](uint32_t mx, uint32_t my, int32_t &x, int32_t &y) {
++        x = (int32_t)(((uint64_t)mx * world) >> 32) - originX;
++        y = (int32_t)(((uint64_t)my * world) >> 32) - originY;
++    };
++    auto visible = [&](int32_t x, int32_t y, int32_t margin) {
++        return x >= area.x1 - margin && x <= area.x2 + margin && y >= area.y1 - margin && y <= area.y2 + margin;
++    };
++
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.width = 2;
++    line.round_start = 1;
++    line.round_end = 1;
++    lv_draw_rect_dsc_t dot;
++    lv_draw_rect_dsc_init(&dot);
++    dot.radius = LV_RADIUS_CIRCLE;
++    dot.border_width = 1;
++    dot.border_color = lv_color_hex(0xff202020);
++    lv_draw_triangle_dsc_t head;
++    lv_draw_triangle_dsc_init(&head);
++
++    bool used[gpsIntervalCount] = {};
++    for (const GpsTrack *t : tracks) {
++        // skip points too close to the last one drawn, so long tracks stay quick when zoomed out
++        int32_t minDist = gpsLog.style == eGpsLine ? 2 : 7;
++        int32_t px = 0, py = 0;
++        bool first = true;
++        for (const GpsPathPoint &p : t->path) {
++            int32_t x, y;
++            screen(p.mx, p.my, x, y);
++            if (!first && std::abs(x - px) < minDist && std::abs(y - py) < minDist)
++                continue;
++            lv_color_t color = lv_color_hex(gpsLog.colors ? gpsIntervalColor(p.secs) : gpsPlainColor);
++            if (gpsLog.colors)
++                for (uint32_t i = 0; i < gpsIntervalCount; i++)
++                    if (gpsIntervalColor(p.secs) == gpsIntervals[i].color)
++                        used[i] = true;
++            if (!first && gpsLog.style != eGpsPoints) {
++                float dx = x - px, dy = y - py, len = std::sqrt(dx * dx + dy * dy);
++                line.color = color;
++                line.p1.x = px;
++                line.p1.y = py;
++                line.p2.x = x;
++                line.p2.y = y;
++                if (gpsLog.style == eGpsArrows) {
++                    // from dot to dot, with the head at the end
++                    line.p1.x = px + dx * 4 / len;
++                    line.p1.y = py + dy * 4 / len;
++                    line.p2.x = x - dx * 9 / len;
++                    line.p2.y = y - dy * 9 / len;
++                }
++                if (visible(x, y, 0) || visible(px, py, 0) || len > 40)
++                    lv_draw_line(layer, &line);
++                if (gpsLog.style == eGpsArrows && len >= 14 && visible(x, y, 10)) {
++                    float ux = dx / len, uy = dy / len;
++                    float tipX = x - ux * 4, tipY = y - uy * 4;
++                    head.color = color;
++                    head.opa = LV_OPA_COVER;
++                    head.p[0].x = tipX;
++                    head.p[0].y = tipY;
++                    head.p[1].x = tipX - ux * 7 - uy * 4;
++                    head.p[1].y = tipY - uy * 7 + ux * 4;
++                    head.p[2].x = tipX - ux * 7 + uy * 4;
++                    head.p[2].y = tipY - uy * 7 - ux * 4;
++                    lv_draw_triangle(layer, &head);
++                }
++            }
++            if (gpsLog.style != eGpsLine && visible(x, y, 4)) {
++                dot.bg_color = color;
++                lv_area_t a = {x - 3, y - 3, x + 3, y + 3};
++                lv_draw_rect(layer, &dot, &a);
++            }
++            px = x;
++            py = y;
++            first = false;
++        }
++    }
++
++    if (points) {
++        lv_draw_label_dsc_t label;
++        lv_draw_label_dsc_init(&label);
++        label.font = &ui_font_montserrat_12;
++        label.color = lv_color_hex(0xff000000);
++        lv_draw_rect_dsc_t marker;
++        lv_draw_rect_dsc_init(&marker);
++        marker.bg_color = lv_color_hex(gpsPointColor);
++        marker.border_width = 2;
++        marker.border_color = lv_color_hex(0xffffffff);
++        marker.radius = 2;
++        for (auto &p : gpsLog.savedPoints) {
++            uint32_t mx, my;
++            int32_t x, y;
++            toMercator(p.lat, p.lon, mx, my);
++            screen(mx, my, x, y);
++            if (!visible(x, y, 60))
++                continue;
++            lv_area_t a = {x - 5, y - 5, x + 5, y + 5};
++            lv_draw_rect(layer, &marker, &a);
++            // its number next to it
++            unsigned n;
++            char buf[12];
++            if (sscanf(p.name.c_str(), "Point %u", &n) == 1) {
++                lv_snprintf(buf, sizeof(buf), "%u", n);
++                label.text = buf;
++                label.text_local = 1;
++                lv_area_t t = {x + 8, y - 8, x + 60, y + 8};
++                lv_draw_label(layer, &label, &t);
++            }
++        }
++    }
++
++    // color key at the bottom left: a dot and the interval for each one in the shown tracks
++    uint32_t keys = std::count(used, used + gpsIntervalCount, true);
++    if (keys) {
++        constexpr int32_t keyH = 15, keyW = 52, bottom = 20; // above the location label
++        lv_area_t box = {area.x1 + 4, area.y2 - bottom - (int32_t)keys * keyH - 6, area.x1 + 4 + keyW, area.y2 - bottom};
++        lv_draw_rect_dsc_t bg;
++        lv_draw_rect_dsc_init(&bg);
++        bg.bg_color = lv_color_hex(0xffffffff);
++        bg.bg_opa = LV_OPA_80;
++        bg.radius = 4;
++        lv_draw_rect(layer, &bg, &box);
++        lv_draw_label_dsc_t label;
++        lv_draw_label_dsc_init(&label);
++        label.font = &ui_font_montserrat_12;
++        label.color = lv_color_hex(0xff000000);
++        int32_t y = box.y1 + 3;
++        for (uint32_t i = 0; i < gpsIntervalCount; i++) {
++            if (!used[i])
++                continue;
++            dot.bg_color = lv_color_hex(gpsIntervals[i].color);
++            lv_area_t a = {box.x1 + 4, y + 3, box.x1 + 12, y + 11};
++            lv_draw_rect(layer, &dot, &a);
++            label.text = gpsIntervals[i].name;
++            lv_area_t t = {box.x1 + 16, y, box.x2, y + keyH};
++            lv_draw_label(layer, &label, &t);
++            y += keyH;
++        }
++    }
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -4372,6 +5922,7 @@
+     createModExpButton();
+     createTimerButton();
+     createAlarmButton();
++    createGpsLoggerButton();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
+@@ -7572,6 +9123,7 @@
+         map = new MapPanel(objects.raw_map_panel, new URLService());
+ #endif
+         map->setHomeLocationImage(objects.home_location_image);
++        lv_obj_add_event_cb(objects.raw_map_panel, ui_event_gps_overlay, LV_EVENT_DRAW_POST, NULL);
+         lv_obj_add_flag(objects.home_location_image, LV_OBJ_FLAG_CLICKABLE);
+         lv_obj_add_event_cb(objects.home_location_image, ui_event_mapNodeButton, LV_EVENT_CLICKED, (void *)ownNode);
+ 

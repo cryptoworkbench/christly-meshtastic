@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation, a timer, alarms and setting the date and time on the device. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation, a timer, alarms, a GPS logger and setting the date and time on the device. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -11,7 +11,7 @@ This fork is based on:
 | [meshtastic/firmware](https://github.com/meshtastic/firmware)         | **v2.7.26** (`v2.7.26.54e0d8d`), commit [`54e0d8d`](https://github.com/meshtastic/firmware/commit/54e0d8d0a) (2026-06-23)                                    |
 | [meshtastic/device-ui](https://github.com/meshtastic/device-ui) (MUI) | commit [`1c45ebc`](https://github.com/meshtastic/device-ui/commit/1c45ebc7433acb8ba3fe96a6f7deca9c43fa54cf) (2026-06-19), as pinned by that firmware version |
 
-The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses), apart from the small firmware hooks it needs: the timer and alarm sound and setting the clock.
+The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses), apart from the small firmware hooks it needs: the timer and alarm sound, setting the clock, and reading the GPS position and setting the GPS update interval for the GPS logger.
 
 ## What's different from Meshtastic
 
@@ -55,7 +55,7 @@ The password, its type and the messages lock are stored in `/prefs/uilock.dat` o
 
 ### Apps on the home tab
 
-Below the standard home tab entries, the seven additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Mod exp**, **Timer** and **Alarm**, always in this order. A running timer and the next alarm show their time on a second line under the name. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again.
+Below the standard home tab entries, the eight additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Mod exp**, **Timer**, **Alarm** and **GPS logger**, always in this order. A running timer and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again.
 
 ### Loved ones
 
@@ -104,6 +104,18 @@ The **Alarm** app holds up to 3 alarms, like the iPhone's. Its tile shows the ne
 
 On the T-Deck keyboard, the arrows move along the page, Up and Down turn the focused knob, Enter on a knob saves and Esc goes back.
 
+### GPS logger
+
+The **GPS logger** app (a map pin over a dotted trail) records tracks and saves single positions, and shows both on the map. It has three tabs:
+
+- **Logger** (left): whether it's logging and for how long, the number of points and the distance, and how long ago the last GPS fix came. **GPS every** sets the interval with `-` and `+`: 1, 2, 5, 10, 15 or 30 s, or 1, 2 or 5 min, each with its own color. While logging, this is also the GPS update interval of the device, so a fresh position comes in at that pace; it can be changed during a track, and afterwards the device goes back to its configured interval (the saved settings aren't touched). **Stop** asks to **Save**, **Discard** (after a "Sure?") or **Continue**; logging pauses while it asks. The tile on the home tab shows `rec 12:34` while logging.
+- **Tracks** (middle): the saved tracks, newest first, named after their start time, with the number of points, duration and distance, and a switch to show each one on the map. A tap shows its details (also the intervals it was logged with), with **On map** (opens the map zoomed to the whole track), **Delete** and **Back**. At the top, **Show** chooses how tracks are drawn: **Points**, **Arrows** (points with an arrow to the next one) or **Line** (a thin line through all points), and **Interval colors** colors each point and stretch by the interval it was logged with, with the color key at the bottom left of the map. Without it, tracks are pink.
+- **Points** (right): **Save position** saves where you are as "Point N" with the date and time; **Map** shows the saved points on the map as blue squares with their number. A tap shows the coordinates, altitude and time, with **On map**, **Delete** and **Back**.
+
+The track being logged is drawn on the map live. Everything is kept on the SD card in `GPS LOGGER`: the track being logged in `current.csv`, so it survives a restart (the app then offers to save, discard or continue it), saved tracks in `GPS LOGGER/tracks`, and the points in `points.csv`. They are plain CSV files (`time,lat,lon,alt,interval` with lat/lon in 1e-7 degrees) that can be opened on a computer. The interval and map settings are stored in `/prefs/uigpslog.dat`.
+
+On the T-Deck keyboard the arrows move along the page and Esc goes back or closes. In the simulator, `WSHTF_FAKE_GPS=lat,lon sim/run.sh` gives it a GPS position that walks around that place.
+
 ### Date and time
 
 The T-Deck has no battery-backed clock and no GPS by default, so after switching it on it only knows the time once the phone app or another node gives it. **Settings → Date & Time** (below Language), or a long press on the clock on the home tab, opens a page to set it by hand:
@@ -136,7 +148,7 @@ The UI can also be run on a Linux desktop in an X11 window with the `native-tft`
 - **With an SD card launcher** (such as [Bmorcelli's Launcher](https://github.com/bmorcelli/Launcher)): copy `.pio/build/t-deck-tft/firmware-t-deck-tft-<version>.bin` to the SD card and install it from the launcher.
 - **Over USB**: `pio run -e t-deck-tft -t upload`, or flash `firmware-t-deck-tft-<version>.factory.bin` at offset `0x0` with esptool for a fresh install.
 
-To use Loved ones, put your photos in a folder named `LOVED ONES` in the root of the SD card.
+To use Loved ones, put your photos in a folder named `LOVED ONES` in the root of the SD card. The GPS logger needs the SD card too.
 
 ## License and credits
 
