@@ -62,7 +62,12 @@ A **Calculator** button on the home tab opens a calculator with a display and a 
 
 ### Currency conversion
 
-A **Currency conversion** button below Calculator opens a converter: an amount field at the top, `+` to add an entry (up to 10, 3 by default) and `X` to close. Each entry converts one way and takes an input currency, an output currency and a multiplier; once all three are filled in, it shows the amount times the multiplier. A tap on a field opens an on-screen keyboard. On the T-Deck keyboard, Enter moves to the next field and Esc closes. The entries are saved on the device.
+A **Currency conversion** button below Calculator opens a list of conversion entries (3 empty ones by default, up to 10), with `+` to add one and `X` to close. Each entry converts one way and holds an input currency, an output currency and a multiplier, shown as `EUR > USD  x 1.08`.
+
+- **Edit** next to an entry (or tapping an empty one, or `+`) opens the edit page with the three fields, **Delete** (press twice: it asks "Sure?"), **Cancel** and **Save**.
+- Tapping an entry that is set up opens the convert page: type the amount and the result appears below it (`= 270.00 USD`); `<` goes back to the list.
+
+The on-screen keyboard only appears when a field is tapped, below the fields. On the T-Deck keyboard just type into the field with the cursor (digits and `.` with Alt); Enter moves From → To → Multiplier and then saves. The entries are saved on the device.
 
 ## Building
 
