@@ -53,7 +53,9 @@ class ClockSetter : public concurrency::OSThread
         if (utc) {
             pending = 0;
             struct timeval tv = {.tv_sec = (time_t)utc, .tv_usec = 0};
-            if (perhapsSetRTC(RTCQualityNTP, &tv, true) != RTCSetResultSuccess)
+            if (perhapsSetRTC(RTCQualityNTP, &tv, true) == RTCSetResultSuccess)
+                LOG_INFO("Time set from the UI: %u", utc);
+            else
                 LOG_WARN("Time %u from the UI not accepted", utc);
         }
         return INT32_MAX;

@@ -86,7 +86,7 @@
 +    uint32_t day = lv_roller_get_selected(dateTime.knob[0]);
 +    if (lv_roller_get_option_count(dateTime.knob[0]) == days)
 +        return;
-+    char options[31 * 3];
++    char options[31 * 3 + 1]; // + 1 for the \0 written after the last entry
 +    for (uint32_t i = 0; i < days; i++)
 +        lv_snprintf(options + i * 3, 4, "%02u\n", (unsigned)i + 1);
 +    options[days * 3 - 1] = '\0';
@@ -192,7 +192,7 @@
 +    // the knobs; the date ones are filled when the page is opened
 +    constexpr int32_t knobY = 22;
 +    static const int32_t knobX[] = {0, 38, 88, 156, 200}, knobW[] = {34, 46, 54, 34, 34};
-+    static char hours[24 * 3], minutes[60 * 3], years[31 * 5];
++    static char hours[24 * 3 + 1], minutes[60 * 3 + 1], years[31 * 5 + 1]; // + 1 for the last \0
 +    for (int i = 0; i < 24; i++)
 +        lv_snprintf(hours + i * 3, 4, "%02d\n", i);
 +    hours[24 * 3 - 1] = '\0';

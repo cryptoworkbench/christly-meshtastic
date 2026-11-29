@@ -298,7 +298,7 @@
 +    button("X", w - gap - 40, gap, 40, rowH, 1);
 +
 +    // the two knobs, 00-59 each, endless like a slot machine reel
-+    static char options[60 * 3];
++    static char options[60 * 3 + 1]; // + 1 for the \0 written after the last entry
 +    for (int i = 0; i < 60; i++)
 +        lv_snprintf(options + i * 3, 4, "%02d\n", i);
 +    options[60 * 3 - 1] = '\0';
