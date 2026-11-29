@@ -1,0 +1,17 @@
+--- a/source/input/I2CKeyboardInputDriver.cpp
++++ b/source/input/I2CKeyboardInputDriver.cpp
+@@ -84,8 +84,12 @@
+     uint8_t bytes = Wire.requestFrom(address, 1);
+     if (Wire.available() > 0 && bytes > 0) {
+         keyValue = Wire.read();
+-        // ignore empty reads and keycode 224(E0, shift-0 on T-Deck) which causes internal issues
+-        if (keyValue != (char)0x00 && keyValue != (char)0xE0) {
++        // keycode 224 (E0) is Shift + microphone, the key with the 0 printed on it: type 0 (as is,
++        // a negative char value causes internal issues); the microphone alone or with Alt sends nothing
++        if (keyValue == (char)0xE0)
++            keyValue = '0';
++        // ignore empty reads
++        if (keyValue != (char)0x00) {
+             data->state = LV_INDEV_STATE_PRESSED;
+             ILOG_DEBUG("key press value: %d", (int)keyValue);
+ 
