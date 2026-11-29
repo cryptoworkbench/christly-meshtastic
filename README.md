@@ -30,10 +30,11 @@ The upstream screen and settings locks didn't work on the T-Deck: the PIN screen
   - **Screen Lock**: asks for the password after every boot and every time the screen wakes up.
   - **Settings Lock**: asks for it when opening the settings.
   - **Messages Lock**: asks for it every time Messages is opened from another tab (the Messages button, the envelope on the home tab, or a chat or DM from the node list).
-- **Two lock types**, chosen with the _Lock Type_ `PIN | TEXT` toggle:
+- **Three lock types**, chosen on a triangle as wide as the lock settings (which scroll for it), like the auto-rotate control of Finite Groups in number-theory-browser-tools: a knob slides to the corner you tap (SWIPE at the top, PIN bottom left, TEXT bottom right), or Enter and the arrow keys move it:
   - **PIN**: 1–16 digits, leading zeros allowed. The PIN field opens a digits-only keypad, and the lock screen has a keypad with Del and OK.
   - **TEXT**: a password of up to 32 letters, digits, symbols and spaces. The lock screen has a password field that takes the T-Deck keyboard input directly (Enter unlocks, Esc cancels), plus a button for an on-screen keyboard.
-- A wrong entry is cleared with a "wrong PIN" / "wrong password" message instead of blocking further input.
+  - **SWIPE**: an Android-style pattern over 3×3 dots, at least 4 of them; a dot passed over on the way to the next is joined too. _Set pattern_ opens a page where the pattern is drawn twice. The lock screen shows the dots; on the T-Deck keyboard the pattern can also be typed with `w e r / s d f / z x c` (the same 3×3 grid) or 1–9, with Backspace to remove a dot and Enter to unlock.
+- A wrong entry is cleared with a "wrong PIN" / "wrong password" / "wrong pattern" message instead of blocking further input.
 - The PIN screen stays on until the password is entered (or the normal screen timeout), and a resync with the phone app can't skip it.
 - The settings and messages locks can be cancelled (✕); the screen lock can only be unlocked with the password.
 - Settings or messages that were unlocked are locked again when the screen goes off.
