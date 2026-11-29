@@ -11,7 +11,7 @@
      void setGpsPositionImage(lv_obj_t *img);
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -18,6 +18,10 @@
+@@ -18,6 +18,11 @@
      void init(IClientBase *client) override;
      bool setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig) override;
      void task_handler(void) override;
@@ -19,10 +19,11 @@
 +    bool hasSdCard(void) const { return cardDetected; }
 +    const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
 +    void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
++    void enableGps(void);
  
      // methods to update view
      void setMyInfo(uint32_t nodeNum) override;
-@@ -376,6 +380,10 @@
+@@ -376,6 +381,10 @@
      void createAlarmButton(void);
      void createAlarm(void);
      static void ui_event_alarm(lv_event_t *e);
@@ -52,7 +53,7 @@
      homeLocationImage = img;
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -4008,6 +4008,1556 @@
+@@ -4008,6 +4008,1686 @@
      showAlarmList(0);
  }
  
@@ -157,6 +158,8 @@
 +    lv_obj_t *savePoint, *pointsSwitch;
 +    lv_obj_t *pointList, *pointNote;
 +    lv_obj_t *pointDetail, *pointTitle, *pointInfo, *pointRemove;
++    lv_obj_t *pointName; // its name, to edit
++    lv_obj_t *keyboard;  // on-screen keyboard for it
 +    uint32_t pointEntry;
 +    bool removeArmed;
 +    // question
@@ -464,6 +467,12 @@
 +        lv_label_set_text(gpsLog.label, buf);
 +}
 +
++// the GPS is on only in the "enabled" mode (on a T-Deck it is "not present" until it's turned on)
++static bool gpsOff(void)
++{
++    return gpsView->deviceConfig().position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED;
++}
++
 +static void updateGpsStatus(void)
 +{
 +    if (!gpsLog.panel)
@@ -484,8 +493,9 @@
 +    buf[0] = '\0';
 +    if (!gpsView->hasSdCard())
 +        len += lv_snprintf(buf, sizeof(buf), "%s\n", _("No SD card: tracks and points are kept there"));
-+    if (gpsView->deviceConfig().position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_ENABLED)
-+        len += lv_snprintf(buf + len, sizeof(buf) - len, "%s\n", _("GPS is off: Settings > Position"));
++    if (gpsOff())
++        len += lv_snprintf(buf + len, sizeof(buf) - len, "%s\n",
++                           _("GPS is off: turn it on below (the device restarts) or long-press the location line on Home."));
 +    if (gpsLog.logging || gpsLog.pending)
 +        len += lv_snprintf(buf + len, sizeof(buf) - len, "%u %s, %s\n", (unsigned)gpsLog.points, pointsWord(gpsLog.points), dist);
 +    if (gpsLog.logging && !gpsLog.asking) {
@@ -494,7 +504,7 @@
 +                        (unsigned)gpsLog.sats);
 +        else
 +            lv_snprintf(buf + len, sizeof(buf) - len, "%s", _("Waiting for a GPS fix..."));
-+    } else if (!gpsLog.logging && !gpsLog.pending) {
++    } else if (!gpsLog.logging && !gpsLog.pending && !gpsOff()) {
 +        lv_snprintf(buf + len, sizeof(buf) - len, "%s", _("The interval is also how often the GPS updates while logging."));
 +    }
 +    lv_label_set_text(gpsLog.info, buf);
@@ -503,9 +513,14 @@
 +    lv_obj_set_style_bg_color(gpsLog.swatch, lv_color_hex(gpsIntervals[gpsLog.interval].color), LV_PART_MAIN | LV_STATE_DEFAULT);
 +    lv_obj_set_state(gpsLog.minus, LV_STATE_DISABLED, gpsLog.interval == 0);
 +    lv_obj_set_state(gpsLog.plus, LV_STATE_DISABLED, gpsLog.interval == gpsIntervalCount - 1);
-+    lv_label_set_text(lv_obj_get_child(gpsLog.startStop, 0), gpsLog.logging ? _("Stop") : gpsLog.pending ? _("Save / discard...") : _("Start logging"));
-+    lv_obj_set_style_bg_color(gpsLog.startStop, lv_color_hex(gpsLog.logging ? 0xffe53935 : 0xff2e7d32), LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_state(gpsLog.startStop, LV_STATE_DISABLED, !gpsView->hasSdCard() && !gpsLog.logging && !gpsLog.pending);
++    bool turnOn = gpsOff() && !gpsLog.logging && !gpsLog.pending;
++    lv_label_set_text(lv_obj_get_child(gpsLog.startStop, 0), gpsLog.logging   ? _("Stop")
++                                                             : gpsLog.pending ? _("Save / discard...")
++                                                             : turnOn         ? _("Turn on GPS (restarts)")
++                                                                              : _("Start logging"));
++    lv_obj_set_style_bg_color(gpsLog.startStop, lv_color_hex(gpsLog.logging ? 0xffe53935 : turnOn ? 0xff216ad8 : 0xff2e7d32),
++                              LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_state(gpsLog.startStop, LV_STATE_DISABLED, !turnOn && !gpsView->hasSdCard() && !gpsLog.logging && !gpsLog.pending);
 +}
 +
 +static void logGpsPoint(int32_t lat, int32_t lon, int32_t alt, uint32_t time)
@@ -681,6 +696,7 @@
 +
 +static void closeGpsLogger(void)
 +{
++    lv_obj_add_flag(gpsLog.keyboard, LV_OBJ_FLAG_HIDDEN);
 +    lv_obj_add_flag(gpsLog.panel, LV_OBJ_FLAG_HIDDEN);
 +    lv_group_focus_obj(gpsLog.button);
 +}
@@ -917,7 +933,7 @@
 +    lv_obj_add_flag(lv_obj_get_parent(gpsLog.pointsSwitch), LV_OBJ_FLAG_HIDDEN);
 +    lv_obj_add_flag(gpsLog.savePoint, LV_OBJ_FLAG_HIDDEN);
 +    lv_obj_remove_flag(gpsLog.pointDetail, LV_OBJ_FLAG_HIDDEN);
-+    lv_label_set_text(gpsLog.pointTitle, p.name.c_str());
++    lv_textarea_set_text(gpsLog.pointName, p.name.c_str());
 +    char buf[120], when[32] = "";
 +    time_t t = p.time;
 +    if (VALID_TIME(t)) {
@@ -929,12 +945,86 @@
 +    lv_label_set_text(gpsLog.pointInfo, buf);
 +    setGpsRemoveArmed(gpsLog.pointRemove, false);
 +    startGpsChain();
++    gpsLog.chain.push_back(gpsLog.pointName);
 +    for (uint32_t c = 0; c < lv_obj_get_child_count(gpsLog.pointDetail); c++) {
 +        lv_obj_t *child = lv_obj_get_child(gpsLog.pointDetail, c);
 +        if (lv_obj_check_type(child, &lv_button_class))
 +            gpsLog.chain.push_back(child);
 +    }
-+    lv_group_focus_obj(gpsLog.chain[4]);
++    lv_group_focus_obj(gpsLog.chain[5]);
++}
++
++static void hidePointKeyboard(void)
++{
++    lv_obj_add_flag(gpsLog.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_keyboard_set_textarea(gpsLog.keyboard, NULL);
++}
++
++// the edited name of the point on its details page is saved; an empty one goes back to the old name
++static void savePointName(void)
++{
++    GpsPoint &p = gpsLog.savedPoints[gpsLog.pointEntry];
++    std::string name = lv_textarea_get_text(gpsLog.pointName);
++    name.erase(0, name.find_first_not_of(' '));
++    name.erase(name.find_last_not_of(' ') + 1);
++    if (name.empty()) {
++        lv_textarea_set_text(gpsLog.pointName, p.name.c_str());
++        return;
++    }
++    if (name == p.name)
++        return;
++    std::string old = p.name;
++    p.name = name;
++    if (!savePoints()) {
++        p.name = old;
++        lv_textarea_set_text(gpsLog.pointName, old.c_str());
++        return;
++    }
++    invalidateGpsMap();
++}
++
++/**
++ * @brief the name field of a point: typed into directly on the T-Deck keyboard, a tap opens the
++ *        on-screen keyboard; Enter (or OK) saves it, Esc undoes the edit, Up / Down leave the field
++ */
++static void pointNameEvent(lv_event_t *e)
++{
++    lv_obj_t *field = lv_event_get_target_obj(e);
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_CLICKED:
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++            lv_keyboard_set_textarea(gpsLog.keyboard, field);
++            lv_obj_remove_flag(gpsLog.keyboard, LV_OBJ_FLAG_HIDDEN);
++            lv_obj_move_foreground(gpsLog.keyboard);
++        }
++        break;
++    case LV_EVENT_READY:
++        savePointName();
++        hidePointKeyboard();
++        break;
++    case LV_EVENT_DEFOCUSED:
++        savePointName();
++        break;
++    case LV_EVENT_KEY: {
++        uint32_t key = lv_event_get_key(e);
++        if (key == LV_KEY_ESC) {
++            // undo the edit, or when there's none go back to the points
++            const std::string &name = gpsLog.savedPoints[gpsLog.pointEntry].name;
++            bool edited = name != lv_textarea_get_text(field) || !lv_obj_has_flag(gpsLog.keyboard, LV_OBJ_FLAG_HIDDEN);
++            lv_textarea_set_text(field, name.c_str());
++            hidePointKeyboard();
++            if (!edited)
++                showPointList(gpsLog.pointEntry);
++            lv_event_stop_processing(e);
++        } else if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
++            moveGpsFocus(field, key == LV_KEY_DOWN ? 1 : -1);
++            lv_event_stop_processing(e);
++        }
++        break;
++    }
++    default:
++        break;
++    }
 +}
 +
 +/**
@@ -943,6 +1033,7 @@
 + */
 +static void showPointList(uint32_t focus)
 +{
++    hidePointKeyboard();
 +    lv_obj_add_flag(gpsLog.pointDetail, LV_OBJ_FLAG_HIDDEN);
 +    lv_obj_remove_flag(gpsLog.pointList, LV_OBJ_FLAG_HIDDEN);
 +    lv_obj_remove_flag(gpsLog.pointNote, LV_OBJ_FLAG_HIDDEN);
@@ -1005,6 +1096,7 @@
 +
 +static void showGpsTab(uint32_t tab)
 +{
++    hidePointKeyboard();
 +    gpsLog.activeTab = tab;
 +    for (uint32_t i = 0; i < 3; i++) {
 +        lv_obj_set_state(gpsLog.tab[i], LV_STATE_CHECKED, i == tab);
@@ -1242,6 +1334,8 @@
 +    gpsLog.startStop = gpsButton(page, "", gap, pageH - gap - rowH - 4, w - 2 * gap, rowH + 4, [](lv_event_t *e) {
 +        if (gpsLog.logging || gpsLog.pending) {
 +            showGpsQuestion(true);
++        } else if (gpsOff()) {
++            gpsView->enableGps();
 +        } else {
 +            startLogging(false);
 +            updateGpsStatus();
@@ -1368,6 +1462,31 @@
 +            showPointList(gpsLog.savedPoints.empty() ? UINT32_MAX : std::min<uint32_t>(gpsLog.pointEntry, gpsLog.savedPoints.size() - 1));
 +        },
 +        [](lv_event_t *e) { showPointList(gpsLog.pointEntry); });
++    lv_obj_add_flag(gpsLog.pointTitle, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_set_y(gpsLog.pointInfo, rowH + 6);
++    lv_obj_t *field = gpsLog.pointName = lv_textarea_create(gpsLog.pointDetail);
++    lv_textarea_set_one_line(field, true);
++    lv_textarea_set_max_length(field, 32);
++    lv_textarea_set_accepted_chars(field, printableChars());
++    lv_textarea_set_placeholder_text(field, _("Name"));
++    lv_obj_set_pos(field, gap, 0);
++    lv_obj_set_size(field, w - 2 * gap, rowH);
++    lv_obj_set_style_pad_ver(field, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(field, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_add_event_cb(field, pointNameEvent, LV_EVENT_ALL, NULL);
++
++    gpsLog.keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(gpsLog.keyboard, LV_PCT(100), h - top - rowH - 4); // below the name
++    lv_obj_align(gpsLog.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(gpsLog.keyboard, false);
++    copyKeyboardStyle(gpsLog.keyboard);
++    lv_obj_add_flag(gpsLog.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(gpsLog.keyboard, [](lv_event_t *e) {
++        // Cancel: the old name back
++        lv_textarea_set_text(gpsLog.pointName, gpsLog.savedPoints[gpsLog.pointEntry].name.c_str());
++        hidePointKeyboard();
++    }, LV_EVENT_CANCEL, NULL);
 +
 +    // the question when logging stops, over the tabs
 +    lv_obj_t *question = gpsLog.question = lv_obj_create(panel);
@@ -1414,6 +1533,21 @@
 +/**
 + * @brief shows the map with the given area in view: the largest zoom where it fits, centered
 + */
++/**
++ * @brief turns the GPS on from the GPS logger, like a long press on the location line of the home
++ *        tab (which toggles it between not present and on); the device restarts for it
++ */
++void TFTView_320x240::enableGps(void)
++{
++    if (!configComplete)
++        return;
++    meshtastic_Config_PositionConfig &position = db.config.position;
++    position.gps_mode = meshtastic_Config_PositionConfig_GpsMode_ENABLED;
++    Themes::recolorButton(objects.home_location_button, true);
++    controller->sendConfig(meshtastic_Config_PositionConfig{position});
++    notifyReboot(true);
++}
++
 +void TFTView_320x240::showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax)
 +{
 +    ui_set_active(objects.map_button, objects.map_panel, objects.top_map_panel);
@@ -1563,16 +1697,13 @@
 +                continue;
 +            lv_area_t a = {x - 5, y - 5, x + 5, y + 5};
 +            lv_draw_rect(layer, &marker, &a);
-+            // its number next to it
-+            unsigned n;
-+            char buf[12];
-+            if (sscanf(p.name.c_str(), "Point %u", &n) == 1) {
-+                lv_snprintf(buf, sizeof(buf), "%u", n);
-+                label.text = buf;
-+                label.text_local = 1;
-+                lv_area_t t = {x + 8, y - 8, x + 60, y + 8};
-+                lv_draw_label(layer, &label, &t);
-+            }
++            // its name next to it, without the date of a "Point N, date" name
++            char buf[20];
++            lv_snprintf(buf, sizeof(buf), "%s", p.name.substr(0, p.name.find(", ")).c_str());
++            label.text = buf;
++            label.text_local = 1;
++            lv_area_t t = {x + 8, y - 8, x + 120, y + 7};
++            lv_draw_label(layer, &label, &t);
 +        }
 +    }
 +
@@ -1609,7 +1740,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -4372,6 +5922,7 @@
+@@ -4372,6 +6052,7 @@
      createModExpButton();
      createTimerButton();
      createAlarmButton();
@@ -1617,7 +1748,7 @@
      createPinKeypads();
      createControlRowSetting();
      createTimeoutSwitch();
-@@ -7572,6 +9123,7 @@
+@@ -7572,6 +9253,7 @@
          map = new MapPanel(objects.raw_map_panel, new URLService());
  #endif
          map->setHomeLocationImage(objects.home_location_image);
