@@ -1,0 +1,666 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -402,6 +402,9 @@
+     void createConnect4(void);
+     static void ui_event_connect4(lv_event_t *e);
+     static void ui_event_connect4_2p(lv_event_t *e);
++    void createEcdhButton(void);
++    void createEcdh(void);
++    static void ui_event_ecdh(lv_event_t *e);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+     void createModExp(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -9058,6 +9058,643 @@
+     showC4(1);
+ }
+ 
++// "ECDH": the points of an elliptic curve y² = x³ + ax + b over the integers mod a prime p, and k times
++// one of them, the step at the heart of elliptic curve Diffie-Hellman; the points are listed by x, then
++// y, and a search jumps to a point
++
++constexpr uint32_t ecMaxP = 9973; // the largest prime of four digits
++static const char *ecFile = "/prefs/uiecdh.dat";
++
++struct EcPoint {
++    int32_t x, y; // x < 0: the point at infinity O
++};
++
++static struct {
++    uint32_t p, a, b;              // the curve, while it is valid (p = 0: none)
++    std::vector<uint32_t> points;  // x << 16 | y, sorted
++    int cursor, top;               // the selected point (P) and the first row shown
++    int32_t dragged;               // how far the finger moved the list in this touch
++    lv_obj_t *button;              // the app tile
++    lv_obj_t *panel, *field[3], *status, *list, *search, *pLabel, *orderLabel, *kField, *result, *close, *keyboard;
++    std::vector<lv_obj_t *> chain; // the focus order
++} ec;
++
++static EcPoint ecPointAt(int i)
++{
++    return {(int32_t)(ec.points[i] >> 16), (int32_t)(ec.points[i] & 0xffff)};
++}
++
++static bool ecIsPrime(uint32_t n)
++{
++    if (n < 2)
++        return false;
++    for (uint32_t d = 2; d * d <= n; d++)
++        if (n % d == 0)
++            return false;
++    return true;
++}
++
++// the inverse of v mod p (p prime, v not 0 mod p)
++static int64_t ecInverse(int64_t v, int64_t p)
++{
++    int64_t r0 = p, r1 = ((v % p) + p) % p, t0 = 0, t1 = 1;
++    while (r1) {
++        int64_t q = r0 / r1, r = r0 - q * r1, t = t0 - q * t1;
++        r0 = r1;
++        r1 = r;
++        t0 = t1;
++        t1 = t;
++    }
++    return (t0 % p + p) % p;
++}
++
++static EcPoint ecAdd(EcPoint P, EcPoint Q)
++{
++    int64_t p = ec.p;
++    if (P.x < 0)
++        return Q;
++    if (Q.x < 0)
++        return P;
++    if (P.x == Q.x && (P.y + Q.y) % p == 0)
++        return {-1, -1}; // P + (-P) = O, and so is 2P when y = 0
++    int64_t l = P.x == Q.x ? (3 * (int64_t)P.x * P.x + ec.a) % p * ecInverse(2 * P.y, p) % p
++                           : ((Q.y - P.y + p) % p) * ecInverse(Q.x - P.x + p, p) % p;
++    int64_t x = ((l * l - P.x - Q.x) % p + 2 * p) % p;
++    int64_t y = ((l * (P.x - x) - P.y) % p + 2 * p) % p;
++    return {(int32_t)x, (int32_t)y};
++}
++
++// k times P, by doubling and adding
++static EcPoint ecMultiply(uint64_t k, EcPoint P)
++{
++    EcPoint R = {-1, -1};
++    for (; k; k >>= 1) {
++        if (k & 1)
++            R = ecAdd(R, P);
++        P = ecAdd(P, P);
++    }
++    return R;
++}
++
++// the smallest n with nP = O (it divides the number of points, O included)
++static uint32_t ecOrder(EcPoint P)
++{
++    uint32_t total = ec.points.size() + 1;
++    for (uint32_t n = 1; n <= total; n++)
++        if (total % n == 0 && ecMultiply(n, P).x < 0)
++            return n;
++    return total;
++}
++
++static uint32_t ecFieldValue(int i)
++{
++    return strtoul(lv_textarea_get_text(ec.field[i]), nullptr, 10);
++}
++
++// the point under the selector, the order of it and k times it
++static void updateEcResult(void)
++{
++    char buf[64];
++    if (ec.points.empty()) {
++        lv_label_set_text(ec.pLabel, "");
++        lv_label_set_text(ec.orderLabel, "");
++        lv_label_set_text(ec.result, "");
++        return;
++    }
++    EcPoint P = ecPointAt(ec.cursor);
++    lv_snprintf(buf, sizeof(buf), "P = (%d, %d)", (int)P.x, (int)P.y);
++    lv_label_set_text(ec.pLabel, buf);
++    uint32_t n = ecOrder(P);
++    lv_snprintf(buf, sizeof(buf), _("order %u"), (unsigned)n);
++    lv_label_set_text(ec.orderLabel, buf);
++    const char *k = lv_textarea_get_text(ec.kField);
++    if (!*k) {
++        lv_label_set_text(ec.result, "");
++        return;
++    }
++    EcPoint R = ecMultiply(strtoull(k, nullptr, 10) % n, P);
++    if (R.x < 0)
++        lv_snprintf(buf, sizeof(buf), "kP = O");
++    else
++        lv_snprintf(buf, sizeof(buf), "kP = (%d, %d)", (int)R.x, (int)R.y);
++    lv_label_set_text(ec.result, buf);
++}
++
++// the selector on point i, the list scrolled to show it
++static void ecSelect(int i)
++{
++    int rows = lv_obj_get_height(ec.list) / 16;
++    ec.cursor = std::max(0, std::min((int)ec.points.size() - 1, i));
++    if (ec.cursor < ec.top)
++        ec.top = ec.cursor;
++    else if (ec.cursor >= ec.top + rows)
++        ec.top = ec.cursor - rows + 1;
++    lv_obj_invalidate(ec.list);
++    updateEcResult();
++}
++
++/**
++ * @brief the points of the curve in the fields, or why there are none: p must be a prime from 5 to
++ *        9973, and the curve must not be singular (4a³ + 27b² ≠ 0 mod p)
++ */
++static void updateEcCurve(void)
++{
++    const char *texts[3] = {lv_textarea_get_text(ec.field[0]), lv_textarea_get_text(ec.field[1]), lv_textarea_get_text(ec.field[2])};
++    uint32_t p = ecFieldValue(2), a = p ? ecFieldValue(0) % p : 0, b = p ? ecFieldValue(1) % p : 0;
++    ec.p = 0;
++    ec.points.clear();
++    char buf[64];
++    if (!*texts[0] || !*texts[1] || !*texts[2])
++        lv_snprintf(buf, sizeof(buf), "%s", _("y² = x³ + ax + b mod p"));
++    else if (p < 5 || p > ecMaxP || !ecIsPrime(p))
++        lv_snprintf(buf, sizeof(buf), _("p: a prime from 5 to %u"), (unsigned)ecMaxP);
++    else if ((4 * (uint64_t)a * a % p * a + 27 * (uint64_t)b * b) % p == 0)
++        lv_snprintf(buf, sizeof(buf), "%s", _("singular: 4a³ + 27b² = 0"));
++    else {
++        ec.p = p;
++        ec.a = a;
++        ec.b = b;
++        // the square roots of each number mod p (one of them; the other is p minus it)
++        std::vector<int16_t> root(p, -1);
++        for (uint32_t y = 0; y <= p / 2; y++)
++            root[y * y % p] = y;
++        for (uint32_t x = 0; x < p; x++) {
++            uint32_t r = ((uint64_t)x * x % p * x + (uint64_t)a * x + b) % p;
++            if (root[r] < 0)
++                continue;
++            uint32_t y = root[r];
++            ec.points.push_back(x << 16 | y);
++            if (y)
++                ec.points.push_back(x << 16 | (p - y));
++        }
++        std::sort(ec.points.begin(), ec.points.end());
++        lv_snprintf(buf, sizeof(buf), _("%u points and O: |E| = %u"), (unsigned)ec.points.size(), (unsigned)ec.points.size() + 1);
++    }
++    lv_label_set_text(ec.status, buf);
++    ec.top = 0;
++    ecSelect(0);
++}
++
++// the search "x" or "x y": the selector jumps to that point, or to the next one after it
++static void ecSearch(void)
++{
++    const char *text = lv_textarea_get_text(ec.search);
++    unsigned x, y = 0;
++    int n = sscanf(text, "%u %u", &x, &y);
++    bool found = false;
++    if (n >= 1 && !ec.points.empty()) {
++        uint32_t key = std::min(x, 0xffffu) << 16 | std::min(y, 0xffffu);
++        auto it = std::lower_bound(ec.points.begin(), ec.points.end(), key);
++        if (it == ec.points.end())
++            --it;
++        found = (*it >> 16) == x && (n == 1 || (*it & 0xffff) == y);
++        ecSelect(it - ec.points.begin());
++    }
++    // red while there is no such point
++    lv_obj_set_style_border_color(ec.search, lv_color_hex(n >= 1 && !found ? 0xffe03030 : 0xff808080),
++                                  LV_PART_MAIN | LV_STATE_DEFAULT);
++}
++
++// "<a> <b> <p> <k>\n" (empty fields as -)
++static void loadEc(void)
++{
++    File file = fileSystem.open(ecFile, "r");
++    if (!file)
++        return;
++    String line = file.readStringUntil('\n');
++    file.close();
++    char values[4][12];
++    if (sscanf(line.c_str(), "%11s %11s %11s %11s", values[0], values[1], values[2], values[3]) != 4)
++        return;
++    lv_obj_t *fields[4] = {ec.field[0], ec.field[1], ec.field[2], ec.kField};
++    for (int i = 0; i < 4; i++)
++        lv_textarea_set_text(fields[i], strcmp(values[i], "-") ? values[i] : "");
++}
++
++static void saveEc(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(ecFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", ecFile);
++        return;
++    }
++    lv_obj_t *fields[4] = {ec.field[0], ec.field[1], ec.field[2], ec.kField};
++    String line;
++    for (int i = 0; i < 4; i++) {
++        const char *t = lv_textarea_get_text(fields[i]);
++        line += (*t ? t : "-");
++        line += i < 3 ? " " : "\n";
++    }
++    file.write((const uint8_t *)line.c_str(), line.length());
++    file.close();
++}
++
++static void hideEcKeyboard(void)
++{
++    lv_obj_add_flag(ec.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_keyboard_set_textarea(ec.keyboard, NULL);
++}
++
++static void closeEc(void)
++{
++    saveEc();
++    hideEcKeyboard();
++    lv_obj_add_flag(ec.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(ec.button);
++}
++
++static void moveEcFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(ec.chain.begin(), ec.chain.end(), obj);
++    if (it == ec.chain.end())
++        return;
++    int32_t i = (it - ec.chain.begin() + step + ec.chain.size()) % ec.chain.size();
++    lv_group_focus_obj(ec.chain[i]);
++    if (!lv_obj_has_flag(ec.keyboard, LV_OBJ_FLAG_HIDDEN) && lv_obj_check_type(ec.chain[i], &lv_textarea_class))
++        lv_keyboard_set_textarea(ec.keyboard, ec.chain[i]);
++}
++
++/**
++ * @brief the number fields (a, b, p, the search and k): a tap opens the on-screen keyboard, the T-Deck
++ *        letters with digits printed on them type those digits, up and down (the trackball) and Enter
++ *        go to the next or previous control, Esc closes
++ */
++static void ecFieldEvent(lv_event_t *e)
++{
++    lv_obj_t *field = lv_event_get_target_obj(e);
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_VALUE_CHANGED:
++        if (field == ec.search)
++            ecSearch();
++        else if (field == ec.kField)
++            updateEcResult();
++        else
++            updateEcCurve();
++        break;
++    case LV_EVENT_CLICKED:
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++            lv_keyboard_set_mode(ec.keyboard, LV_KEYBOARD_MODE_NUMBER);
++            lv_keyboard_set_textarea(ec.keyboard, field);
++            lv_obj_remove_flag(ec.keyboard, LV_OBJ_FLAG_HIDDEN);
++            lv_obj_move_foreground(ec.keyboard);
++        }
++        break;
++    case LV_EVENT_READY:
++        // Enter (or the on-screen keyboard's OK): from a search or k to the list, else the next field
++        if (field == ec.search || field == ec.kField) {
++            hideEcKeyboard();
++            lv_group_focus_obj(ec.list);
++        } else {
++            moveEcFocus(field, 1);
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++// the keys of a number field, before the field itself gets them
++static void ecFieldKey(lv_event_t *e)
++{
++    lv_obj_t *field = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    char digit = currencyKeyDigit(key);
++    if (key == LV_KEY_ESC)
++        closeEc();
++    else if (key == LV_KEY_UP || key == LV_KEY_DOWN)
++        moveEcFocus(field, key == LV_KEY_DOWN ? 1 : -1);
++    else if (digit >= '0' && digit <= '9')
++        lv_textarea_add_char(field, digit);
++    else
++        return;
++    lv_event_stop_processing(e);
++}
++
++/**
++ * @brief draws the visible rows of the list: the number of the point and its coordinates, the selected
++ *        one highlighted
++ */
++static void ecDrawList(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(ec.list, &area);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xfff4f4f4);
++    rect.radius = 6;
++    rect.border_width = lv_obj_has_state(ec.list, LV_STATE_FOCUSED) ? 2 : 1;
++    rect.border_color = lv_color_hex(lv_obj_has_state(ec.list, LV_STATE_FOCUSED) ? 0xff216ad8 : 0xff909090);
++    lv_draw_rect(layer, &rect, &area);
++
++    lv_draw_label_dsc_t label;
++    lv_draw_label_dsc_init(&label);
++    label.font = &ui_font_montserrat_12;
++    label.text_local = 1;
++    int rows = lv_obj_get_height(ec.list) / 16;
++    for (int r = 0; r < rows && ec.top + r < (int)ec.points.size(); r++) {
++        int i = ec.top + r;
++        int32_t y = area.y1 + 2 + r * 16;
++        if (i == ec.cursor) {
++            lv_draw_rect_dsc_t sel;
++            lv_draw_rect_dsc_init(&sel);
++            sel.bg_color = lv_color_hex(0xff216ad8);
++            sel.radius = 3;
++            lv_area_t s = {area.x1 + 3, y, area.x2 - 3, y + 15};
++            lv_draw_rect(layer, &sel, &s);
++        }
++        EcPoint P = ecPointAt(i);
++        char buf[32];
++        lv_snprintf(buf, sizeof(buf), "%d", i + 1);
++        label.text = buf;
++        label.color = lv_color_hex(i == ec.cursor ? 0xffd0e0ff : 0xff808080);
++        label.align = LV_TEXT_ALIGN_RIGHT;
++        lv_area_t t = {area.x1 + 4, y + 1, area.x1 + 38, y + 15};
++        lv_draw_label(layer, &label, &t);
++        lv_snprintf(buf, sizeof(buf), "(%d, %d)", (int)P.x, (int)P.y);
++        label.text = buf;
++        label.color = lv_color_hex(i == ec.cursor ? 0xffffffff : 0xff202020);
++        label.align = LV_TEXT_ALIGN_LEFT;
++        t = {area.x1 + 46, y + 1, area.x2 - 4, y + 15};
++        lv_draw_label(layer, &label, &t);
++    }
++    // where in the list the shown rows are
++    if ((int)ec.points.size() > rows) {
++        int32_t h = lv_area_get_height(&area) - 8, barH = std::max(10, (int)(h * rows / ec.points.size()));
++        int32_t barY = area.y1 + 4 + (h - barH) * ec.top / std::max(1, (int)ec.points.size() - rows);
++        lv_draw_rect_dsc_t bar;
++        lv_draw_rect_dsc_init(&bar);
++        bar.bg_color = lv_color_hex(0xffa0a0a0);
++        bar.radius = 2;
++        lv_area_t b = {area.x2 - 5, barY, area.x2 - 3, barY + barH};
++        lv_draw_rect(layer, &bar, &b);
++    }
++}
++
++/**
++ * @brief the list: up and down (the trackball) move the selector, left and right a page, a digit starts
++ *        a search, Enter goes to k, Esc closes; a tap selects a point, a drag scrolls
++ */
++static void ecListEvent(lv_event_t *e)
++{
++    int rows = lv_obj_get_height(ec.list) / 16;
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_KEY: {
++        uint32_t key = lv_event_get_key(e);
++        char digit = currencyKeyDigit(key);
++        if (key >= '0' && key <= '9')
++            digit = key;
++        if (key == LV_KEY_UP || key == LV_KEY_DOWN)
++            ecSelect(ec.cursor + (key == LV_KEY_DOWN ? 1 : -1));
++        else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)
++            ecSelect(ec.cursor + (key == LV_KEY_RIGHT ? rows : -rows));
++        else if (key == LV_KEY_ESC)
++            closeEc();
++        else if (digit >= '0' && digit <= '9') {
++            lv_textarea_set_text(ec.search, "");
++            lv_group_focus_obj(ec.search);
++            lv_textarea_add_char(ec.search, digit);
++        } else
++            return;
++        lv_event_stop_processing(e);
++        break;
++    }
++    case LV_EVENT_PRESSED:
++        ec.dragged = 0;
++        break;
++    case LV_EVENT_PRESSING: {
++        lv_indev_t *indev = lv_indev_active();
++        if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++            break;
++        lv_point_t v;
++        lv_indev_get_vect(indev, &v);
++        static int32_t rest; // movement short of a row
++        if (!ec.dragged)
++            rest = 0;
++        ec.dragged += std::abs(v.y);
++        rest -= v.y;
++        int maxTop = std::max(0, (int)ec.points.size() - rows);
++        while (std::abs(rest) >= 16) {
++            ec.top = std::max(0, std::min(maxTop, ec.top + (rest > 0 ? 1 : -1)));
++            rest += rest > 0 ? -16 : 16;
++        }
++        lv_obj_invalidate(ec.list);
++        break;
++    }
++    case LV_EVENT_CLICKED: {
++        lv_indev_t *indev = lv_indev_active();
++        if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
++            if (ec.dragged > 6)
++                break;
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(ec.list, &a);
++            int i = ec.top + (pt.y - a.y1 - 2) / 16;
++            if (i < (int)ec.points.size())
++                ecSelect(i);
++        } else {
++            lv_group_focus_obj(ec.kField);
++        }
++        break;
++    }
++    case LV_EVENT_FOCUSED:
++    case LV_EVENT_DEFOCUSED:
++        lv_obj_invalidate(ec.list);
++        break;
++    default:
++        break;
++    }
++}
++
++// the icon: an elliptic curve, y² = x³ - x + 1, in a 36 x 36 design
++static bool ecIconShape(float x, float y)
++{
++    float X = (x - 13) / 6.5f, Y = (18 - y) / 6.5f;
++    if (x < 2 || x > 34 || y < 2 || y > 34)
++        return false;
++    float F = Y * Y - X * X * X + X - 1, gx = -3 * X * X + 1, gy = 2 * Y;
++    float d = std::fabs(F) / std::max(0.3f, std::sqrt(gx * gx + gy * gy)); // about the distance to the curve
++    return d < 0.24f || std::hypot(x - 24.5f, y - 7.5f) < 2.6f;
++}
++
++static const lv_image_dsc_t *ecIcon(void)
++{
++    constexpr int size = appIconSize;
++    static uint8_t *data;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += ecIconShape((x + (sx + 0.5f) / 4) * iconScale, (y + (sy + 0.5f) / 4) * iconScale);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++void TFTView_320x240::createEcdhButton(void)
++{
++    ec.button = createAppTile(ecIcon(), _("ECDH"), ui_event_ecdh);
++}
++
++static lv_obj_t *ecField(lv_obj_t *parent, const char *placeholder, int32_t x, int32_t y, int32_t w, uint32_t maxLength,
++                         const char *chars = "0123456789")
++{
++    lv_obj_t *field = lv_textarea_create(parent);
++    lv_textarea_set_one_line(field, true);
++    lv_textarea_set_max_length(field, maxLength);
++    lv_textarea_set_accepted_chars(field, chars);
++    lv_textarea_set_placeholder_text(field, placeholder);
++    lv_obj_set_pos(field, x, y);
++    lv_obj_set_size(field, w, 28);
++    lv_obj_set_style_pad_ver(field, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(field, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_add_event_cb(field, ecFieldEvent, LV_EVENT_ALL, NULL);
++    lv_obj_add_event_cb(field, ecFieldKey, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return field;
++}
++
++static lv_obj_t *ecLabel(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w = LV_SIZE_CONTENT)
++{
++    lv_obj_t *label = lv_label_create(parent);
++    lv_label_set_text(label, text);
++    lv_obj_set_pos(label, x, y);
++    lv_obj_set_width(label, w);
++    if (w != LV_SIZE_CONTENT)
++        lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    return label;
++}
++
++/**
++ * @brief ECDH over the whole home panel: a, b and p on top, how many points under them, the list of the
++ *        points on the left, and on the right the search, the selected point P, its order, k and kP
++ */
++void TFTView_320x240::createEcdh(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    ec.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    // a [ ] b [ ] p [ ]   X
++    constexpr int32_t gap = 4, closeW = 30, labelW = 11;
++    int32_t fieldW = (w - 2 * gap - closeW - gap - 3 * labelW - 2 * gap) / 3;
++    static const char *names[] = {"a", "b", "p"};
++    int32_t x = gap;
++    for (int i = 0; i < 3; i++) {
++        ecLabel(panel, names[i], x, gap + 7);
++        x += labelW;
++        ec.field[i] = ecField(panel, "", x, gap, fieldW, 4);
++        x += fieldW + gap;
++    }
++    ec.close = lv_btn_create(panel);
++    lv_obj_set_pos(ec.close, w - gap - closeW, gap);
++    lv_obj_set_size(ec.close, closeW, 28);
++    lv_obj_set_style_bg_color(ec.close, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(ec.close, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(ec.close, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(ec.close, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *closeLabel = lv_label_create(ec.close);
++    lv_label_set_text(closeLabel, "X");
++    lv_obj_center(closeLabel);
++    lv_obj_add_event_cb(ec.close, [](lv_event_t *e) { closeEc(); }, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(
++        ec.close,
++        [](lv_event_t *e) {
++            uint32_t key = lv_event_get_key(e);
++            if (key == LV_KEY_ESC)
++                closeEc();
++            else if (key == LV_KEY_UP || key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT)
++                moveEcFocus(ec.close, key == LV_KEY_DOWN || key == LV_KEY_RIGHT ? 1 : -1);
++            else
++                return;
++            lv_event_stop_processing(e);
++        },
++        (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++
++    int32_t row2 = gap + 28 + 4, row3 = row2 + 18;
++    ec.status = ecLabel(panel, "", gap, row2, w - 2 * gap);
++
++    // the list on the left
++    int32_t listW = (w - 3 * gap) * 11 / 20;
++    ec.list = lv_obj_create(panel);
++    lv_obj_remove_style_all(ec.list);
++    lv_obj_set_pos(ec.list, gap, row3);
++    lv_obj_set_size(ec.list, listW, (h - row3 - gap - 4) / 16 * 16 + 4);
++    lv_obj_remove_flag(ec.list, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(ec.list, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(ec.list, ecDrawList, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(ec.list, ecListEvent, LV_EVENT_ALL, NULL);
++    lv_group_add_obj(lv_group_get_default(), ec.list);
++
++    // on the right: the search, P, its order, k and kP
++    int32_t rx = gap + listW + gap, rw = w - rx - gap;
++    ec.search = ecField(panel, _("find x y"), rx, row3, rw, 9, "0123456789 ");
++    ec.pLabel = ecLabel(panel, "", rx, row3 + 32, rw);
++    ec.orderLabel = ecLabel(panel, "", rx, row3 + 48, rw);
++    ecLabel(panel, "k", rx, row3 + 71);
++    ec.kField = ecField(panel, "", rx + labelW, row3 + 64, rw - labelW, 10);
++    ec.result = ecLabel(panel, "", rx, row3 + 96, rw);
++    lv_label_set_long_mode(ec.result, LV_LABEL_LONG_WRAP);
++
++    ec.keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(ec.keyboard, LV_PCT(100), h - row3);
++    lv_obj_align(ec.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(ec.keyboard, false);
++    copyKeyboardStyle(ec.keyboard);
++    lv_obj_add_flag(ec.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(ec.keyboard, [](lv_event_t *e) { hideEcKeyboard(); }, LV_EVENT_CANCEL, NULL);
++
++    ec.chain = {ec.field[0], ec.field[1], ec.field[2], ec.list, ec.search, ec.kField, ec.close};
++
++    // a curve to start with, or the last one
++    lv_textarea_set_text(ec.field[0], "2");
++    lv_textarea_set_text(ec.field[1], "3");
++    lv_textarea_set_text(ec.field[2], "97");
++    lv_textarea_set_text(ec.kField, "2");
++    loadEc();
++    updateEcCurve();
++}
++
++void TFTView_320x240::ui_event_ecdh(lv_event_t *e)
++{
++    if (!ec.panel)
++        THIS->createEcdh();
++    lv_obj_clear_flag(ec.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(ec.panel);
++    lv_group_focus_obj(ec.list);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -9428,6 +10065,7 @@
+     createMinesweeperButton();
+     createSnakeButton();
+     createConnect4Button();
++    createEcdhButton();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
