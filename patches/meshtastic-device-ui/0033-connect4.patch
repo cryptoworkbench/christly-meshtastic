@@ -1,0 +1,617 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -398,6 +398,10 @@
+     void createSnakeButton(void);
+     void createSnake(void);
+     static void ui_event_snake(lv_event_t *e);
++    void createConnect4Button(void);
++    void createConnect4(void);
++    static void ui_event_connect4(lv_event_t *e);
++    static void ui_event_connect4_2p(lv_event_t *e);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+     void createModExp(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -8471,6 +8471,593 @@
+     lv_group_focus_obj(sn.board);
+ }
+ 
++// "Connect 4": four in a row (across, up or slanting) against the device, and "Connect 4 2P": two
++// players on one device; both apps share the board screen, each with a game of its own; red starts
++
++constexpr int c4Cols = 7, c4Rows = 6, c4Cells = c4Cols * c4Rows;
++static const char *c4Files[2] = {"/prefs/uic4.dat", "/prefs/uic42p.dat"};
++static const char *c4LevelNames[] = {"Easy", "Normal", "Hard"};
++static const int c4Order[c4Cols] = {3, 2, 4, 1, 5, 0, 6}; // the middle first: better moves are searched first
++
++static struct {
++    uint8_t twoPlayers;      // which app: 0 "Connect 4", 1 "Connect 4 2P"
++    uint8_t cells[c4Cells];  // 0 empty, 1 red, 2 yellow; row by row from the top left
++    uint8_t device;          // the side of the device (1 red, 2 yellow) against the device
++    uint8_t level;
++    int column;              // the selected column
++    uint32_t moveAt;         // millis() when the device makes its move, or 0
++    lv_obj_t *button[2];     // the app tiles
++    lv_obj_t *panel, *board, *status, *levelButton, *newGame, *close, *newPage;
++    lv_obj_t *modeButton[3];
++    std::vector<lv_obj_t *> chain;
++    int32_t cellSize;
++} c4;
++
++// the side with four in a row (and where they start and their step in four), or 0
++static int c4Winner(const uint8_t *c, int *four = nullptr)
++{
++    static const int steps[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}}; // (row, column)
++    for (int r = 0; r < c4Rows; r++)
++        for (int col = 0; col < c4Cols; col++) {
++            int side = c[r * c4Cols + col];
++            if (!side)
++                continue;
++            for (auto &s : steps) {
++                int er = r + 3 * s[0], ec = col + 3 * s[1];
++                if (er >= c4Rows || ec < 0 || ec >= c4Cols)
++                    continue;
++                int k = 1;
++                while (k < 4 && c[(r + k * s[0]) * c4Cols + col + k * s[1]] == side)
++                    k++;
++                if (k == 4) {
++                    if (four) {
++                        for (int i = 0; i < 4; i++)
++                            four[i] = (r + i * s[0]) * c4Cols + col + i * s[1];
++                    }
++                    return side;
++                }
++            }
++        }
++    return 0;
++}
++
++static int c4Pieces(const uint8_t *c)
++{
++    return c4Cells - std::count(c, c + c4Cells, 0);
++}
++
++static int c4ToMove(const uint8_t *c)
++{
++    return c4Pieces(c) % 2 ? 2 : 1;
++}
++
++// the row a piece dropped in a column lands on, or -1 when it is full
++static int c4Landing(const uint8_t *c, int col)
++{
++    for (int r = c4Rows - 1; r >= 0; r--)
++        if (!c[r * c4Cols + col])
++            return r;
++    return -1;
++}
++
++static bool c4Over(void)
++{
++    return c4Winner(c4.cells) || c4Pieces(c4.cells) == c4Cells;
++}
++
++static bool c4DeviceToMove(void)
++{
++    return !c4.twoPlayers && !c4Over() && c4ToMove(c4.cells) == c4.device;
++}
++
++// how good the board looks for a side: its open threes and twos, the other side's, and the middle column
++static int c4Evaluate(const uint8_t *c, int side)
++{
++    static const int steps[4][2] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
++    int score = 0;
++    for (int r = 0; r < c4Rows; r++)
++        score += (c[r * c4Cols + 3] == side) * 3 - (c[r * c4Cols + 3] == 3 - side) * 3;
++    for (int r = 0; r < c4Rows; r++)
++        for (int col = 0; col < c4Cols; col++)
++            for (auto &s : steps) {
++                int er = r + 3 * s[0], ec = col + 3 * s[1];
++                if (er >= c4Rows || ec < 0 || ec >= c4Cols)
++                    continue;
++                int own = 0, other = 0;
++                for (int k = 0; k < 4; k++) {
++                    int v = c[(r + k * s[0]) * c4Cols + col + k * s[1]];
++                    own += v == side;
++                    other += v == 3 - side;
++                }
++                if (own && other)
++                    continue;
++                score += own == 3 ? 5 : own == 2 ? 2 : 0;
++                score -= other == 3 ? 4 : other == 2 ? 1 : 0;
++            }
++    return score;
++}
++
++// the score for the side to move: > 0 good for it; a win counts more the sooner it comes
++static int c4Search(uint8_t *c, int side, int depth, int alpha, int beta)
++{
++    if (c4Winner(c))
++        return -100000 - depth; // the other side has just won
++    if (c4Pieces(c) == c4Cells)
++        return 0;
++    if (depth == 0)
++        return c4Evaluate(c, side);
++    for (int col : c4Order) {
++        int r = c4Landing(c, col);
++        if (r < 0)
++            continue;
++        c[r * c4Cols + col] = side;
++        int score = -c4Search(c, 3 - side, depth - 1, -beta, -alpha);
++        c[r * c4Cols + col] = 0;
++        if (score > alpha)
++            alpha = score;
++        if (alpha >= beta)
++            break;
++    }
++    return alpha;
++}
++
++// easy: anywhere, but it takes a win; normal: looks two moves ahead, now and then anywhere; hard: five
++static int c4DeviceMove(void)
++{
++    uint8_t *c = c4.cells;
++    std::vector<int> moves;
++    for (int col = 0; col < c4Cols; col++)
++        if (c4Landing(c, col) >= 0)
++            moves.push_back(col);
++    int depth = c4.level == 2 ? 5 : c4.level == 1 && lv_rand(0, 3) != 0 ? 2 : 0;
++    int bestScore = -2000000;
++    std::vector<int> best;
++    for (int col : moves) {
++        int r = c4Landing(c, col);
++        c[r * c4Cols + col] = c4.device;
++        int score = c4Winner(c) ? 1000000 : depth ? -c4Search(c, 3 - c4.device, depth - 1, -1000000, 1000000) : 0;
++        c[r * c4Cols + col] = 0;
++        if (score > bestScore) {
++            bestScore = score;
++            best.clear();
++        }
++        if (score == bestScore)
++            best.push_back(col);
++    }
++    return best[lv_rand(0, best.size() - 1)];
++}
++
++// "<device side> <level>\n<42 cells: . R Y>\n"
++static void loadC4(void)
++{
++    memset(c4.cells, 0, sizeof(c4.cells));
++    c4.device = 2;
++    c4.level = 1;
++    File file = fileSystem.open(c4Files[c4.twoPlayers], "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        String line = file.readStringUntil('\n');
++        file.close();
++        unsigned device, level;
++        if (sscanf(head.c_str(), "%u %u", &device, &level) == 2) {
++            c4.device = device == 1 ? 1 : 2;
++            c4.level = std::min(level, 2u);
++        }
++        for (int i = 0; i < c4Cells && i < (int)line.length(); i++)
++            c4.cells[i] = line[i] == 'R' ? 1 : line[i] == 'Y' ? 2 : 0;
++        // as many red as yellow, or one more, and none floating
++        int red = std::count(c4.cells, c4.cells + c4Cells, 1), yellow = std::count(c4.cells, c4.cells + c4Cells, 2);
++        bool floating = false;
++        for (int i = 0; i < c4Cells - c4Cols; i++)
++            floating = floating || (c4.cells[i] && !c4.cells[i + c4Cols]);
++        if ((red != yellow && red != yellow + 1) || floating)
++            memset(c4.cells, 0, sizeof(c4.cells));
++    }
++    c4.column = c4Cols / 2;
++    c4.moveAt = 0;
++}
++
++static void saveC4(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(c4Files[c4.twoPlayers], "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", c4Files[c4.twoPlayers]);
++        return;
++    }
++    char buf[16 + c4Cells];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u\n", (unsigned)c4.device, (unsigned)c4.level);
++    for (int i = 0; i < c4Cells; i++)
++        buf[len++] = ".RY"[c4.cells[i]];
++    buf[len++] = '\n';
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void updateC4Status(void)
++{
++    if (!c4.panel)
++        return;
++    int winner = c4Winner(c4.cells);
++    const char *text;
++    if (winner && c4.twoPlayers)
++        text = winner == 1 ? _("Red wins!") : _("Yellow wins!");
++    else if (winner)
++        text = winner == c4.device ? _("The device\nwins") : _("You win!");
++    else if (c4Pieces(c4.cells) == c4Cells)
++        text = _("Draw");
++    else if (c4.twoPlayers)
++        text = c4ToMove(c4.cells) == 1 ? _("Red to move") : _("Yellow to\nmove");
++    else if (c4DeviceToMove())
++        text = _("The device\nmoves...");
++    else
++        text = c4.device == 2 ? _("Your move\n(red)") : _("Your move\n(yellow)");
++    lv_label_set_text(c4.status, text);
++    lv_label_set_text(lv_obj_get_child(c4.levelButton, 0), _(c4LevelNames[c4.level]));
++    lv_obj_invalidate(c4.board);
++}
++
++static void playC4(int col)
++{
++    int r = c4Landing(c4.cells, col);
++    if (r < 0)
++        return;
++    c4.cells[r * c4Cols + col] = c4ToMove(c4.cells);
++    c4.moveAt = 0;
++    saveC4();
++    updateC4Status();
++}
++
++// your piece in a column
++static void c4Drop(int col)
++{
++    if (col < 0 || col >= c4Cols || c4Landing(c4.cells, col) < 0 || c4Over() || c4DeviceToMove())
++        return;
++    playC4(col);
++}
++
++// the device's move, a moment after yours (only while its board is open)
++static void c4Tick(lv_timer_t *timer)
++{
++    if (!c4.panel || lv_obj_has_flag(c4.panel, LV_OBJ_FLAG_HIDDEN) || !c4DeviceToMove())
++        return;
++    if (!c4.moveAt)
++        c4.moveAt = millis() + 500;
++    else if ((int32_t)(millis() - c4.moveAt) >= 0)
++        playC4(c4DeviceMove());
++}
++
++static void closeC4(void)
++{
++    lv_obj_add_flag(c4.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(c4.button[c4.twoPlayers]);
++}
++
++// 0: you start (red), 1: the device starts, 2: two players
++static void newC4Game(int mode)
++{
++    memset(c4.cells, 0, sizeof(c4.cells));
++    if (mode < 2)
++        c4.device = mode == 0 ? 2 : 1;
++    c4.column = c4Cols / 2;
++    c4.moveAt = 0;
++    saveC4();
++    lv_obj_add_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(c4.board);
++    updateC4Status();
++}
++
++/**
++ * @brief draws the board: the blue frame with its holes and pieces, the selected column, and the four in
++ *        a row ringed
++ */
++static void c4DrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(c4.board, &area);
++    int32_t sz = c4.cellSize;
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff1f5fbf);
++    rect.radius = 8;
++    lv_draw_rect(layer, &rect, &area);
++
++    // the selected column, while it is someone's move here
++    if (!c4Over() && !c4DeviceToMove()) {
++        lv_draw_rect_dsc_t sel;
++        lv_draw_rect_dsc_init(&sel);
++        sel.bg_color = lv_color_hex(0xff4f8fef);
++        sel.radius = 6;
++        sel.border_width = 2;
++        sel.border_color = lv_color_hex(0xffffffff);
++        lv_area_t s = {area.x1 + c4.column * sz + 1, area.y1 + 1, area.x1 + (c4.column + 1) * sz - 2, area.y2 - 1};
++        lv_draw_rect(layer, &sel, &s);
++    }
++
++    int four[4] = {-1, -1, -1, -1};
++    c4Winner(c4.cells, four);
++    static const uint32_t colors[] = {0xfff0f0f0, 0xffe03030, 0xfff2c530};
++    int32_t m = std::max(2, (int)sz / 9); // margin of a hole in its cell
++    for (int i = 0; i < c4Cells; i++) {
++        lv_area_t a = {area.x1 + i % c4Cols * sz + m, area.y1 + i / c4Cols * sz + m, area.x1 + (i % c4Cols + 1) * sz - 1 - m,
++                       area.y1 + (i / c4Cols + 1) * sz - 1 - m};
++        rect.radius = LV_RADIUS_CIRCLE;
++        rect.bg_color = lv_color_hex(colors[c4.cells[i]]);
++        bool won = std::find(four, four + 4, i) != four + 4;
++        rect.border_width = won ? 3 : 0;
++        rect.border_color = lv_color_hex(0xff202020);
++        lv_draw_rect(layer, &rect, &a);
++    }
++}
++
++static void moveC4Focus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(c4.chain.begin(), c4.chain.end(), obj);
++    if (it == c4.chain.end())
++        return;
++    int32_t i = it - c4.chain.begin();
++    do
++        i += step;
++    while (i >= 0 && i < (int32_t)c4.chain.size() &&
++           (lv_obj_has_flag(c4.chain[i], LV_OBJ_FLAG_HIDDEN) || lv_obj_has_flag(lv_obj_get_parent(c4.chain[i]), LV_OBJ_FLAG_HIDDEN)));
++    if (i >= 0 && i < (int32_t)c4.chain.size())
++        lv_group_focus_obj(c4.chain[i]);
++}
++
++/**
++ * @brief keys: on the board left and right (the trackball, or A and D) select a column, Enter (the
++ *        trackball press), Space or S drops a piece in it, 1..7 drop in that column, Esc closes;
++ *        on the buttons the arrows go along them, Esc goes back
++ */
++static void c4KeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    // the board keys work also when one of the buttons has the focus
++    if (obj != c4.board && k && (strchr("ads ", (int)k) || (k >= '1' && k <= '7')) && lv_obj_has_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN)) {
++        obj = c4.board;
++        lv_group_focus_obj(c4.board);
++    }
++    if (obj == c4.board) {
++        if (k == LV_KEY_LEFT || k == 'a' || k == LV_KEY_RIGHT || k == 'd') {
++            c4.column = std::max(0, std::min(c4Cols - 1, c4.column + (k == LV_KEY_RIGHT || k == 'd') - (k == LV_KEY_LEFT || k == 'a')));
++            lv_obj_invalidate(c4.board);
++        } else if (k == ' ' || k == 's') {
++            c4Drop(c4.column);
++        } else if (k >= '1' && k <= '7') {
++            c4.column = k - '1';
++            c4Drop(c4.column);
++        } else if (k == LV_KEY_UP || k == LV_KEY_DOWN) {
++            // the trackball rolled up or down: nothing, and the focus stays on the board
++        } else if (k == LV_KEY_ESC) {
++            closeC4();
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        if (!lv_obj_has_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN))
++            lv_obj_add_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(c4.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveC4Focus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *c4Button(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
++                          uintptr_t data = 0)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
++    lv_obj_add_event_cb(btn, c4KeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return btn;
++}
++
++// the icon: a board with four by three holes, some with a piece in them, in a 36 x 36 design
++static bool c4IconShape(float x, float y)
++{
++    if (x < 3 || x > 33 || y < 7 || y > 31)
++        return false;
++    static const bool piece[3][4] = {{false, false, false, false}, {false, true, false, false}, {true, true, false, true}};
++    int col = std::min(3, (int)((x - 3) / 7.5f)), row = std::min(2, (int)((y - 7) / 8));
++    float r = std::hypot(x - (3 + 7.5f * col + 3.75f), y - (7 + 8.0f * row + 4));
++    if (r < 2.8f)
++        return piece[row][col]; // a piece, or an empty hole
++    return r >= 3.2f || !piece[row][col]; // the board, with a thin gap around a piece
++}
++
++static const lv_image_dsc_t *c4Icon(void)
++{
++    constexpr int size = appIconSize;
++    static uint8_t *data;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += c4IconShape((x + (sx + 0.5f) / 4) * iconScale, (y + (sy + 0.5f) / 4) * iconScale);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++void TFTView_320x240::createConnect4Button(void)
++{
++    c4.button[0] = createAppTile(c4Icon(), _("Connect 4"), ui_event_connect4);
++    c4.button[1] = createAppTile(c4Icon(), _("Connect 4 2P"), ui_event_connect4_2p);
++    loadC4();
++    lv_timer_create(c4Tick, 100, NULL);
++}
++
++/**
++ * @brief connect 4 over the whole home panel: the board on the left, the status and the buttons on the
++ *        right; the new game page over it
++ */
++void TFTView_320x240::createConnect4(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    c4.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, sideMin = 58;
++    int32_t sz = c4.cellSize = std::min((h - 2 * gap) / c4Rows, (w - 3 * gap - sideMin) / c4Cols);
++    lv_obj_t *board = c4.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, (h - c4Rows * sz) / 2);
++    lv_obj_set_size(board, c4Cols * sz, c4Rows * sz);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(board, c4DrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a tap selects a column, a tap on the selected column drops the piece; Enter drops it
++            lv_indev_t *indev = lv_indev_active();
++            if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
++                lv_point_t pt;
++                lv_indev_get_point(indev, &pt);
++                lv_area_t a;
++                lv_obj_get_coords(c4.board, &a);
++                int col = (pt.x - a.x1) / c4.cellSize;
++                if (pt.x < a.x1 || col >= c4Cols)
++                    return;
++                if (col != c4.column) {
++                    c4.column = col;
++                    lv_obj_invalidate(c4.board);
++                    return;
++                }
++            }
++            c4Drop(c4.column);
++        },
++        LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(board, c4KeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // right of the board: close, the status, the level and new game
++    int32_t x = gap + c4Cols * sz + gap, sw = w - x - gap, bh = 28;
++    c4.close = c4Button(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeC4(); });
++    c4.status = lv_label_create(panel);
++    lv_obj_set_width(c4.status, sw);
++    lv_label_set_long_mode(c4.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(c4.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(c4.status, x, gap + bh + 6);
++    c4.levelButton = c4Button(panel, "", x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) {
++        c4.level = (c4.level + 1) % 3;
++        saveC4();
++        updateC4Status();
++    });
++    lv_obj_set_style_text_font(c4.levelButton, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    c4.newGame = c4Button(panel, _("New"), x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        lv_obj_remove_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(c4.newPage);
++        lv_group_focus_obj(c4.modeButton[c4.twoPlayers ? 2 : 0]);
++    });
++
++    // new game: who starts, or cancel (only the choices of the open app are shown, see showC4)
++    lv_obj_t *page = c4.newPage = lv_obj_create(panel);
++    add_style_panel_style(page);
++    lv_obj_set_size(page, w - 4 * gap, h - 4 * gap);
++    lv_obj_center(page);
++    lv_obj_set_style_pad_all(page, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(page, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(page, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_t *title = lv_label_create(page);
++    lv_label_set_text(title, _("New game"));
++    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
++    int32_t bw = w - 4 * gap - 4 - 2 * 12;
++    static const char *modeNames[] = {"You start (red)", "The device starts", "Start"};
++    for (int i = 0; i < 3; i++)
++        c4.modeButton[i] = c4Button(page, _(modeNames[i]), 12, 34 + i * (bh + 8), bw, bh,
++                                    [](lv_event_t *e) { newC4Game((uintptr_t)lv_event_get_user_data(e)); }, i);
++    lv_obj_t *cancel = c4Button(page, _("Cancel"), 12, 34 + 3 * (bh + 8) + 6, bw, bh, [](lv_event_t *e) {
++        lv_obj_add_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(c4.board);
++    });
++
++    // the focus order: board, buttons, the new game page
++    c4.chain = {board, c4.close, c4.levelButton, c4.newGame, c4.modeButton[0], c4.modeButton[1], c4.modeButton[2], cancel};
++}
++
++// opens the board with the game of "Connect 4" (against the device) or "Connect 4 2P" (two players)
++static void showC4(uint8_t twoPlayers)
++{
++    if (twoPlayers != c4.twoPlayers) {
++        c4.twoPlayers = twoPlayers;
++        loadC4();
++    }
++    // no level for two players, and the new game page has the choices of this app
++    lv_obj_set_flag(c4.levelButton, LV_OBJ_FLAG_HIDDEN, twoPlayers);
++    for (int i = 0; i < 3; i++)
++        lv_obj_set_flag(c4.modeButton[i], LV_OBJ_FLAG_HIDDEN, (i == 2) != (bool)twoPlayers);
++    if (twoPlayers) // Start on the first row
++        lv_obj_set_y(c4.modeButton[2], lv_obj_get_y(c4.modeButton[0]));
++    lv_obj_add_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(c4.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(c4.panel);
++    c4.moveAt = 0;
++    updateC4Status();
++    lv_group_focus_obj(c4.board);
++}
++
++void TFTView_320x240::ui_event_connect4(lv_event_t *e)
++{
++    if (!c4.panel)
++        THIS->createConnect4();
++    showC4(0);
++}
++
++void TFTView_320x240::ui_event_connect4_2p(lv_event_t *e)
++{
++    if (!c4.panel)
++        THIS->createConnect4();
++    showC4(1);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -8840,6 +9427,7 @@
+     createTicTacToeButton();
+     createMinesweeperButton();
+     createSnakeButton();
++    createConnect4Button();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
