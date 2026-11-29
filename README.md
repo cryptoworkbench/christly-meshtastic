@@ -34,6 +34,9 @@ The upstream screen and settings locks didn't work on the T-Deck: the PIN screen
   - **PIN**: 1–16 digits, leading zeros allowed. The PIN field opens a digits-only keypad, and the lock screen has a keypad with Del and OK.
   - **TEXT**: a password of up to 32 letters, digits, symbols and spaces. The lock screen has a password field that takes the T-Deck keyboard input directly (Enter unlocks, Esc cancels), plus a button for an on-screen keyboard.
   - **SWIPE**: an Android-style pattern over 3×3 dots, at least 4 of them; a dot passed over on the way to the next is joined too. _Set pattern_ opens a page where the pattern is drawn twice. The lock screen shows the dots; on the T-Deck keyboard the pattern can also be typed with `w e r / s d f / z x c` (the same 3×3 grid) or 1–9, with Backspace to remove a dot and Enter to unlock.
+
+  ![The SWIPE lock screen in the Military theme, with a Z-shaped pattern being drawn](docs/screenshots/pattern-lock-military.png)
+
 - A wrong entry is cleared with a "wrong PIN" / "wrong password" / "wrong pattern" message instead of blocking further input.
 - The PIN screen stays on until the password is entered (or the normal screen timeout), and a resync with the phone app can't skip it.
 - The settings and messages locks can be cancelled (✕); the screen lock can only be unlocked with the password.
@@ -57,6 +60,8 @@ Below the standard home tab entries, the seven additions are apps, iPhone style:
 ### Loved ones
 
 The **Loved ones** app (a heart) opens a photo viewer for the pictures in the `LOVED ONES` folder on the SD card.
+
+**Why it's there:** this app is for keeping up the morale of someone who is lost, for instance in the woods. Being lost is frightening and exhausting, and the will to keep going is often what decides whether a person makes it back. When the strength or the hope runs out, the faces of wife, husband, children, parents and friends are a reminder of who is waiting at home, and a reason to get up and keep walking until you're back with them. Put the photos of the people who matter most to you on the card before you head out.
 
 - Supports JPEG and PNG photos, fitted to the screen, with large previous / next / close buttons for the touchscreen.
 - Full-size phone photos work: JPEGs are streamed from the card and scaled down while decoding, so they fit in memory. PNGs are limited to 1 megapixel.
