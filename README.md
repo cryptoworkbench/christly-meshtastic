@@ -50,9 +50,13 @@ The password, its type and the messages lock are stored in `/prefs/uilock.dat` o
 - **Save as** stores the edited colors as a named theme (up to 10; saving under an existing name overwrites it). Saved themes appear in the theme list.
 - Theme data is stored in `/prefs/uithemes.dat` and `/prefs/uicolors.dat` on the device.
 
+### Apps on the home tab
+
+Below the standard home tab entries, the seven additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Mod exp**, **Timer** and **Alarm**, always in this order. A running timer and the next alarm show their time on a second line under the name. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again.
+
 ### Loved ones
 
-A **Loved ones** button with a heart icon on the home tab opens a photo viewer for the pictures in the `LOVED ONES` folder on the SD card.
+The **Loved ones** app (a heart) opens a photo viewer for the pictures in the `LOVED ONES` folder on the SD card.
 
 - Supports JPEG and PNG photos, fitted to the screen, with large previous / next / close buttons for the touchscreen.
 - Full-size phone photos work: JPEGs are streamed from the card and scaled down while decoding, so they fit in memory. PNGs are limited to 1 megapixel.
@@ -61,11 +65,11 @@ Making this reliable also fixed two crashes in the LVGL graphics library (JPEG s
 
 ### Calculator
 
-A **Calculator** button on the home tab opens a calculator with a display and a 5×4 grid of buttons as large as the Loved ones buttons: digits, `.`, `+/-`, `+ - * /`, `=`, `C` (clear), `Del` and `X` (close). Operations are applied in the order they are entered, like a pocket calculator; dividing by zero shows "Error". On the T-Deck keyboard, digits and `+ - * / .` can be typed directly, Enter gives the result, Backspace deletes, `C` clears and Esc closes.
+The **Calculator** app opens a calculator with a display and a 5×4 grid of buttons as large as the Loved ones buttons: digits, `.`, `+/-`, `+ - * /`, `=`, `C` (clear), `Del` and `X` (close). Operations are applied in the order they are entered, like a pocket calculator; dividing by zero shows "Error". On the T-Deck keyboard, digits and `+ - * / .` can be typed directly, Enter gives the result, Backspace deletes, `C` clears and Esc closes.
 
 ### Currency conversion
 
-A **Currency conversion** button below Calculator opens a list of conversion entries (3 empty ones by default, up to 10), with `+` to add one and `X` to close. Each entry converts one way and holds an input currency, an output currency and a multiplier, shown as `EUR > USD  x 1.08`.
+The **Currency** app opens a list of conversion entries (3 empty ones by default, up to 10), with `+` to add one and `X` to close. Each entry converts one way and holds an input currency, an output currency and a multiplier, shown as `EUR > USD  x 1.08`.
 
 - **Edit** next to an entry (or tapping an empty one, or `+`) opens the edit page with the three fields, **Delete** (press twice: it asks "Sure?"), **Cancel** and **Save**.
 - Tapping an entry that is set up opens the convert page: type the amount and the result appears below it (`= 270.00 USD`); `<` goes back to the list.
@@ -74,19 +78,19 @@ The on-screen keyboard only appears when a field is tapped, below the fields. On
 
 ### Unit conversion
 
-A **Unit conversion** button below Currency conversion converts both ways between miles and kilometres, °F and °C, centimetres and inches, and kcal and kJ: pick the pair at the top, then type in either field and the other one shows the converted value (up to 3 decimals). The swap button below the fields exchanges the two units, so either one can be on the left; each pair keeps its order (its name at the top follows it, e.g. `km-mi`), and the last pair is reopened, also after a reboot (`/prefs/uiunits.dat`). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
+The **Units** app converts both ways between miles and kilometres, °F and °C, centimetres and inches, and kcal and kJ: pick the pair at the top, then type in either field and the other one shows the converted value (up to 3 decimals). The swap button below the fields exchanges the two units, so either one can be on the left; each pair keeps its order (its name at the top follows it, e.g. `km-mi`), and the last pair is reopened, also after a reboot (`/prefs/uiunits.dat`). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
 
 ### Modular exponentiation
 
-A **Modular exponentiation** button (above Timer) computes `b ^ e % m` while you type, with the left-to-right square-and-multiply algorithm. Base and exponent take up to 10 digits; the modulus can be up to 4294967295 (32 bits, so every product fits in 64 bits). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, Enter goes to the next field and Esc closes.
+The **Mod exp** app (a yellow xⁿ over a blue ≡, the congruence sign of Finite Groups) computes `b ^ e % m` while you type, with the left-to-right square-and-multiply algorithm. Base and exponent take up to 10 digits; the modulus can be up to 4294967295 (32 bits, so every product fits in 64 bits). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, Enter goes to the next field and Esc closes.
 
 ### Timer
 
-A **Timer** button at the bottom of the home tab opens a countdown timer with two knobs that spin like the reels of a slot machine, minutes and seconds. The seconds knob carries over into the minutes: turned forward past 59 the minutes go one up, turned back past 0 one down. Start, Pause / Resume and Reset are below the knobs; while it runs the knobs roll down with the time left and the home tab entry shows it. At 0 the timer page shows "Time's up!" and the message ringtone plays. On the T-Deck keyboard, Up / Down turn the selected knob, Left / Right pick a knob and Esc closes.
+The **Timer** app opens a countdown timer with two knobs that spin like the reels of a slot machine, minutes and seconds. The seconds knob carries over into the minutes: turned forward past 59 the minutes go one up, turned back past 0 one down. Start, Pause / Resume and Reset are below the knobs; while it runs the knobs roll down with the time left and the home tab entry shows it. At 0 the timer page shows "Time's up!" and the message ringtone plays. On the T-Deck keyboard, Up / Down turn the selected knob, Left / Right pick a knob and Esc closes.
 
 ### Alarms
 
-An **Alarm** button below Timer opens up to 3 alarms, like the iPhone's. The home tab entry shows the next one that's on (`Alarm 07:30`, with its day when it's more than a day away).
+The **Alarm** app holds up to 3 alarms, like the iPhone's. Its tile shows the next one that's on (`07:30`, with its day when it's more than a day away).
 
 - Each alarm is a row with its time and repeat days and an on/off switch. A tap on the row edits it; `+` adds one (grayed out at 3).
 - The edit page has knobs for the hour and minute and a toggle for each day, **Mo** to **Su**. With no day on the alarm rings **once** and then switches itself off; otherwise it rings every week on those days (shown as e.g. "Weekdays", "Weekends", "Every day" or "Mo We Fr"). **Delete** asks "Sure?" first, **Save** saves the alarm and switches it on.

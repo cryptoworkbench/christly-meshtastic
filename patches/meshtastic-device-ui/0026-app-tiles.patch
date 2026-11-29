@@ -1,0 +1,547 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1090,14 +1090,72 @@
+     return files;
+ }
+ 
+-// 36x36 RGB565A8 heart icon, drawn once with 4x4 supersampling
++// the apps (Loved ones, Calculator, ...) are tiles in a grid of 3 columns at the end of the home tab,
++// in a fixed order, with icons drawn at appIconSize from their 36x36 design
++constexpr int appIconSize = 44;
++constexpr int appTileSize = 60;
++constexpr float iconScale = 36.0f / appIconSize;
++
++/**
++ * @brief iOS style app tile at the end of the home tab: the icon on a rounded tile with the control
++ *        row's button color (so it follows the theme) and the name in small below it, which is
++ *        returned in label if given
++ */
++static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_event_cb_t cb, lv_obj_t **label = nullptr)
++{
++    static lv_obj_t *grid = nullptr;
++    if (!grid) {
++        grid = lv_obj_create(objects.home_container);
++        lv_obj_remove_style_all(grid);
++        lv_obj_set_size(grid, LV_PCT(100), LV_SIZE_CONTENT);
++        lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
++        lv_obj_set_style_pad_top(grid, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_row(grid, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_remove_flag(grid, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    }
++    lv_obj_t *cell = lv_obj_create(grid);
++    lv_obj_remove_style_all(cell);
++    lv_obj_set_size(cell, LV_PCT(33), LV_SIZE_CONTENT);
++    lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
++    lv_obj_set_flex_align(cell, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++    lv_obj_set_style_pad_row(cell, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(cell, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++
++    lv_obj_t *btn = lv_btn_create(cell);
++    lv_obj_set_size(btn, appTileSize, appTileSize);
++    lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_main_button_style(btn);
++    lv_obj_set_style_border_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 14, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_image_src(btn, icon, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(btn, LV_OPA_70, LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++
++    lv_obj_t *text = lv_label_create(cell);
++    lv_obj_set_width(text, LV_PCT(100));
++    lv_label_set_long_mode(text, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(text, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(text, name);
++    lv_obj_remove_flag(text, LV_OBJ_FLAG_SCROLLABLE);
++    if (label)
++        *label = text;
++    return btn;
++}
++
++// RGB565A8 heart icon, drawn once with 4x4 supersampling
+ static const lv_image_dsc_t *heartIcon(void)
+ {
+-    constexpr int size = 36;
+-    static uint8_t data[size * size * 3];
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
+ 
+     // white, so the theme can recolor it like the other home button images
+     const uint16_t white = 0xffff;
+@@ -1109,8 +1167,8 @@
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
+                     // heart curve (x^2 + y^2 - 1)^3 - x^2 y^3 <= 0, about 26 pixels wide
+-                    float fx = ((x + (sx + 0.5f) / 4) - size / 2.0f) / 11.5f;
+-                    float fy = (size / 2.0f - (y + (sy + 0.5f) / 4) + 1.5f) / 11.5f;
++                    float fx = ((x + (sx + 0.5f) / 4) * iconScale - 18) / 11.5f;
++                    float fy = (18 - (y + (sy + 0.5f) / 4) * iconScale + 1.5f) / 11.5f;
+                     float a = fx * fx + fy * fy - 1;
+                     inside += (a * a * a - fx * fx * fy * fy * fy) <= 0;
+                 }
+@@ -1124,7 +1182,7 @@
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
+-    dsc.data_size = sizeof(data);
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -1291,22 +1349,7 @@
+ 
+ void TFTView_320x240::createLovedOnesButton(void)
+ {
+-    lv_obj_t *btn = lv_btn_create(objects.home_container);
+-    lovedOnes.button = btn;
+-    lv_obj_set_size(btn, 36, 36);
+-    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+-    add_style_home_button_style(btn);
+-    lv_obj_set_style_bg_image_src(btn, heartIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    Themes::recolorButton(btn, true);
+-    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_add_event_cb(btn, ui_event_loved_ones, LV_EVENT_CLICKED, NULL);
+-
+-    lv_obj_t *label = lv_label_create(objects.home_container);
+-    lv_obj_set_size(label, LV_PCT(80), LV_SIZE_CONTENT);
+-    lv_label_set_text(label, _("Loved ones"));
+-    lv_obj_clear_flag(label, LV_OBJ_FLAG_SCROLLABLE);
++    lovedOnes.button = createAppTile(heartIcon(), _("Loved ones"), ui_event_loved_ones);
+ }
+ 
+ void TFTView_320x240::createLovedOnesViewer(void)
+@@ -1451,14 +1494,15 @@
+     }
+ }
+ 
+-// 36x36 RGB565A8 calculator icon (body with display and 3x3 keys cut out), white like the heart icon
++// RGB565A8 calculator icon (body with display and 3x3 keys cut out), white like the heart icon
+ static const lv_image_dsc_t *calculatorIcon(void)
+ {
+-    constexpr int size = 36;
+-    static uint8_t data[size * size * 3];
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
+ 
+     auto inRect = [](float px, float py, float x0, float y0, float x1, float y1) {
+         return px >= x0 && px < x1 && py >= y0 && py < y1;
+@@ -1470,7 +1514,7 @@
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
+-                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // body with corners of radius 3
+                     float cx = std::min(std::max(px, 11.0f), 25.0f), cy = std::min(std::max(py, 6.0f), 30.0f);
+                     bool body = inRect(px, py, 8, 3, 28, 33) && (px - cx) * (px - cx) + (py - cy) * (py - cy) <= 9;
+@@ -1490,7 +1534,7 @@
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
+-    dsc.data_size = sizeof(data);
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -1633,22 +1677,7 @@
+ 
+ void TFTView_320x240::createCalculatorButton(void)
+ {
+-    lv_obj_t *btn = lv_btn_create(objects.home_container);
+-    calculator.button = btn;
+-    lv_obj_set_size(btn, 36, 36);
+-    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+-    add_style_home_button_style(btn);
+-    lv_obj_set_style_bg_image_src(btn, calculatorIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    Themes::recolorButton(btn, true);
+-    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_add_event_cb(btn, ui_event_calculator, LV_EVENT_CLICKED, (void *)0);
+-
+-    lv_obj_t *label = lv_label_create(objects.home_container);
+-    lv_obj_set_size(label, LV_PCT(80), LV_SIZE_CONTENT);
+-    lv_label_set_text(label, _("Calculator"));
+-    lv_obj_clear_flag(label, LV_OBJ_FLAG_SCROLLABLE);
++    calculator.button = createAppTile(calculatorIcon(), _("Calculator"), ui_event_calculator);
+ }
+ 
+ /**
+@@ -1763,14 +1792,15 @@
+ static const char *printableChars(void);
+ static void copyKeyboardStyle(lv_obj_t *kb);
+ 
+-// 36x36 RGB565A8 currency conversion icon (an arrow to the right above an arrow to the left), white like the heart icon
++// RGB565A8 currency conversion icon (an arrow to the right above an arrow to the left), white like the heart icon
+ static const lv_image_dsc_t *currencyIcon(void)
+ {
+-    constexpr int size = 36;
+-    static uint8_t data[size * size * 3];
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
+ 
+     auto inRect = [](float px, float py, float x0, float y0, float x1, float y1) {
+         return px >= x0 && px < x1 && py >= y0 && py < y1;
+@@ -1782,7 +1812,7 @@
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
+-                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // shafts and triangular heads with the tips at x 32 (top) and x 4 (bottom)
+                     bool right = inRect(px, py, 5, 9, 23, 14) ||
+                                  (px >= 22 && px < 32 && std::fabs(py - 11.5f) <= 7.0f * (32 - px) / 10);
+@@ -1800,7 +1830,7 @@
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
+-    dsc.data_size = sizeof(data);
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -2238,22 +2268,7 @@
+ 
+ void TFTView_320x240::createCurrencyButton(void)
+ {
+-    lv_obj_t *btn = lv_btn_create(objects.home_container);
+-    currency.button = btn;
+-    lv_obj_set_size(btn, 36, 36);
+-    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+-    add_style_home_button_style(btn);
+-    lv_obj_set_style_bg_image_src(btn, currencyIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    Themes::recolorButton(btn, true);
+-    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_add_event_cb(btn, ui_event_currency, LV_EVENT_CLICKED, (void *)0);
+-
+-    lv_obj_t *label = lv_label_create(objects.home_container);
+-    lv_obj_set_size(label, LV_PCT(80), LV_SIZE_CONTENT);
+-    lv_label_set_text(label, _("Currency conversion"));
+-    lv_obj_clear_flag(label, LV_OBJ_FLAG_SCROLLABLE);
++    currency.button = createAppTile(currencyIcon(), _("Currency"), ui_event_currency);
+ }
+ 
+ /**
+@@ -2351,14 +2366,15 @@
+     showCurrencyList(0);
+ }
+ 
+-// 36x36 RGB565A8 unit conversion icon (a ruler with ticks cut into its top edge), white like the heart icon
++// RGB565A8 unit conversion icon (a ruler with ticks cut into its top edge), white like the heart icon
+ static const lv_image_dsc_t *unitsIcon(void)
+ {
+-    constexpr int size = 36;
+-    static uint8_t data[size * size * 3];
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
+ 
+     uint16_t *rgb = (uint16_t *)data;
+     uint8_t *alpha = data + size * size * 2;
+@@ -2367,7 +2383,7 @@
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
+-                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // body with corners of radius 2, ticks every 4 px, every other one longer
+                     float cx = std::min(std::max(px, 5.0f), 31.0f), cy = std::min(std::max(py, 13.0f), 24.0f);
+                     bool body = px >= 3 && px < 33 && py >= 11 && py < 26 && (px - cx) * (px - cx) + (py - cy) * (py - cy) <= 4;
+@@ -2388,7 +2404,7 @@
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
+-    dsc.data_size = sizeof(data);
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -2575,22 +2591,7 @@
+ 
+ void TFTView_320x240::createUnitButton(void)
+ {
+-    lv_obj_t *btn = lv_btn_create(objects.home_container);
+-    units.button = btn;
+-    lv_obj_set_size(btn, 36, 36);
+-    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+-    add_style_home_button_style(btn);
+-    lv_obj_set_style_bg_image_src(btn, unitsIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    Themes::recolorButton(btn, true);
+-    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_add_event_cb(btn, ui_event_units, LV_EVENT_CLICKED, (void *)0);
+-
+-    lv_obj_t *label = lv_label_create(objects.home_container);
+-    lv_obj_set_size(label, LV_PCT(80), LV_SIZE_CONTENT);
+-    lv_label_set_text(label, _("Unit conversion"));
+-    lv_obj_clear_flag(label, LV_OBJ_FLAG_SCROLLABLE);
++    units.button = createAppTile(unitsIcon(), _("Units"), ui_event_units);
+ }
+ 
+ /**
+@@ -2735,14 +2736,15 @@
+     }
+ }
+ 
+-// 36x36 RGB565A8 timer icon (a stopwatch: ring, hand and crown), white like the heart icon
++// RGB565A8 timer icon (a stopwatch: ring, hand and crown), white like the heart icon
+ static const lv_image_dsc_t *timerIcon(void)
+ {
+-    constexpr int size = 36;
+-    static uint8_t data[size * size * 3];
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
+ 
+     uint16_t *rgb = (uint16_t *)data;
+     uint8_t *alpha = data + size * size * 2;
+@@ -2751,7 +2753,7 @@
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
+-                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     float d2 = (px - 18) * (px - 18) + (py - 20) * (py - 20);
+                     bool ring = d2 >= 10 * 10 && d2 <= 13 * 13;
+                     bool hand = px >= 17 && px < 19 && py >= 12 && py < 21;
+@@ -2769,7 +2771,7 @@
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
+-    dsc.data_size = sizeof(data);
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -2803,7 +2805,7 @@
+ {
+     char buf[32];
+     if (countdown.left)
+-        lv_snprintf(buf, sizeof(buf), "%s %02u:%02u%s", _("Timer"), (unsigned)(countdown.left / 60),
++        lv_snprintf(buf, sizeof(buf), "%s\n%02u:%02u%s", _("Timer"), (unsigned)(countdown.left / 60),
+                     (unsigned)(countdown.left % 60), countdown.running ? "" : _(" (paused)"));
+     else
+         lv_snprintf(buf, sizeof(buf), "%s", _("Timer"));
+@@ -2944,22 +2946,7 @@
+ 
+ void TFTView_320x240::createTimerButton(void)
+ {
+-    lv_obj_t *btn = lv_btn_create(objects.home_container);
+-    countdown.button = btn;
+-    lv_obj_set_size(btn, 36, 36);
+-    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+-    add_style_home_button_style(btn);
+-    lv_obj_set_style_bg_image_src(btn, timerIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    Themes::recolorButton(btn, true);
+-    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_add_event_cb(btn, ui_event_timer, LV_EVENT_CLICKED, (void *)0);
+-
+-    countdown.label = lv_label_create(objects.home_container);
+-    lv_obj_set_size(countdown.label, LV_PCT(80), LV_SIZE_CONTENT);
+-    lv_label_set_text(countdown.label, _("Timer"));
+-    lv_obj_clear_flag(countdown.label, LV_OBJ_FLAG_SCROLLABLE);
++    countdown.button = createAppTile(timerIcon(), _("Timer"), ui_event_timer, &countdown.label);
+ }
+ 
+ /**
+@@ -3083,14 +3070,16 @@
+     }
+ }
+ 
+-// 36x36 RGB565A8 modular exponentiation icon ("x" with a small "n" raised), white like the heart icon
++// RGB565A8 modular exponentiation icon: a yellow "x" with a small "n" raised over a blue ≡ (in its own
++// colors, not recolored by the theme)
+ static const lv_image_dsc_t *modExpIcon(void)
+ {
+-    constexpr int size = 36;
+-    static uint8_t data[size * size * 3];
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
+ 
+     // distance from point p to the segment a-b
+     auto segment = [](float px, float py, float ax, float ay, float bx, float by) {
+@@ -3103,19 +3092,24 @@
+     uint8_t *alpha = data + size * size * 2;
+     for (int y = 0; y < size; y++) {
+         for (int x = 0; x < size; x++) {
+-            int inside = 0;
++            int inside = 0, insideXn = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
+-                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     // a big x, and a small n top right as the exponent
+                     bool big = segment(px, py, 4, 13, 20, 31) <= 1.8f || segment(px, py, 20, 13, 4, 31) <= 1.8f;
+                     float r = std::sqrt((px - 28) * (px - 28) + (py - 9) * (py - 9));
+                     bool arch = r >= 3 && r <= 5 && py <= 9;
+                     bool legs = (px >= 23 && px < 25 && py >= 5 && py < 16) || (px >= 31 && px < 33 && py >= 9 && py < 16);
+-                    inside += big || arch || legs;
++                    // the three bars of a ≡, with round ends, as wide as the icon
++                    bool bar = false;
++                    for (float barY : {10.0f, 18.0f, 26.0f})
++                        bar |= segment(px, py, 6.6f, barY, 29.4f, barY) <= 1.6f;
++                    insideXn += big || arch || legs;
++                    inside += big || arch || legs || bar;
+                 }
+             }
+-            rgb[y * size + x] = 0xffff;
++            rgb[y * size + x] = insideXn ? 0xfea9 : 0x4e1e; // yellow x^n over blue bars
+             alpha[y * size + x] = inside * 255 / 16;
+         }
+     }
+@@ -3124,7 +3118,7 @@
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
+-    dsc.data_size = sizeof(data);
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -3232,22 +3226,8 @@
+ 
+ void TFTView_320x240::createModExpButton(void)
+ {
+-    lv_obj_t *btn = lv_btn_create(objects.home_container);
+-    modExp.button = btn;
+-    lv_obj_set_size(btn, 36, 36);
+-    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+-    add_style_home_button_style(btn);
+-    lv_obj_set_style_bg_image_src(btn, modExpIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    Themes::recolorButton(btn, true);
+-    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_add_event_cb(btn, ui_event_mod_exp, LV_EVENT_CLICKED, (void *)0);
+-
+-    lv_obj_t *label = lv_label_create(objects.home_container);
+-    lv_obj_set_size(label, LV_PCT(80), LV_SIZE_CONTENT);
+-    lv_label_set_text(label, _("Modular exponentiation"));
+-    lv_obj_clear_flag(label, LV_OBJ_FLAG_SCROLLABLE);
++    modExp.button = createAppTile(modExpIcon(), _("Mod exp"), ui_event_mod_exp);
++    lv_obj_set_style_bg_image_recolor_opa(modExp.button, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT); // its own colors
+ }
+ 
+ /**
+@@ -3352,14 +3332,15 @@
+     }
+ }
+ 
+-// 36x36 RGB565A8 alarm icon (an alarm clock: ring, hands, two bells and two legs), white like the heart icon
++// RGB565A8 alarm icon (an alarm clock: ring, hands, two bells and two legs), white like the heart icon
+ static const lv_image_dsc_t *alarmIcon(void)
+ {
+-    constexpr int size = 36;
+-    static uint8_t data[size * size * 3];
++    constexpr int size = appIconSize;
++    static uint8_t *data;
+     static lv_image_dsc_t dsc;
+     if (dsc.data)
+         return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
+ 
+     uint16_t *rgb = (uint16_t *)data;
+     uint8_t *alpha = data + size * size * 2;
+@@ -3368,7 +3349,7 @@
+             int inside = 0;
+             for (int sy = 0; sy < 4; sy++) {
+                 for (int sx = 0; sx < 4; sx++) {
+-                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    float px = (x + (sx + 0.5f) / 4) * iconScale, py = (y + (sy + 0.5f) / 4) * iconScale;
+                     float d2 = (px - 18) * (px - 18) + (py - 20) * (py - 20);
+                     bool ring = d2 >= 9.5f * 9.5f && d2 <= 12.5f * 12.5f;
+                     bool hands = (px >= 17 && px < 19 && py >= 13 && py < 21) || (px >= 17 && px < 24 && py >= 19 && py < 21);
+@@ -3388,7 +3369,7 @@
+     dsc.header.w = size;
+     dsc.header.h = size;
+     dsc.header.stride = size * 2;
+-    dsc.data_size = sizeof(data);
++    dsc.data_size = size * size * 3;
+     dsc.data = data;
+     return &dsc;
+ }
+@@ -3528,12 +3509,12 @@
+         }
+         if (next) {
+             size_t len = strlen(buf);
+-            len += lv_snprintf(buf + len, sizeof(buf) - len, " %02u:%02u", (unsigned)next->hour, (unsigned)next->minute);
++            len += lv_snprintf(buf + len, sizeof(buf) - len, "\n%02u:%02u", (unsigned)next->hour, (unsigned)next->minute);
+             if (best > 24 * 60) // not within a day: with its day
+                 lv_snprintf(buf + len, sizeof(buf) - len, " %s", _(alarmDayNames[(today + bestDay) % 7]));
+         }
+     } else if (std::any_of(alarms.begin(), alarms.end(), [](const Alarm &a) { return a.on; })) {
+-        lv_snprintf(buf, sizeof(buf), "%s", _("Alarm (clock not set)"));
++        lv_snprintf(buf, sizeof(buf), "%s", _("Alarm\n(no clock)"));
+     }
+     lv_label_set_text(alarmClock.label, buf);
+ }
+@@ -3877,21 +3858,7 @@
+ 
+ void TFTView_320x240::createAlarmButton(void)
+ {
+-    lv_obj_t *btn = lv_btn_create(objects.home_container);
+-    alarmClock.button = btn;
+-    lv_obj_set_size(btn, 36, 36);
+-    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
+-    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
+-    add_style_home_button_style(btn);
+-    lv_obj_set_style_bg_image_src(btn, alarmIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    Themes::recolorButton(btn, true);
+-    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_add_event_cb(btn, ui_event_alarm, LV_EVENT_CLICKED, NULL);
+-
+-    alarmClock.label = lv_label_create(objects.home_container);
+-    lv_obj_set_size(alarmClock.label, LV_PCT(80), LV_SIZE_CONTENT);
+-    lv_obj_clear_flag(alarmClock.label, LV_OBJ_FLAG_SCROLLABLE);
++    alarmClock.button = createAppTile(alarmIcon(), _("Alarm"), ui_event_alarm, &alarmClock.label);
+ 
+     // the alarms ring also when their page was never opened
+     loadAlarms();
+@@ -5731,13 +5698,6 @@
+     Themes::recolorText(objects.home_mqtt_label, db.module_config.mqtt.enabled);
+     Themes::recolorText(objects.home_sd_card_label, cardDetected);
+     Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
+-    Themes::recolorButton(lovedOnes.button, true);
+-    Themes::recolorButton(calculator.button, true);
+-    Themes::recolorButton(currency.button, true);
+-    Themes::recolorButton(units.button, true);
+-    Themes::recolorButton(countdown.button, true);
+-    Themes::recolorButton(alarmClock.button, true);
+-    Themes::recolorButton(modExp.button, true);
+ 
+     lv_opa_t opa = Themes::mainButtonImageRecolorOpa();
+     lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
