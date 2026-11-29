@@ -74,7 +74,7 @@ The on-screen keyboard only appears when a field is tapped, below the fields. On
 
 ### Unit conversion
 
-A **Unit conversion** button below Currency conversion converts both ways between miles and kilometres, °F and °C, centimetres and inches, and kcal and joules: pick the pair at the top, then type in either field and the other one shows the converted value (up to 3 decimals). The swap button below the fields exchanges the two units, so either one can be on the left. A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
+A **Unit conversion** button below Currency conversion converts both ways between miles and kilometres, °F and °C, centimetres and inches, and kcal and joules: pick the pair at the top, then type in either field and the other one shows the converted value (up to 3 decimals). The swap button below the fields exchanges the two units, so either one can be on the left; each pair keeps its order, and the last pair is reopened, also after a reboot (`/prefs/uiunits.dat`). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
 
 ## Building
 

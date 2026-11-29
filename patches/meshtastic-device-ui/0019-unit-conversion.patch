@@ -12,7 +12,7 @@
      static void ui_event_screen_lock_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -2351,6 +2351,336 @@
+@@ -2351,6 +2351,378 @@
      showCurrencyList(0);
  }
  
@@ -85,6 +85,46 @@
 +    bool updating; // a field is being set from the other one
 +} units;
 +
++// the order of each pair (swapped or not) and the last pair, kept across pairs and reboots in a file:
++// "<pair>\n<0|1 for each pair>\n"
++static const char *unitsFile = "/prefs/uiunits.dat";
++static bool unitSwapped[unitPairCount];
++
++static uint32_t loadUnitSettings(void)
++{
++    uint32_t pair = 0;
++    File file = fileSystem.open(unitsFile, "r");
++    if (file) {
++        char buf[16] = {};
++        file.read((uint8_t *)buf, sizeof(buf) - 1);
++        file.close();
++        char *flags = strchr(buf, '\n');
++        if (buf[0] >= '0' && buf[0] < '0' + (int)unitPairCount && flags) {
++            pair = buf[0] - '0';
++            for (uint32_t i = 0; i < unitPairCount && flags[1 + i] >= '0'; i++)
++                unitSwapped[i] = flags[1 + i] == '1';
++        }
++    }
++    return pair;
++}
++
++static void saveUnitSettings(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(unitsFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", unitsFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%c\n", '0' + (char)units.pair);
++    for (uint32_t i = 0; i < unitPairCount; i++)
++        buf[len++] = unitSwapped[i] ? '1' : '0';
++    buf[len++] = '\n';
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
 +static void updateUnitLabels(void)
 +{
 +    lv_label_set_text(units.unit[0], units.swapped ? unitPairs[units.pair].right : unitPairs[units.pair].left);
@@ -107,7 +147,7 @@
 +static void selectUnitPair(uint32_t pair)
 +{
 +    units.pair = pair;
-+    units.swapped = false;
++    units.swapped = unitSwapped[pair];
 +    lv_buttonmatrix_set_button_ctrl(units.pairs, pair, LV_BUTTONMATRIX_CTRL_CHECKED);
 +    updateUnitLabels();
 +    units.updating = true;
@@ -305,7 +345,7 @@
 +    lv_obj_add_event_cb(
 +        units.keyboard, [](lv_event_t *e) { hideUnitsKeyboard(); }, LV_EVENT_CANCEL, NULL);
 +
-+    selectUnitPair(0);
++    selectUnitPair(loadUnitSettings());
 +}
 +
 +/**
@@ -327,12 +367,14 @@
 +        break;
 +    case 2:
 +        selectUnitPair(lv_buttonmatrix_get_selected_button(units.pairs));
++        saveUnitSettings();
 +        lv_group_focus_obj(units.field[0]); // type right away
 +        break;
 +    case 3: {
 +        char left[16];
 +        lv_snprintf(left, sizeof(left), "%s", lv_textarea_get_text(units.field[0]));
-+        units.swapped = !units.swapped;
++        units.swapped = unitSwapped[units.pair] = !units.swapped;
++        saveUnitSettings();
 +        updateUnitLabels();
 +        units.updating = true;
 +        lv_textarea_set_text(units.field[0], lv_textarea_get_text(units.field[1]));
@@ -349,7 +391,7 @@
  static void createTimeoutSwitch(void);
  
  /**
-@@ -2367,6 +2697,7 @@
+@@ -2367,6 +2739,7 @@
      createLovedOnesButton();
      createCalculatorButton();
      createCurrencyButton();
@@ -357,7 +399,7 @@
      createPinKeypads();
      createControlRowSetting();
      createTimeoutSwitch();
-@@ -3695,6 +4026,7 @@
+@@ -3695,6 +4068,7 @@
      Themes::recolorButton(lovedOnes.button, true);
      Themes::recolorButton(calculator.button, true);
      Themes::recolorButton(currency.button, true);
