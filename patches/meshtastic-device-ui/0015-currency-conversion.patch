@@ -1,0 +1,435 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -361,6 +361,9 @@
+     void createCalculatorButton(void);
+     void createCalculator(void);
+     static void ui_event_calculator(lv_event_t *e);
++    void createCurrencyButton(void);
++    void createCurrency(void);
++    static void ui_event_currency(lv_event_t *e);
+     static void ui_event_calibration_button(lv_event_t *e);
+     static void ui_event_timeout_button(lv_event_t *e);
+     static void ui_event_screen_lock_button(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1760,6 +1760,404 @@
+     calculatorKey(key);
+ }
+ 
++static const char *printableChars(void);
++static void copyKeyboardStyle(lv_obj_t *kb);
++
++// 36x36 RGB565A8 currency conversion icon (an arrow to the right above an arrow to the left), white like the heart icon
++static const lv_image_dsc_t *currencyIcon(void)
++{
++    constexpr int size = 36;
++    static uint8_t data[size * size * 3];
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++
++    auto inRect = [](float px, float py, float x0, float y0, float x1, float y1) {
++        return px >= x0 && px < x1 && py >= y0 && py < y1;
++    };
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++) {
++                for (int sx = 0; sx < 4; sx++) {
++                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    // shafts and triangular heads with the tips at x 32 (top) and x 4 (bottom)
++                    bool right = inRect(px, py, 5, 9, 23, 14) ||
++                                 (px >= 22 && px < 32 && std::fabs(py - 11.5f) <= 7.0f * (32 - px) / 10);
++                    bool left = inRect(px, py, 13, 22, 31, 27) ||
++                                (px >= 4 && px < 14 && std::fabs(py - 24.5f) <= 7.0f * (px - 4) / 10);
++                    inside += right || left;
++                }
++            }
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = sizeof(data);
++    dsc.data = data;
++    return &dsc;
++}
++
++constexpr uint32_t currencyMaxEntries = 10;
++constexpr uint32_t currencyDefaultEntries = 3;
++static const char *currencyFile = "/prefs/uicurrency.dat";
++static const char *currencyNumberChars = "0123456789.";
++
++struct CurrencyEntry {
++    char from[5]; // input currency
++    char to[5];   // output currency
++    char rate[13];
++};
++
++static struct {
++    lv_obj_t *button; // home tab entry
++    lv_obj_t *panel;
++    lv_obj_t *amount;
++    lv_obj_t *add;
++    lv_obj_t *list;
++    lv_obj_t *keyboard;
++    lv_obj_t *from[currencyMaxEntries];
++    lv_obj_t *to[currencyMaxEntries];
++    lv_obj_t *rate[currencyMaxEntries];
++    lv_obj_t *result[currencyMaxEntries];
++    uint32_t count;
++    int32_t listHeight; // without the on-screen keyboard
++    lv_timer_t *saveTimer;
++} currency;
++
++/**
++ * @brief saved entries, one line each with the input currency, output currency and multiplier
++ *        separated by tabs; at least the default number of (empty) entries
++ */
++static std::vector<CurrencyEntry> loadCurrencyEntries(void)
++{
++    std::vector<CurrencyEntry> entries;
++    File file = fileSystem.open(currencyFile, "r");
++    if (file) {
++        char buf[currencyMaxEntries * sizeof(CurrencyEntry) + 1] = {};
++        file.read((uint8_t *)buf, sizeof(buf) - 1);
++        file.close();
++        char *line = buf;
++        char *end;
++        while (entries.size() < currencyMaxEntries && (end = strchr(line, '\n'))) {
++            *end = '\0';
++            CurrencyEntry entry = {};
++            char *field[] = {entry.from, entry.to, entry.rate};
++            size_t size[] = {sizeof(entry.from), sizeof(entry.to), sizeof(entry.rate)};
++            char *p = line;
++            for (int i = 0; i < 3 && p; i++) {
++                char *tab = strchr(p, '\t');
++                if (tab)
++                    *tab = '\0';
++                lv_snprintf(field[i], size[i], "%s", p);
++                p = tab ? tab + 1 : nullptr;
++            }
++            entries.push_back(entry);
++            line = end + 1;
++        }
++    }
++    while (entries.size() < currencyDefaultEntries)
++        entries.push_back({});
++    return entries;
++}
++
++static void saveCurrencyEntries(void)
++{
++    lv_timer_pause(currency.saveTimer);
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(currencyFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", currencyFile);
++        return;
++    }
++    for (uint32_t i = 0; i < currency.count; i++) {
++        char line[sizeof(CurrencyEntry) + 1];
++        size_t len = lv_snprintf(line, sizeof(line), "%s\t%s\t%s\n", lv_textarea_get_text(currency.from[i]),
++                                 lv_textarea_get_text(currency.to[i]), lv_textarea_get_text(currency.rate[i]));
++        file.write((const uint8_t *)line, len);
++    }
++    file.close();
++}
++
++/**
++ * @brief show the converted amount for every entry that has both currencies and a multiplier
++ */
++static void updateCurrencyResults(void)
++{
++    const char *amountText = lv_textarea_get_text(currency.amount);
++    double amount = atof(amountText);
++    for (uint32_t i = 0; i < currency.count; i++) {
++        double rate = atof(lv_textarea_get_text(currency.rate[i]));
++        char buf[32] = "";
++        if (*amountText && *lv_textarea_get_text(currency.from[i]) && *lv_textarea_get_text(currency.to[i]) && rate > 0) {
++            double value = amount * rate;
++            snprintf(buf, sizeof(buf), value >= 1 || value == 0 ? "%.2f" : "%.4g", value);
++        }
++        lv_label_set_text(currency.result[i], buf);
++    }
++}
++
++static void showCurrencyKeyboard(lv_obj_t *textArea)
++{
++    bool text = std::find(currency.from, currency.from + currency.count, textArea) != currency.from + currency.count ||
++                std::find(currency.to, currency.to + currency.count, textArea) != currency.to + currency.count;
++    lv_keyboard_set_mode(currency.keyboard, text ? LV_KEYBOARD_MODE_TEXT_UPPER : LV_KEYBOARD_MODE_NUMBER);
++    lv_keyboard_set_textarea(currency.keyboard, textArea);
++    lv_obj_remove_flag(currency.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_update_layout(currency.keyboard);
++    lv_obj_set_height(currency.list, currency.listHeight - lv_obj_get_height(currency.keyboard));
++    lv_obj_update_layout(currency.list);
++    lv_obj_scroll_to_view_recursive(textArea, LV_ANIM_OFF);
++}
++
++static void hideCurrencyKeyboard(void)
++{
++    lv_obj_add_flag(currency.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_set_height(currency.list, currency.listHeight);
++}
++
++static void closeCurrency(void)
++{
++    hideCurrencyKeyboard();
++    lv_obj_add_flag(currency.panel, LV_OBJ_FLAG_HIDDEN);
++    saveCurrencyEntries();
++    lv_group_focus_obj(currency.button);
++}
++
++/**
++ * @brief Enter (or the on-screen keyboard's OK) goes on to the next field: amount, then input
++ *        currency, output currency and multiplier of each entry, then the amount again
++ */
++static void focusNextCurrencyField(lv_obj_t *textArea)
++{
++    std::vector<lv_obj_t *> fields = {currency.amount};
++    for (uint32_t i = 0; i < currency.count; i++)
++        fields.insert(fields.end(), {currency.from[i], currency.to[i], currency.rate[i]});
++    auto it = std::find(fields.begin(), fields.end(), textArea);
++    lv_obj_t *next = it == fields.end() || it + 1 == fields.end() ? fields[0] : *(it + 1);
++    lv_group_focus_obj(next);
++    lv_obj_scroll_to_view_recursive(next, LV_ANIM_OFF);
++    if (!lv_obj_has_flag(currency.keyboard, LV_OBJ_FLAG_HIDDEN))
++        showCurrencyKeyboard(next);
++}
++
++static void currencyFieldEvent(lv_event_t *e)
++{
++    lv_obj_t *textArea = lv_event_get_target_obj(e);
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_VALUE_CHANGED:
++        updateCurrencyResults();
++        lv_timer_reset(currency.saveTimer);
++        lv_timer_resume(currency.saveTimer);
++        break;
++    case LV_EVENT_CLICKED:
++        // a tap opens the on-screen keyboard; Enter on the hardware keyboard clicks too
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER)
++            showCurrencyKeyboard(textArea);
++        break;
++    case LV_EVENT_READY:
++        focusNextCurrencyField(textArea);
++        break;
++    case LV_EVENT_KEY:
++        if (lv_event_get_key(e) == LV_KEY_ESC)
++            closeCurrency();
++        break;
++    default:
++        break;
++    }
++}
++
++static lv_obj_t *createCurrencyField(lv_obj_t *parent, int32_t x, int32_t w, uint32_t maxLength, const char *accepted,
++                                     const char *placeholder, const char *text)
++{
++    lv_obj_t *textArea = lv_textarea_create(parent);
++    lv_textarea_set_one_line(textArea, true);
++    lv_textarea_set_max_length(textArea, maxLength);
++    lv_textarea_set_accepted_chars(textArea, accepted);
++    lv_textarea_set_placeholder_text(textArea, placeholder);
++    lv_textarea_set_text(textArea, text);
++    lv_obj_set_pos(textArea, x, 0);
++    lv_obj_set_size(textArea, w, 30);
++    lv_obj_set_style_pad_ver(textArea, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(textArea, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(textArea, currencyFieldEvent, LV_EVENT_ALL, NULL);
++    return textArea;
++}
++
++/**
++ * @brief one entry: input currency > output currency x multiplier, and the converted amount
++ */
++static void addCurrencyEntry(const CurrencyEntry &entry)
++{
++    uint32_t i = currency.count++;
++    lv_obj_t *row = lv_obj_create(currency.list);
++    lv_obj_remove_style_all(row);
++    lv_obj_set_size(row, LV_PCT(100), 30);
++    lv_obj_remove_flag(row, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++
++    auto sign = [row](const char *text, int32_t x) {
++        lv_obj_t *label = lv_label_create(row);
++        lv_label_set_text(label, text);
++        lv_obj_set_width(label, 12);
++        lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_align(label, LV_ALIGN_LEFT_MID, x, 0);
++    };
++    currency.from[i] = createCurrencyField(row, 0, 48, sizeof(entry.from) - 1, printableChars(), _("From"), entry.from);
++    sign(">", 48);
++    currency.to[i] = createCurrencyField(row, 60, 48, sizeof(entry.to) - 1, printableChars(), _("To"), entry.to);
++    sign("x", 108);
++    currency.rate[i] =
++        createCurrencyField(row, 120, 70, sizeof(entry.rate) - 1, currencyNumberChars, _("Rate"), entry.rate);
++
++    lv_obj_t *result = lv_label_create(row);
++    currency.result[i] = result;
++    lv_obj_set_width(result, lv_obj_get_content_width(currency.list) - 194);
++    lv_label_set_long_mode(result, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_align(result, LV_TEXT_ALIGN_RIGHT, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align(result, LV_ALIGN_RIGHT_MID, 0, 0);
++    lv_label_set_text(result, "");
++
++    if (currency.count >= currencyMaxEntries)
++        lv_obj_add_state(currency.add, LV_STATE_DISABLED);
++}
++
++void TFTView_320x240::createCurrencyButton(void)
++{
++    lv_obj_t *btn = lv_btn_create(objects.home_container);
++    currency.button = btn;
++    lv_obj_set_size(btn, 36, 36);
++    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
++    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
++    add_style_home_button_style(btn);
++    lv_obj_set_style_bg_image_src(btn, currencyIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    Themes::recolorButton(btn, true);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_add_event_cb(btn, ui_event_currency, LV_EVENT_CLICKED, (void *)0);
++
++    lv_obj_t *label = lv_label_create(objects.home_container);
++    lv_obj_set_size(label, LV_PCT(80), LV_SIZE_CONTENT);
++    lv_label_set_text(label, _("Currency conversion"));
++    lv_obj_clear_flag(label, LV_OBJ_FLAG_SCROLLABLE);
++}
++
++/**
++ * @brief currency conversion over the whole home panel (like the calculator): the amount, "+" to
++ *        add an entry (up to 10), close, the scrollable list of entries and an on-screen keyboard
++ */
++void TFTView_320x240::createCurrency(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    currency.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 6, buttonW = 40, rowH = 30;
++    currency.amount = createCurrencyField(panel, gap, w - 4 * gap - 2 * buttonW, 12, currencyNumberChars, _("Amount"), "");
++    lv_obj_set_y(currency.amount, gap);
++
++    auto button = [panel](const char *text, int32_t x, void *data) {
++        lv_obj_t *btn = lv_btn_create(panel);
++        lv_obj_set_pos(btn, x, gap);
++        lv_obj_set_size(btn, buttonW, rowH);
++        lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(btn, lv_color_hex(0xff808080), LV_PART_MAIN | LV_STATE_DISABLED);
++        lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_t *label = lv_label_create(btn);
++        lv_label_set_text(label, text);
++        lv_obj_center(label);
++        lv_obj_add_event_cb(btn, ui_event_currency, LV_EVENT_CLICKED, data);
++        lv_obj_add_event_cb(btn, ui_event_currency, LV_EVENT_KEY, data);
++        return btn;
++    };
++    currency.add = button("+", w - 2 * (gap + buttonW), (void *)1);
++    button("X", w - gap - buttonW, (void *)2);
++
++    lv_obj_t *list = lv_obj_create(panel);
++    currency.list = list;
++    lv_obj_remove_style_all(list);
++    currency.listHeight = h - 2 * gap - rowH - 4;
++    lv_obj_set_pos(list, gap, gap + rowH + 4);
++    lv_obj_set_size(list, w - 2 * gap, currency.listHeight);
++    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
++    lv_obj_set_style_pad_row(list, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scroll_dir(list, LV_DIR_VER);
++    lv_obj_remove_flag(list, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_update_layout(list);
++    for (auto &entry : loadCurrencyEntries())
++        addCurrencyEntry(entry);
++
++    currency.keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(currency.keyboard, LV_PCT(100), LV_PCT(50));
++    lv_obj_align(currency.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(currency.keyboard, false);
++    copyKeyboardStyle(currency.keyboard);
++    lv_obj_add_flag(currency.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(
++        currency.keyboard, [](lv_event_t *e) { hideCurrencyKeyboard(); }, LV_EVENT_CANCEL, NULL);
++
++    // save shortly after the last change
++    currency.saveTimer = lv_timer_create([](lv_timer_t *timer) { saveCurrencyEntries(); }, 2000, NULL);
++    lv_timer_pause(currency.saveTimer);
++}
++
++/**
++ * @brief currency conversion events: the home entry (user data 0), "+" (1) and close (2)
++ */
++void TFTView_320x240::ui_event_currency(lv_event_t *e)
++{
++    uintptr_t button = (uintptr_t)lv_event_get_user_data(e);
++    if (lv_event_get_code(e) == LV_EVENT_KEY) {
++        if (lv_event_get_key(e) == LV_KEY_ESC)
++            closeCurrency();
++        return;
++    }
++    switch (button) {
++    case 0:
++        if (!currency.panel)
++            THIS->createCurrency();
++        lv_obj_clear_flag(currency.panel, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(currency.panel);
++        updateCurrencyResults();
++        lv_group_focus_obj(currency.amount);
++        break;
++    case 1:
++        if (currency.count < currencyMaxEntries) {
++            addCurrencyEntry({});
++            lv_obj_t *from = currency.from[currency.count - 1];
++            lv_obj_update_layout(currency.list);
++            lv_group_focus_obj(from);
++            lv_obj_scroll_to_view_recursive(from, LV_ANIM_OFF);
++            saveCurrencyEntries();
++        }
++        break;
++    case 2:
++        closeCurrency();
++        break;
++    default:
++        break;
++    }
++}
++
+ /**
+  * @brief Initialize all screens and apply customizations
+  *
+@@ -1773,6 +2171,7 @@
+     apply_custom_layout();
+     createLovedOnesButton();
+     createCalculatorButton();
++    createCurrencyButton();
+     createPinKeypads();
+     createControlRowSetting();
+ 
+@@ -2579,6 +2978,7 @@
+     Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
+     Themes::recolorButton(lovedOnes.button, true);
+     Themes::recolorButton(calculator.button, true);
++    Themes::recolorButton(currency.button, true);
+ 
+     lv_opa_t opa = Themes::mainButtonImageRecolorOpa();
+     lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
