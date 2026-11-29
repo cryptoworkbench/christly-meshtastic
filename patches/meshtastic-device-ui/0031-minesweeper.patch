@@ -12,7 +12,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -7445,6 +7445,586 @@
+@@ -7445,6 +7445,602 @@
      showTtt(1);
  }
  
@@ -340,13 +340,13 @@
 +            }
 +        }
 +
-+        if (i == ms.cursor && lv_obj_has_state(ms.board, LV_STATE_FOCUS_KEY) && ms.phase < 2) {
++        if (i == ms.cursor && ms.phase < 2) { // the selector
 +            lv_draw_rect_dsc_t cursor;
 +            lv_draw_rect_dsc_init(&cursor);
 +            cursor.bg_opa = LV_OPA_TRANSP;
 +            cursor.radius = 3;
-+            cursor.border_width = 2;
-+            cursor.border_color = lv_color_hex(0xff216ad8);
++            cursor.border_width = 3;
++            cursor.border_color = lv_color_hex(0xff1040c0);
 +            lv_draw_rect(layer, &cursor, &a);
 +        }
 +    }
@@ -366,9 +366,16 @@
 +        lv_group_focus_obj(ms.chain[i]);
 +}
 +
++// opens the selected cell, or flags it in flag mode
++static void msActivate(void)
++{
++    ms.flagMode ? msFlag(ms.cursor) : msDig(ms.cursor);
++}
++
 +/**
-+ * @brief keys: on the field the arrows move the cursor, Enter opens, F or Space flags (so does holding
-+ *        Enter), Esc closes; on the buttons the arrows go along them, Esc goes back
++ * @brief keys: on the field the arrows or W A S D move the selector, Enter (the trackball press) or
++ *        Space opens the selected cell, F flags it (so does holding Enter), Esc closes; on the buttons
++ *        the arrows go along them, Esc goes back
 + */
 +static void msKeyEvent(lv_event_t *e)
 +{
@@ -376,12 +383,17 @@
 +    uint32_t key = lv_event_get_key(e);
 +    if (obj == ms.board) {
 +        int col = ms.cursor % msCols, row = ms.cursor / msCols;
-+        if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
-+            col = std::max(0, std::min(msCols - 1, col + (key == LV_KEY_RIGHT) - (key == LV_KEY_LEFT)));
-+            row = std::max(0, std::min(msRows - 1, row + (key == LV_KEY_DOWN) - (key == LV_KEY_UP)));
++        uint32_t k = key < 0x80 ? tolower(key) : key;
++        bool left = k == LV_KEY_LEFT || k == 'a', right = k == LV_KEY_RIGHT || k == 'd';
++        bool up = k == LV_KEY_UP || k == 'w', down = k == LV_KEY_DOWN || k == 's';
++        if (left || right || up || down) {
++            col = std::max(0, std::min(msCols - 1, col + right - left));
++            row = std::max(0, std::min(msRows - 1, row + down - up));
 +            ms.cursor = row * msCols + col;
 +            lv_obj_invalidate(ms.board);
-+        } else if (key == 'f' || key == 'F' || key == ' ') {
++        } else if (k == ' ') {
++            msActivate();
++        } else if (k == 'f') {
 +            msFlag(ms.cursor);
 +        } else if (key == LV_KEY_ESC) {
 +            closeMs();
@@ -400,21 +412,23 @@
 +    lv_event_stop_processing(e);
 +}
 +
-+// the cell under the finger (and the cursor moved there), or the cursor cell with the keyboard
-+static int msEventCell(void)
++// a touch only moves the selector to the cell under the finger (the cells are too small to open by
++// touch reliably); returns whether the event came from the touchscreen
++static bool msTouchSelect(void)
 +{
 +    lv_indev_t *indev = lv_indev_active();
-+    if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
-+        lv_point_t pt;
-+        lv_indev_get_point(indev, &pt);
-+        lv_area_t a;
-+        lv_obj_get_coords(ms.board, &a);
-+        int col = (pt.x - a.x1) / ms.cellSize, row = (pt.y - a.y1) / ms.cellSize;
-+        if (pt.x < a.x1 || pt.y < a.y1 || col >= msCols || row >= msRows)
-+            return -1;
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++        return false;
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    lv_area_t a;
++    lv_obj_get_coords(ms.board, &a);
++    int col = (pt.x - a.x1) / ms.cellSize, row = (pt.y - a.y1) / ms.cellSize;
++    if (pt.x >= a.x1 && pt.y >= a.y1 && col < msCols && row < msRows) {
 +        ms.cursor = row * msCols + col;
++        lv_obj_invalidate(ms.board);
 +    }
-+    return ms.cursor;
++    return true;
 +}
 +
 +static lv_obj_t *msButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
@@ -520,19 +534,21 @@
 +    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
 +    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
 +    lv_obj_add_event_cb(board, msDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
-+    // a tap (or Enter) opens, or flags in flag mode; holding does the other
++    // a touch selects a cell; Enter opens the selected one, or flags it in flag mode; holding Enter
++    // does the other
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { msTouchSelect(); }, LV_EVENT_PRESSED, NULL);
 +    lv_obj_add_event_cb(
 +        board,
 +        [](lv_event_t *e) {
-+            int i = msEventCell();
-+            ms.flagMode ? msFlag(i) : msDig(i);
++            if (!msTouchSelect())
++                msActivate();
 +        },
 +        LV_EVENT_SHORT_CLICKED, NULL);
 +    lv_obj_add_event_cb(
 +        board,
 +        [](lv_event_t *e) {
-+            int i = msEventCell();
-+            ms.flagMode ? msDig(i) : msFlag(i);
++            if (!msTouchSelect())
++                ms.flagMode ? msDig(ms.cursor) : msFlag(ms.cursor);
 +        },
 +        LV_EVENT_LONG_PRESSED, NULL);
 +    lv_obj_add_event_cb(board, msKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -599,7 +615,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -7812,6 +8392,7 @@
+@@ -7812,6 +8408,7 @@
      createGpsLoggerButton();
      createChessButton();
      createTicTacToeButton();
