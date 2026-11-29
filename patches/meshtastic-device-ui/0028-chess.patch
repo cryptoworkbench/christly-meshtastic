@@ -1,0 +1,1231 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -384,6 +384,10 @@
+     void createGpsLoggerButton(void);
+     void createGpsLogger(void);
+     static void ui_event_gps_logger(lv_event_t *e);
++    void createChessButton(void);
++    void createChess(void);
++    static void ui_event_chess(lv_event_t *e);
++    static void ui_event_chess_2p(lv_event_t *e);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+     void createModExp(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -31,6 +31,9 @@
+ #include <sstream>
+ #include <time.h>
+ #include <vector>
++#if !defined(ARCH_ESP32)
++#include <thread> // the device's chess moves are thought out in a thread
++#endif
+ #include "src/libs/tjpgd/tjpgd.h"
+ 
+ #if defined(ARCH_PORTDUINO)
+@@ -5688,6 +5691,1197 @@
+     }
+ }
+ 
++// "Chess": a game against the device, and "Chess 2P": two players on one device, with the full rules
++// (castling, en passant, promotion, check, mate and the draws); both apps share the board screen, each
++// with a game of its own; the device thinks in its own task, so the screen and the radio go on meanwhile
++
++enum ChessPiece : int8_t { eNone, ePawn, eKnight, eBishop, eRook, eQueen, eKing };
++
++// squares 0..63: a1 = 0, h1 = 7, a8 = 56; white pieces > 0, black ones < 0
++struct ChessPos {
++    int8_t sq[64];
++    int8_t side;    // 1 white, -1 black to move
++    uint8_t castle; // 1 white short, 2 white long, 4 black short, 8 black long
++    int8_t ep;      // square a pawn can be taken on en passant, or -1
++    uint8_t half;   // moves since the last capture or pawn move
++};
++
++struct ChessMove {
++    uint8_t from, to;
++    int8_t promo; // piece type a pawn becomes, or eNone
++    bool operator==(const ChessMove &m) const { return from == m.from && to == m.to && promo == m.promo; }
++};
++
++static void chessStart(ChessPos &p)
++{
++    static const int8_t back[8] = {eRook, eKnight, eBishop, eQueen, eKing, eBishop, eKnight, eRook};
++    memset(&p, 0, sizeof(p));
++    for (int f = 0; f < 8; f++) {
++        p.sq[f] = back[f];
++        p.sq[8 + f] = ePawn;
++        p.sq[48 + f] = -ePawn;
++        p.sq[56 + f] = -back[f];
++    }
++    p.side = 1;
++    p.castle = 15;
++    p.ep = -1;
++}
++
++static const int8_t knightSteps[8][2] = {{1, 2}, {2, 1}, {2, -1}, {1, -2}, {-1, -2}, {-2, -1}, {-2, 1}, {-1, 2}};
++static const int8_t kingSteps[8][2] = {{1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}, {-1, -1}, {0, -1}, {1, -1}};
++
++// is square s attacked by a piece of side by?
++static bool chessAttacked(const ChessPos &p, int s, int by)
++{
++    int f = s % 8, r = s / 8;
++    auto at = [&](int ff, int rr) -> int { return ff >= 0 && ff < 8 && rr >= 0 && rr < 8 ? p.sq[rr * 8 + ff] * by : 0; };
++    // pawns of side by attack from one rank behind (seen from them)
++    if (at(f - 1, r - by) == ePawn || at(f + 1, r - by) == ePawn)
++        return true;
++    for (auto &d : knightSteps)
++        if (at(f + d[0], r + d[1]) == eKnight)
++            return true;
++    for (auto &d : kingSteps)
++        if (at(f + d[0], r + d[1]) == eKing)
++            return true;
++    for (int i = 0; i < 8; i++) {
++        int df = kingSteps[i][0], dr = kingSteps[i][1];
++        bool diagonal = df && dr;
++        for (int ff = f + df, rr = r + dr; ff >= 0 && ff < 8 && rr >= 0 && rr < 8; ff += df, rr += dr) {
++            int piece = p.sq[rr * 8 + ff] * by;
++            if (piece == eQueen || piece == (diagonal ? eBishop : eRook))
++                return true;
++            if (p.sq[rr * 8 + ff])
++                break;
++        }
++    }
++    return false;
++}
++
++static int chessKing(const ChessPos &p, int side)
++{
++    for (int s = 0; s < 64; s++)
++        if (p.sq[s] == eKing * side)
++            return s;
++    return -1;
++}
++
++static bool chessInCheck(const ChessPos &p)
++{
++    int k = chessKing(p, p.side);
++    return k >= 0 && chessAttacked(p, k, -p.side);
++}
++
++static void chessMake(ChessPos &p, const ChessMove &m)
++{
++    int piece = p.sq[m.from], type = std::abs(piece), side = p.side;
++    bool capture = p.sq[m.to] != 0;
++    if (type == ePawn && m.to == p.ep) { // en passant
++        p.sq[m.to - 8 * side] = 0;
++        capture = true;
++    }
++    p.sq[m.to] = m.promo ? m.promo * side : piece;
++    p.sq[m.from] = 0;
++    if (type == eKing && std::abs(m.to - m.from) == 2) { // castling: the rook too
++        int rookFrom = m.to > m.from ? m.from + 3 : m.from - 4, rookTo = (m.from + m.to) / 2;
++        p.sq[rookTo] = p.sq[rookFrom];
++        p.sq[rookFrom] = 0;
++    }
++    // a king or rook that moves, or a rook taken on its square, loses castling
++    for (int s : {(int)m.from, (int)m.to}) {
++        if (s == 4)
++            p.castle &= ~3;
++        else if (s == 60)
++            p.castle &= ~12;
++        else if (s == 7)
++            p.castle &= ~1;
++        else if (s == 0)
++            p.castle &= ~2;
++        else if (s == 63)
++            p.castle &= ~4;
++        else if (s == 56)
++            p.castle &= ~8;
++    }
++    p.ep = type == ePawn && std::abs(m.to - m.from) == 16 ? (m.from + m.to) / 2 : -1;
++    p.half = type == ePawn || capture ? 0 : std::min(p.half + 1, 255);
++    p.side = -side;
++}
++
++// all legal moves of the side to move
++static void chessMoves(const ChessPos &p, std::vector<ChessMove> &moves, bool capturesOnly = false)
++{
++    moves.clear();
++    int side = p.side;
++    auto add = [&](int from, int to, int promo) {
++        ChessPos q = p;
++        ChessMove m = {(uint8_t)from, (uint8_t)to, (int8_t)promo};
++        chessMake(q, m);
++        int k = chessKing(q, side);
++        if (k >= 0 && !chessAttacked(q, k, -side))
++            moves.push_back(m);
++    };
++    for (int s = 0; s < 64; s++) {
++        int piece = p.sq[s] * side;
++        if (piece <= 0)
++            continue;
++        int f = s % 8, r = s / 8;
++        auto target = [&](int ff, int rr) -> int { // 0 empty, 1 enemy, 2 own or off the board
++            if (ff < 0 || ff > 7 || rr < 0 || rr > 7)
++                return 2;
++            int t = p.sq[rr * 8 + ff] * side;
++            return t == 0 ? 0 : t < 0 ? 1 : 2;
++        };
++        if (piece == ePawn) {
++            int r1 = r + side, last = side > 0 ? 7 : 0;
++            auto pawnTo = [&](int to) {
++                if (to / 8 == last)
++                    for (int promo : {eQueen, eKnight, eRook, eBishop})
++                        add(s, to, promo);
++                else
++                    add(s, to, eNone);
++            };
++            if (!capturesOnly && target(f, r1) == 0) {
++                pawnTo(r1 * 8 + f);
++                if (r == (side > 0 ? 1 : 6) && target(f, r1 + side) == 0)
++                    add(s, (r1 + side) * 8 + f, eNone);
++            }
++            for (int df : {-1, 1})
++                if (target(f + df, r1) == 1 || (f + df >= 0 && f + df < 8 && r1 * 8 + f + df == p.ep))
++                    pawnTo(r1 * 8 + f + df);
++        } else if (piece == eKnight || piece == eKing) {
++            for (auto &d : piece == eKnight ? knightSteps : kingSteps) {
++                int t = target(f + d[0], r + d[1]);
++                if (t == 1 || (t == 0 && !capturesOnly))
++                    add(s, (r + d[1]) * 8 + f + d[0], eNone);
++            }
++            if (piece == eKing && !capturesOnly && (s == 4 || s == 60)) {
++                int shortBit = side > 0 ? 1 : 4, longBit = side > 0 ? 2 : 8;
++                if ((p.castle & shortBit) && !p.sq[s + 1] && !p.sq[s + 2] && p.sq[s + 3] == eRook * side &&
++                    !chessAttacked(p, s, -side) && !chessAttacked(p, s + 1, -side))
++                    add(s, s + 2, eNone);
++                if ((p.castle & longBit) && !p.sq[s - 1] && !p.sq[s - 2] && !p.sq[s - 3] && p.sq[s - 4] == eRook * side &&
++                    !chessAttacked(p, s, -side) && !chessAttacked(p, s - 1, -side))
++                    add(s, s - 2, eNone);
++            }
++        } else {
++            for (int i = 0; i < 8; i++) {
++                int df = kingSteps[i][0], dr = kingSteps[i][1];
++                bool diagonal = df && dr;
++                if ((piece == eBishop && !diagonal) || (piece == eRook && diagonal))
++                    continue;
++                for (int ff = f + df, rr = r + dr;; ff += df, rr += dr) {
++                    int t = target(ff, rr);
++                    if (t == 2)
++                        break;
++                    if (t == 1 || !capturesOnly)
++                        add(s, rr * 8 + ff, eNone);
++                    if (t == 1)
++                        break;
++                }
++            }
++        }
++    }
++}
++
++// neither side can mate: kings alone, or with one knight or bishop
++static bool chessInsufficient(const ChessPos &p)
++{
++    int minors = 0;
++    for (int s = 0; s < 64; s++) {
++        int t = std::abs(p.sq[s]);
++        if (t == ePawn || t == eRook || t == eQueen)
++            return false;
++        if (t == eKnight || t == eBishop)
++            minors++;
++    }
++    return minors <= 1;
++}
++
++// the position as a string, for threefold repetition
++static std::string chessKey(const ChessPos &p)
++{
++    std::string key((const char *)p.sq, 64);
++    key += (char)p.side;
++    key += (char)p.castle;
++    key += (char)p.ep;
++    return key;
++}
++
++static void moveText(const ChessMove &m, char *buf)
++{
++    buf[0] = 'a' + m.from % 8;
++    buf[1] = '1' + m.from / 8;
++    buf[2] = 'a' + m.to % 8;
++    buf[3] = '1' + m.to / 8;
++    buf[4] = m.promo ? " pnbrqk"[m.promo] : '\0';
++    buf[5] = '\0';
++}
++
++// ---- the device's play: alpha-beta search with iterative deepening, material and piece-square tables
++
++static const int16_t pieceValue[7] = {0, 100, 320, 330, 500, 900, 0};
++// from white's side, a8 first (as written), so index [(7 - rank) * 8 + file]
++static const int8_t pst[7][64] = {
++    {},
++    {0,  0,  0,  0,   0,   0,  0,  0,  50, 50, 50,  50,  50,  50,  50, 50, 10, 10, 20, 30, 30, 20, 10, 10, 5,  5, 10, 25, 25, 10, 5,  5,
++     0,  0,  0,  20,  20,  0,  0,  0,  5,  -5, -10, 0,   0,   -10, -5, 5,  5,  10, 10, -20, -20, 10, 10, 5, 0,  0,  0,  0,  0,  0,  0,  0},
++    {-50, -40, -30, -30, -30, -30, -40, -50, -40, -20, 0,   0,   0,   0,   -20, -40, -30, 0,   10,  15,  15,  10,
++     0,   -30, -30, 5,   15,  20,  20,  15,  5,   -30, -30, 0,   15,  20,  20,  15,  0,   -30, -30, 5,   10,  15,
++     15,  10,  5,   -30, -40, -20, 0,   5,   5,   0,   -20, -40, -50, -40, -30, -30, -30, -30, -40, -50},
++    {-20, -10, -10, -10, -10, -10, -10, -20, -10, 0,   0,   0,   0,   0,   0,   -10, -10, 0,   5,   10,  10,  5,
++     0,   -10, -10, 5,   5,   10,  10,  5,   5,   -10, -10, 0,   10,  10,  10,  10,  0,   -10, -10, 10,  10,  10,
++     10,  10,  10,  -10, -10, 5,   0,   0,   0,   0,   5,   -10, -20, -10, -10, -10, -10, -10, -10, -20},
++    {0,  0, 0, 0, 0, 0, 0, 0,  5,  10, 10, 10, 10, 10, 10, 5,  -5, 0, 0, 0, 0, 0, 0, -5, -5, 0, 0, 0, 0, 0, 0, -5,
++     -5, 0, 0, 0, 0, 0, 0, -5, -5, 0,  0,  0,  0,  0,  0,  -5, -5, 0, 0, 0, 0, 0, 0, -5, 0,  0, 0, 5, 5, 0, 0, 0},
++    {-20, -10, -10, -5, -5, -10, -10, -20, //
++     -10, 0,   0,   0,  0,  0,   0,   -10, //
++     -10, 0,   5,   5,  5,  5,   0,   -10, //
++     -5,  0,   5,   5,  5,  5,   0,   -5,  //
++     0,   0,   5,   5,  5,  5,   0,   -5,  //
++     -10, 5,   5,   5,  5,  5,   0,   -10, //
++     -10, 0,   5,   0,  0,  0,   0,   -10, //
++     -20, -10, -10, -5, -5, -10, -10, -20},
++    {-30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -30, -40, -40, -50, -50, -40,
++     -40, -30, -30, -40, -40, -50, -50, -40, -40, -30, -20, -30, -30, -40, -40, -30, -30, -20, -10, -20, -20, -20,
++     -20, -20, -20, -10, 20,  20,  0,   0,   0,   0,   20,  20,  20,  30,  10,  0,   0,   10,  30,  20}};
++
++static int chessEvaluate(const ChessPos &p)
++{
++    int score = 0;
++    for (int s = 0; s < 64; s++) {
++        int piece = p.sq[s];
++        if (!piece)
++            continue;
++        int type = std::abs(piece), f = s % 8, r = s / 8;
++        int idx = piece > 0 ? (7 - r) * 8 + f : r * 8 + f; // mirrored for black
++        int v = pieceValue[type] + pst[type][idx];
++        score += piece > 0 ? v : -v;
++    }
++    return score * p.side;
++}
++
++constexpr int chessMate = 100000;
++
++static struct {
++    uint32_t start, budget, nodes;
++    volatile bool *cancel;
++    bool aborted;
++} search;
++
++static bool searchStop(void)
++{
++    if ((++search.nodes & 255) == 0 && (millis() - search.start > search.budget || *search.cancel))
++        search.aborted = true;
++    return search.aborted;
++}
++
++// captures first, the most valuable victims by the least valuable attackers
++static void orderMoves(const ChessPos &p, std::vector<ChessMove> &moves)
++{
++    auto score = [&p](const ChessMove &m) {
++        int victim = std::abs(p.sq[m.to]), attacker = std::abs(p.sq[m.from]);
++        return (victim ? 10 * pieceValue[victim] - attacker : 0) + (m.promo ? pieceValue[m.promo] : 0);
++    };
++    std::stable_sort(moves.begin(), moves.end(), [&](const ChessMove &a, const ChessMove &b) { return score(a) > score(b); });
++}
++
++static int quiesce(const ChessPos &p, int alpha, int beta, int depth)
++{
++    int stand = chessEvaluate(p);
++    if (stand >= beta || depth == 0 || searchStop())
++        return stand;
++    alpha = std::max(alpha, stand);
++    std::vector<ChessMove> moves;
++    chessMoves(p, moves, true);
++    orderMoves(p, moves);
++    for (auto &m : moves) {
++        ChessPos q = p;
++        chessMake(q, m);
++        int score = -quiesce(q, -beta, -alpha, depth - 1);
++        if (search.aborted)
++            return 0;
++        if (score >= beta)
++            return score;
++        alpha = std::max(alpha, score);
++    }
++    return alpha;
++}
++
++static int negamax(const ChessPos &p, int depth, int alpha, int beta, int ply)
++{
++    if (searchStop())
++        return 0;
++    if (p.half >= 100)
++        return 0;
++    std::vector<ChessMove> moves;
++    chessMoves(p, moves);
++    if (moves.empty())
++        return chessInCheck(p) ? -chessMate + ply : 0;
++    if (depth == 0)
++        return quiesce(p, alpha, beta, 4);
++    orderMoves(p, moves);
++    int best = -chessMate - 1;
++    for (auto &m : moves) {
++        ChessPos q = p;
++        chessMake(q, m);
++        int score = -negamax(q, depth - 1, -beta, -alpha, ply + 1);
++        if (search.aborted)
++            return 0;
++        best = std::max(best, score);
++        alpha = std::max(alpha, score);
++        if (alpha >= beta)
++            break;
++    }
++    return best;
++}
++
++static const char *chessLevelNames[] = {"Easy", "Normal", "Hard"};
++
++/**
++ * @brief the device's move: Easy looks one move ahead and picks among the near-best ones at random,
++ *        Normal and Hard search deeper as long as their time allows; false when cancelled
++ */
++static bool chessThink(const ChessPos &p, int level, ChessMove &best, volatile bool *cancel)
++{
++    std::vector<ChessMove> moves;
++    chessMoves(p, moves);
++    if (moves.empty())
++        return false;
++    orderMoves(p, moves);
++    search.start = millis();
++    search.budget = level == 0 ? 1000 : level == 1 ? 2500 : 6000;
++    search.nodes = 0;
++    search.cancel = cancel;
++    search.aborted = false;
++    int maxDepth = level == 0 ? 1 : level == 1 ? 3 : 6;
++    best = moves[0];
++    for (int depth = 1; depth <= maxDepth; depth++) {
++        std::vector<int> scores;
++        int alpha = -chessMate - 1;
++        ChessMove depthBest = moves[0];
++        for (auto &m : moves) {
++            ChessPos q = p;
++            chessMake(q, m);
++            int score = -negamax(q, depth - 1, -chessMate - 1, level == 0 ? chessMate + 1 : -alpha, 1);
++            if (search.aborted)
++                break;
++            scores.push_back(score);
++            if (score > alpha) {
++                alpha = score;
++                depthBest = m;
++            }
++        }
++        if (search.aborted) {
++            if (*cancel)
++                return false;
++            break; // keep the best move of the last full depth
++        }
++        best = depthBest;
++        if (level == 0) {
++            // any move within 60 centipawns of the best
++            std::vector<ChessMove> good;
++            for (size_t i = 0; i < moves.size(); i++)
++                if (scores[i] >= alpha - 60)
++                    good.push_back(moves[i]);
++            best = good[rand() % good.size()];
++        }
++        if (alpha >= chessMate - 100)
++            break; // a mate found
++        // the best move first at the next depth
++        auto it = std::find(moves.begin(), moves.end(), best);
++        std::rotate(moves.begin(), it, it + 1);
++    }
++    return true;
++}
++
++// ---- the game and its screen
++
++enum ChessMode : uint8_t { eChessWhite, eChessBlack, eChessTwo }; // you play white / black against the device, or two players
++// the game of each app: "Chess" (against the device) and "Chess 2P" (two players)
++static const char *chessFiles[2] = {"/prefs/uichess.dat", "/prefs/uichess2p.dat"};
++
++static struct {
++    uint8_t twoPlayers; // which app: 0 "Chess", 1 "Chess 2P"
++    ChessMode mode;
++    uint8_t level;
++    std::vector<ChessMove> moves; // the game so far
++    ChessPos pos;                 // the position after them
++    std::vector<std::string> keys; // of every position, for repetition
++    std::vector<ChessMove> legal;
++    int selected; // square, or -1
++    int cursor;   // keyboard cursor square
++    int8_t promoFrom, promoTo;
++    bool flipped; // black at the bottom
++    // the device's thinking
++    volatile bool thinking;
++    volatile bool done;
++    volatile bool cancel;
++    ChessMove reply;
++    uint32_t thinkId;
++    // ui
++    lv_obj_t *button[2]; // the app tiles
++    lv_obj_t *panel, *board, *status, *undo, *newGame, *close;
++    lv_obj_t *modeButton[3];
++    lv_obj_t *promo, *promoButton[4];
++    lv_obj_t *newPage, *levelButton;
++    std::vector<lv_obj_t *> chain;
++    int32_t squareSize;
++    const lv_image_dsc_t *pieces[2][7]; // [black][type]
++} chess;
++
++static void loadChess(void)
++{
++    chess.mode = chess.twoPlayers ? eChessTwo : eChessWhite;
++    chess.level = 1;
++    chess.moves.clear();
++    File file = fileSystem.open(chessFiles[chess.twoPlayers], "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        String line = file.readStringUntil('\n');
++        file.close();
++        unsigned mode, level;
++        if (sscanf(head.c_str(), "%u %u", &mode, &level) == 2) {
++            chess.mode = chess.twoPlayers ? eChessTwo : (ChessMode)std::min(mode, 1u);
++            chess.level = std::min(level, 2u);
++        }
++        // the moves, checked against the rules while they're replayed
++        ChessPos p;
++        chessStart(p);
++        std::vector<ChessMove> legal;
++        const char *s = line.c_str();
++        while (strlen(s) >= 4) {
++            ChessMove m = {(uint8_t)((s[1] - '1') * 8 + s[0] - 'a'), (uint8_t)((s[3] - '1') * 8 + s[2] - 'a'), eNone};
++            s += 4;
++            const char *letter = *s && *s != ' ' ? strchr("nbrq", *s++) : nullptr;
++            if (letter)
++                m.promo = eKnight + (letter - "nbrq");
++            while (*s == ' ')
++                s++;
++            chessMoves(p, legal);
++            if (std::find(legal.begin(), legal.end(), m) == legal.end())
++                break;
++            chessMake(p, m);
++            chess.moves.push_back(m);
++        }
++    }
++    chess.flipped = chess.mode == eChessBlack;
++}
++
++static void saveChess(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(chessFiles[chess.twoPlayers], "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", chessFiles[chess.twoPlayers]);
++        return;
++    }
++    char buf[8];
++    lv_snprintf(buf, sizeof(buf), "%u %u\n", (unsigned)chess.mode, (unsigned)chess.level);
++    file.write((const uint8_t *)buf, strlen(buf));
++    for (auto &m : chess.moves) {
++        moveText(m, buf);
++        strcat(buf, " ");
++        file.write((const uint8_t *)buf, strlen(buf));
++    }
++    file.write((const uint8_t *)"\n", 1);
++    file.close();
++}
++
++// the position from the moves, the keys of all positions and the legal moves
++static void replayChess(void)
++{
++    chessStart(chess.pos);
++    chess.keys.assign(1, chessKey(chess.pos));
++    for (auto &m : chess.moves) {
++        chessMake(chess.pos, m);
++        chess.keys.push_back(chessKey(chess.pos));
++    }
++    chessMoves(chess.pos, chess.legal);
++    chess.selected = -1;
++}
++
++static bool chessDeviceToMove(void)
++{
++    return (chess.mode == eChessWhite && chess.pos.side < 0) || (chess.mode == eChessBlack && chess.pos.side > 0);
++}
++
++// the end of the game, or nullptr
++static const char *chessResult(void)
++{
++    if (chess.legal.empty())
++        return chessInCheck(chess.pos) ? (chess.pos.side > 0 ? _("Checkmate,\nblack wins") : _("Checkmate,\nwhite wins"))
++                                       : _("Stalemate,\ndraw");
++    if (chess.pos.half >= 100)
++        return _("Draw, 50 moves");
++    if (chessInsufficient(chess.pos))
++        return _("Draw, no mate possible");
++    if (std::count(chess.keys.begin(), chess.keys.end(), chess.keys.back()) >= 3)
++        return _("Draw by repetition");
++    return nullptr;
++}
++
++static void updateChessStatus(void)
++{
++    if (!chess.panel)
++        return;
++    const char *result = chessResult();
++    char buf[48];
++    if (result)
++        lv_snprintf(buf, sizeof(buf), "%s", result);
++    else if (chess.thinking)
++        lv_snprintf(buf, sizeof(buf), "%s", _("Thinking..."));
++    else
++        lv_snprintf(buf, sizeof(buf), "%s%s", chess.pos.side > 0 ? _("White\nto move") : _("Black\nto move"),
++                    chessInCheck(chess.pos) ? _("\nCheck!") : "");
++    lv_label_set_text(chess.status, buf);
++    lv_label_set_text_fmt(lv_obj_get_child(chess.levelButton, 0), "%s", _(chessLevelNames[chess.level]));
++    lv_obj_set_state(chess.undo, LV_STATE_DISABLED, chess.moves.empty());
++    lv_obj_invalidate(chess.board);
++}
++
++#if defined(ARCH_ESP32)
++static void chessTask(void *arg)
++{
++    uint32_t id = chess.thinkId;
++    ChessPos p = chess.pos;
++    ChessMove m;
++    if (chessThink(p, chess.level, m, &chess.cancel) && id == chess.thinkId) {
++        chess.reply = m;
++        chess.done = true;
++    }
++    chess.thinking = false;
++    vTaskDelete(NULL);
++}
++#endif
++
++// the device's turn: think in a task (or thread) of its own, chessTick() makes the move
++static void startChessThinking(void)
++{
++    if (chess.thinking || !chessDeviceToMove() || chessResult())
++        return;
++    chess.thinking = true;
++    chess.done = false;
++    chess.cancel = false;
++    chess.thinkId++;
++#if defined(ARCH_ESP32)
++    // on the other core than the screen, at the lowest priority, so the mesh isn't held up
++    if (xTaskCreatePinnedToCore(chessTask, "chess", 24 * 1024, NULL, 0, NULL, 1) != pdPASS)
++        chess.thinking = false;
++#else
++    uint32_t id = chess.thinkId;
++    ChessPos p = chess.pos;
++    uint8_t level = chess.level;
++    std::thread([id, p, level]() {
++        ChessMove m;
++        if (chessThink(p, level, m, &chess.cancel) && id == chess.thinkId) {
++            chess.reply = m;
++            chess.done = true;
++        }
++        chess.thinking = false;
++    }).detach();
++#endif
++    updateChessStatus();
++}
++
++// stops the thinking, and waits for it (at most a moment: it checks often)
++static void stopChessThinking(void)
++{
++    chess.cancel = true;
++    chess.thinkId++;
++    for (int i = 0; chess.thinking && i < 200; i++)
++        delay(5);
++    chess.done = false;
++}
++
++static void playChessMove(const ChessMove &m)
++{
++    chess.moves.push_back(m);
++    chessMake(chess.pos, m);
++    chess.keys.push_back(chessKey(chess.pos));
++    chessMoves(chess.pos, chess.legal);
++    chess.selected = -1;
++    saveChess();
++    updateChessStatus();
++    startChessThinking();
++}
++
++static void chessTick(lv_timer_t *timer)
++{
++    if (chess.done) {
++        chess.done = false;
++        ChessMove m = chess.reply;
++        if (std::find(chess.legal.begin(), chess.legal.end(), m) != chess.legal.end())
++            playChessMove(m);
++    } else if (chess.panel && !chess.thinking) {
++        startChessThinking(); // when a cancelled search was still busy at the last move
++    }
++}
++
++static void closeChess(void)
++{
++    lv_obj_add_flag(chess.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(chess.button[chess.twoPlayers]);
++}
++
++static void showChessPromo(bool show)
++{
++    if (show) {
++        lv_obj_remove_flag(chess.promo, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(chess.promo);
++        bool black = chess.pos.side < 0;
++        static const int8_t types[4] = {eQueen, eRook, eBishop, eKnight};
++        for (int i = 0; i < 4; i++)
++            lv_obj_set_style_bg_image_src(chess.promoButton[i], chess.pieces[black][types[i]], LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_group_focus_obj(chess.promoButton[0]);
++    } else {
++        lv_obj_add_flag(chess.promo, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(chess.board);
++    }
++}
++
++// a tap or Enter on a square: select a piece of the side to move, or move the selected one there
++static void chessSquare(int s)
++{
++    if (chess.thinking || chessDeviceToMove() || chessResult())
++        return;
++    int piece = chess.pos.sq[s] * chess.pos.side;
++    if (chess.selected >= 0 && s != chess.selected) {
++        for (auto &m : chess.legal) {
++            if (m.from == chess.selected && m.to == s) {
++                if (m.promo) { // which piece: asked
++                    chess.promoFrom = m.from;
++                    chess.promoTo = m.to;
++                    showChessPromo(true);
++                } else {
++                    playChessMove(m);
++                }
++                return;
++            }
++        }
++    }
++    chess.selected = piece > 0 && s != chess.selected ? s : -1;
++    lv_obj_invalidate(chess.board);
++}
++
++static void newChessGame(ChessMode mode)
++{
++    stopChessThinking();
++    chess.mode = mode;
++    chess.moves.clear();
++    chess.flipped = mode == eChessBlack;
++    chess.cursor = chess.flipped ? 52 : 12; // on the king's pawn
++    replayChess();
++    saveChess();
++    lv_obj_add_flag(chess.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(chess.board);
++    updateChessStatus();
++    startChessThinking();
++}
++
++// undo your last move (and the device's answer to it)
++static void undoChess(void)
++{
++    stopChessThinking();
++    if (!chess.moves.empty())
++        chess.moves.pop_back();
++    if (chess.mode != eChessTwo && !chess.moves.empty()) {
++        ChessPos p;
++        chessStart(p);
++        for (auto &m : chess.moves)
++            chessMake(p, m);
++        if ((chess.mode == eChessWhite) != (p.side > 0)) // the device's move: that one too
++            chess.moves.pop_back();
++    }
++    replayChess();
++    saveChess();
++    updateChessStatus();
++    startChessThinking();
++}
++
++static int chessScreenSquare(int col, int row) // col, row from the top left
++{
++    return chess.flipped ? row * 8 + 7 - col : (7 - row) * 8 + col;
++}
++
++/**
++ * @brief draws the board: the squares, the last move, the selected piece and where it can go, a king
++ *        in check, the pieces, the coordinates and the keyboard cursor
++ */
++static void chessDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(chess.board, &area);
++    int32_t sz = chess.squareSize;
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    lv_draw_label_dsc_t label;
++    lv_draw_label_dsc_init(&label);
++    label.font = &lv_font_montserrat_10;
++    lv_draw_image_dsc_t image;
++    lv_draw_image_dsc_init(&image);
++
++    const ChessMove *last = chess.moves.empty() ? nullptr : &chess.moves.back();
++    int king = chessInCheck(chess.pos) ? chessKing(chess.pos, chess.pos.side) : -1;
++    bool cursor = lv_obj_has_state(chess.board, LV_STATE_FOCUS_KEY) && lv_obj_has_flag(chess.promo, LV_OBJ_FLAG_HIDDEN);
++    for (int row = 0; row < 8; row++) {
++        for (int col = 0; col < 8; col++) {
++            int s = chessScreenSquare(col, row);
++            bool light = (s % 8 + s / 8) % 2;
++            lv_area_t a = {area.x1 + col * sz, area.y1 + row * sz, area.x1 + (col + 1) * sz - 1, area.y1 + (row + 1) * sz - 1};
++            uint32_t color = light ? 0xfff0d9b5 : 0xffb58863;
++            if (s == chess.selected)
++                color = light ? 0xff9fe0b0 : 0xff5fb57a;
++            else if (s == king)
++                color = 0xffe05050;
++            else if (last && (s == last->from || s == last->to))
++                color = light ? 0xfff6eb72 : 0xffdac34b;
++            rect.bg_color = lv_color_hex(color);
++            rect.radius = 0;
++            rect.border_width = 0;
++            rect.bg_opa = LV_OPA_COVER;
++            lv_draw_rect(layer, &rect, &a);
++
++            int piece = chess.pos.sq[s];
++            if (piece) {
++                image.src = chess.pieces[piece < 0][std::abs(piece)];
++                lv_draw_image(layer, &image, &a);
++            }
++            // where the selected piece can go: a dot, or a ring around a piece it takes
++            if (chess.selected >= 0 &&
++                std::any_of(chess.legal.begin(), chess.legal.end(), [&](const ChessMove &m) { return m.from == chess.selected && m.to == s; })) {
++                rect.bg_color = lv_color_hex(0xff000000);
++                rect.radius = LV_RADIUS_CIRCLE;
++                if (piece) {
++                    rect.bg_opa = LV_OPA_TRANSP;
++                    rect.border_width = 2;
++                    rect.border_color = lv_color_hex(0xff000000);
++                    rect.border_opa = LV_OPA_40;
++                    lv_draw_rect(layer, &rect, &a);
++                } else {
++                    rect.bg_opa = LV_OPA_30;
++                    lv_area_t d = {a.x1 + sz / 2 - 3, a.y1 + sz / 2 - 3, a.x1 + sz / 2 + 3, a.y1 + sz / 2 + 3};
++                    lv_draw_rect(layer, &rect, &d);
++                }
++            }
++            if (cursor && s == chess.cursor) {
++                rect.bg_opa = LV_OPA_TRANSP;
++                rect.radius = 0;
++                rect.border_width = 2;
++                rect.border_color = lv_color_hex(0xff216ad8);
++                rect.border_opa = LV_OPA_COVER;
++                lv_draw_rect(layer, &rect, &a);
++            }
++            // the files along the bottom and the ranks along the left, in the other square color
++            label.color = lv_color_hex(light ? 0xffb58863 : 0xfff0d9b5);
++            char text[2] = {0, 0};
++            if (row == 7) {
++                text[0] = 'a' + s % 8;
++                label.text = text;
++                label.text_local = 1;
++                lv_area_t t = {a.x2 - 6, a.y2 - 11, a.x2, a.y2};
++                lv_draw_label(layer, &label, &t);
++            }
++            if (col == 0) {
++                text[0] = '1' + s / 8;
++                label.text = text;
++                label.text_local = 1;
++                lv_area_t t = {a.x1 + 1, a.y1, a.x1 + 8, a.y1 + 11};
++                lv_draw_label(layer, &label, &t);
++            }
++        }
++    }
++}
++
++static void moveChessFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(chess.chain.begin(), chess.chain.end(), obj);
++    if (it == chess.chain.end())
++        return;
++    int32_t i = it - chess.chain.begin();
++    do
++        i += step;
++    while (i >= 0 && i < (int32_t)chess.chain.size() &&
++           (lv_obj_has_state(chess.chain[i], LV_STATE_DISABLED) || lv_obj_has_flag(chess.chain[i], LV_OBJ_FLAG_HIDDEN) ||
++            lv_obj_has_flag(lv_obj_get_parent(chess.chain[i]), LV_OBJ_FLAG_HIDDEN)));
++    if (i >= 0 && i < (int32_t)chess.chain.size())
++        lv_group_focus_obj(chess.chain[i]);
++}
++
++/**
++ * @brief keys: on the board the arrows move the cursor (Enter selects and moves, Backspace undoes,
++ *        Esc deselects or closes); on the buttons they go along them, Esc goes back
++ */
++static void chessKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (obj == chess.board) {
++        int col = chess.flipped ? 7 - chess.cursor % 8 : chess.cursor % 8, row = chess.flipped ? chess.cursor / 8 : 7 - chess.cursor / 8;
++        if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++            col = std::max(0, std::min(7, col + (key == LV_KEY_RIGHT) - (key == LV_KEY_LEFT)));
++            row = std::max(0, std::min(7, row + (key == LV_KEY_DOWN) - (key == LV_KEY_UP)));
++            chess.cursor = chessScreenSquare(col, row);
++            lv_obj_invalidate(chess.board);
++        } else if (key == LV_KEY_BACKSPACE) {
++            undoChess();
++        } else if (key == LV_KEY_ESC) {
++            if (chess.selected >= 0) {
++                chess.selected = -1;
++                lv_obj_invalidate(chess.board);
++            } else {
++                closeChess();
++            }
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        if (!lv_obj_has_flag(chess.promo, LV_OBJ_FLAG_HIDDEN))
++            showChessPromo(false);
++        else if (!lv_obj_has_flag(chess.newPage, LV_OBJ_FLAG_HIDDEN)) {
++            lv_obj_add_flag(chess.newPage, LV_OBJ_FLAG_HIDDEN);
++            lv_group_focus_obj(chess.board);
++        } else
++            lv_group_focus_obj(chess.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveChessFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *chessButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
++                             uintptr_t data = 0)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff808080), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
++    lv_obj_add_event_cb(btn, chessKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return btn;
++}
++
++// ---- the pieces, drawn in a 36 x 36 design (y down) from circles, rectangles and polygons
++
++static bool inPolygon(float x, float y, const float (*pts)[2], int n)
++{
++    bool inside = false;
++    for (int i = 0, j = n - 1; i < n; j = i++)
++        if ((pts[i][1] > y) != (pts[j][1] > y) &&
++            x < (pts[j][0] - pts[i][0]) * (y - pts[i][1]) / (pts[j][1] - pts[i][1]) + pts[i][0])
++            inside = !inside;
++    return inside;
++}
++
++static bool pieceShape(int type, float x, float y)
++{
++    auto circle = [&](float cx, float cy, float r) { return (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r; };
++    auto rect = [&](float x0, float y0, float x1, float y1) { return x >= x0 && x < x1 && y >= y0 && y < y1; };
++    bool base = rect(8, 29, 28, 33);
++    switch (type) {
++    case ePawn: {
++        static const float body[][2] = {{12, 29}, {14.5f, 21}, {16, 15}, {20, 15}, {21.5f, 21}, {24, 29}};
++        return base || circle(18, 11, 5) || inPolygon(x, y, body, 6) || rect(13, 16, 23, 18.5f);
++    }
++    case eRook: {
++        bool merlons = rect(9, 4, 13, 9) || rect(16, 4, 20, 9) || rect(23, 4, 27, 9);
++        return base || merlons || rect(9, 8, 27, 12) || rect(12, 11, 24, 29) || rect(10, 26, 26, 30);
++    }
++    case eKnight: {
++        static const float head[][2] = {{11, 29}, {12, 23}, {15.5f, 18}, {11, 20.5f}, {7.5f, 19}, {6.5f, 15.5f}, {13, 8.5f},
++                                        {14, 4},  {17, 7},  {21, 7},     {25.5f, 11}, {27.5f, 18},   {27, 29}};
++        return (base || inPolygon(x, y, head, 13)) && !circle(15.5f, 11.5f, 1.3f);
++    }
++    case eBishop: {
++        bool mitre = (x - 18) * (x - 18) / 36.0f + (y - 16) * (y - 16) / 81.0f <= 1;
++        // the slit across the mitre
++        float d = std::fabs((x - 18) - (y - 14.5f)) / 1.4142f;
++        bool slit = d < 0.8f && y > 10 && y < 18.5f && x > 15 && x < 22;
++        return base || circle(18, 5, 2.3f) || (mitre && !slit) || rect(12, 24, 24, 28) || rect(15, 23, 21, 30);
++    }
++    case eQueen: {
++        static const float crown[][2] = {{7.5f, 10}, {12, 19}, {13, 8}, {16, 18}, {18, 6}, {20, 18}, {23, 8}, {24, 19}, {28.5f, 10}, {25, 26}, {11, 26}};
++        bool balls = circle(7.5f, 10, 2.2f) || circle(13, 8, 2.2f) || circle(18, 5.5f, 2.2f) || circle(23, 8, 2.2f) || circle(28.5f, 10, 2.2f);
++        return base || balls || inPolygon(x, y, crown, 11) || rect(10.5f, 25, 25.5f, 30);
++    }
++    case eKing: {
++        static const float body[][2] = {{9, 14}, {27, 14}, {24, 26}, {12, 26}};
++        bool cross = rect(16.5f, 2, 19.5f, 12) || rect(13.5f, 4.5f, 22.5f, 7.5f);
++        return base || cross || inPolygon(x, y, body, 4) || circle(18, 14.5f, 4) || rect(10.5f, 25, 25.5f, 30);
++    }
++    default:
++        return false;
++    }
++}
++
++/**
++ * @brief a piece as an RGB565A8 image of the given size: filled, with an outline around it (and in its
++ *        holes) in the other color, drawn once with 4x4 supersampling
++ */
++static const lv_image_dsc_t *pieceImage(int type, bool black, int size, float scale)
++{
++    lv_image_dsc_t *dsc = (lv_image_dsc_t *)lv_malloc_zeroed(sizeof(lv_image_dsc_t));
++    uint8_t *data = (uint8_t *)lv_malloc(size * size * 3);
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    uint16_t fill = black ? 0x3186 : 0xffff, edge = black ? 0xe71c : 0x2104; // #303030 / #e0e0e0, white / #202020
++    const float pad = 1.6f;                                                // outline width in design units
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0, around = 0;
++            for (int sy = 0; sy < 4; sy++) {
++                for (int sx = 0; sx < 4; sx++) {
++                    float px = (x + (sx + 0.5f) / 4) * scale, py = (y + (sy + 0.5f) / 4) * scale;
++                    bool in = pieceShape(type, px, py);
++                    bool near = in;
++                    for (int k = 0; !near && k < 8; k++)
++                        near = pieceShape(type, px + pad * kingSteps[k][0] * (kingSteps[k][1] ? 0.7071f : 1),
++                                          py + pad * kingSteps[k][1] * (kingSteps[k][0] ? 0.7071f : 1));
++                    inside += in;
++                    around += near;
++                }
++            }
++            // mix fill and outline by how much of the pixel is inside
++            uint16_t c = inside * 2 >= around && around ? fill : edge;
++            rgb[y * size + x] = c;
++            alpha[y * size + x] = around * 255 / 16;
++        }
++    }
++    dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc->header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc->header.w = size;
++    dsc->header.h = size;
++    dsc->header.stride = size * 2;
++    dsc->data_size = size * size * 3;
++    dsc->data = data;
++    return dsc;
++}
++
++// RGB565A8 chess icon: a knight, white like the heart icon
++static const lv_image_dsc_t *chessIcon(void)
++{
++    constexpr int size = appIconSize;
++    static uint8_t *data;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += pieceShape(eKnight, (x + (sx + 0.5f) / 4) * iconScale, (y + (sy + 0.5f) / 4) * iconScale);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++void TFTView_320x240::createChessButton(void)
++{
++    chess.button[0] = createAppTile(chessIcon(), _("Chess"), ui_event_chess);
++    chess.button[1] = createAppTile(chessIcon(), _("Chess 2P"), ui_event_chess_2p);
++    loadChess();
++    replayChess();
++    chess.cursor = chess.flipped ? 52 : 12;
++    lv_timer_create(chessTick, 100, NULL);
++}
++
++/**
++ * @brief chess over the whole home panel: the board on the left, the status and the buttons on the
++ *        right; the piece chooser for a promotion and the new game page over it
++ */
++void TFTView_320x240::createChess(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    chess.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, sideMin = 54;
++    int32_t sz = chess.squareSize = std::min((h - 2 * gap) / 8, (w - 3 * gap - sideMin) / 8);
++    for (int black = 0; black < 2; black++)
++        for (int type = ePawn; type <= eKing; type++)
++            chess.pieces[black][type] = pieceImage(type, black, sz, 36.0f / sz);
++
++    lv_obj_t *board = chess.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, (h - 8 * sz) / 2);
++    lv_obj_set_size(board, 8 * sz, 8 * sz);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(board, chessDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a tap on a square, or Enter on the cursor
++            lv_indev_t *indev = lv_indev_active();
++            if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
++                lv_point_t pt;
++                lv_indev_get_point(indev, &pt);
++                lv_area_t a;
++                lv_obj_get_coords(chess.board, &a);
++                int col = (pt.x - a.x1) / chess.squareSize, row = (pt.y - a.y1) / chess.squareSize;
++                if (col >= 0 && col < 8 && row >= 0 && row < 8) {
++                    chess.cursor = chessScreenSquare(col, row);
++                    chessSquare(chess.cursor);
++                }
++            } else {
++                chessSquare(chess.cursor);
++            }
++        },
++        LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(board, chessKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(chess.board); }, LV_EVENT_FOCUSED, NULL);
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(chess.board); }, LV_EVENT_DEFOCUSED, NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // right of the board: close, the status, the level, undo and new game
++    int32_t x = gap + 8 * sz + gap, sw = w - x - gap, bh = 28;
++    chess.close = chessButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeChess(); });
++    chess.status = lv_label_create(panel);
++    lv_obj_set_width(chess.status, sw);
++    lv_label_set_long_mode(chess.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(chess.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(chess.status, x, gap + bh + 6);
++    chess.levelButton = chessButton(panel, "", x, h - gap - 3 * bh - 2 * 6, sw, bh, [](lv_event_t *e) {
++        chess.level = (chess.level + 1) % 3;
++        saveChess();
++        updateChessStatus();
++    });
++    lv_obj_set_style_text_font(chess.levelButton, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    chess.undo = chessButton(panel, _("Undo"), x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) { undoChess(); });
++    chess.newGame = chessButton(panel, _("New"), x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        lv_obj_remove_flag(chess.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(chess.newPage);
++        lv_group_focus_obj(lv_obj_get_child(chess.newPage, 1));
++    });
++
++    // the piece a pawn becomes
++    lv_obj_t *promo = chess.promo = lv_obj_create(panel);
++    add_style_panel_style(promo);
++    lv_obj_set_size(promo, 4 * (sz + 12) + 12, sz + 24);
++    lv_obj_align_to(promo, board, LV_ALIGN_CENTER, 0, 0);
++    lv_obj_set_style_pad_all(promo, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(promo, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(promo, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(promo, LV_OBJ_FLAG_HIDDEN);
++    static const int8_t promoTypes[4] = {eQueen, eRook, eBishop, eKnight};
++    for (int i = 0; i < 4; i++) {
++        lv_obj_t *btn = chess.promoButton[i] = chessButton(promo, "", 8 + i * (sz + 12), 8, sz + 6, sz + 6, [](lv_event_t *e) {
++            ChessMove m = {(uint8_t)chess.promoFrom, (uint8_t)chess.promoTo, promoTypes[(uintptr_t)lv_event_get_user_data(e)]};
++            showChessPromo(false);
++            playChessMove(m);
++        }, i);
++        lv_obj_set_style_bg_color(btn, lv_color_hex(0xffb58863), LV_PART_MAIN | LV_STATE_DEFAULT);
++    }
++
++    // new game: who plays what, or cancel
++    lv_obj_t *page = chess.newPage = lv_obj_create(panel);
++    add_style_panel_style(page);
++    lv_obj_set_size(page, w - 4 * gap, h - 4 * gap);
++    lv_obj_center(page);
++    lv_obj_set_style_pad_all(page, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(page, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(page, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_t *title = lv_label_create(page);
++    lv_label_set_text(title, _("New game"));
++    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
++    int32_t pw = w - 4 * gap - 4, bw = pw - 2 * 12;
++    // (only the ones of the open app are shown, see showChess)
++    static const char *modeNames[] = {"White against the device", "Black against the device", "Start"};
++    for (int i = 0; i < 3; i++)
++        chess.modeButton[i] = chessButton(page, _(modeNames[i]), 12, 34 + i * (bh + 8), bw, bh,
++                                          [](lv_event_t *e) { newChessGame((ChessMode)(uintptr_t)lv_event_get_user_data(e)); }, i);
++    chessButton(page, _("Cancel"), 12, 34 + 3 * (bh + 8) + 6, bw, bh, [](lv_event_t *e) {
++        lv_obj_add_flag(chess.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(chess.board);
++    });
++
++    // the focus order: board, buttons, the new game page, the promotion pieces
++    chess.chain = {board, chess.close, chess.levelButton, chess.undo, chess.newGame};
++    for (uint32_t c = 0; c < lv_obj_get_child_count(page); c++)
++        if (lv_obj_check_type(lv_obj_get_child(page, c), &lv_button_class))
++            chess.chain.push_back(lv_obj_get_child(page, c));
++    for (lv_obj_t *btn : chess.promoButton)
++        chess.chain.push_back(btn);
++}
++
++// opens the board with the game of "Chess" (against the device) or "Chess 2P" (two players)
++static void showChess(uint8_t twoPlayers)
++{
++    if (twoPlayers != chess.twoPlayers) {
++        stopChessThinking();
++        chess.twoPlayers = twoPlayers;
++        loadChess();
++        replayChess();
++        chess.cursor = chess.flipped ? 52 : 12;
++    }
++    // no level for two players, and the new game page has the choices of this app
++    lv_obj_set_flag(chess.levelButton, LV_OBJ_FLAG_HIDDEN, twoPlayers);
++    for (int i = 0; i < 3; i++)
++        lv_obj_set_flag(chess.modeButton[i], LV_OBJ_FLAG_HIDDEN, (i == eChessTwo) != (bool)twoPlayers);
++    if (twoPlayers) // Start on the first row
++        lv_obj_set_y(chess.modeButton[eChessTwo], lv_obj_get_y(chess.modeButton[0]));
++    lv_obj_add_flag(chess.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_flag(chess.promo, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(chess.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(chess.panel);
++    updateChessStatus();
++    lv_group_focus_obj(chess.board);
++    startChessThinking();
++}
++
++void TFTView_320x240::ui_event_chess(lv_event_t *e)
++{
++    if (!chess.panel)
++        THIS->createChess();
++    showChess(0);
++}
++
++void TFTView_320x240::ui_event_chess_2p(lv_event_t *e)
++{
++    if (!chess.panel)
++        THIS->createChess();
++    showChess(1);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -6053,6 +7247,7 @@
+     createTimerButton();
+     createAlarmButton();
+     createGpsLoggerButton();
++    createChessButton();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
