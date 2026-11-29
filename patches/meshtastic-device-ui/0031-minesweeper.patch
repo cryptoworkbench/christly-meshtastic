@@ -504,7 +504,7 @@
 +
 +void TFTView_320x240::createMinesweeperButton(void)
 +{
-+    ms.button = createAppTile(msIcon(), _("Minesweeper"), ui_event_minesweeper);
++    ms.button = createAppTile(msIcon(), _("Mines"), ui_event_minesweeper);
 +    loadMs();
 +    lv_timer_create(msTick, 1000, NULL);
 +}
