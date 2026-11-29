@@ -1,0 +1,396 @@
+--- a/include/lv_conf.h
++++ b/include/lv_conf.h
+@@ -651,7 +651,7 @@
+ 
+ #define LV_USE_MSGBOX     0
+ 
+-#define LV_USE_ROLLER     0   /*Requires: lv_label*/
++#define LV_USE_ROLLER     1   /*Requires: lv_label; used by the timer knobs*/
+ 
+ #define LV_USE_SCALE      0
+ 
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -369,6 +369,9 @@
+     void createUnitButton(void);
+     void createUnits(void);
+     static void ui_event_units(lv_event_t *e);
++    void createTimerButton(void);
++    void createTimer(void);
++    static void ui_event_timer(lv_event_t *e);
+     static void ui_event_calibration_button(lv_event_t *e);
+     static void ui_event_timeout_button(lv_event_t *e);
+     static void ui_event_screen_lock_button(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -2723,6 +2723,354 @@
+     }
+ }
+ 
++// 36x36 RGB565A8 timer icon (a stopwatch: ring, hand and crown), white like the heart icon
++static const lv_image_dsc_t *timerIcon(void)
++{
++    constexpr int size = 36;
++    static uint8_t data[size * size * 3];
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++) {
++                for (int sx = 0; sx < 4; sx++) {
++                    float px = x + (sx + 0.5f) / 4, py = y + (sy + 0.5f) / 4;
++                    float d2 = (px - 18) * (px - 18) + (py - 20) * (py - 20);
++                    bool ring = d2 >= 10 * 10 && d2 <= 13 * 13;
++                    bool hand = px >= 17 && px < 19 && py >= 12 && py < 21;
++                    bool crown = px >= 15.5f && px < 20.5f && py >= 3 && py < 6;
++                    bool stem = px >= 17 && px < 19 && py >= 6 && py < 8;
++                    inside += ring || hand || crown || stem;
++                }
++            }
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = sizeof(data);
++    dsc.data = data;
++    return &dsc;
++}
++
++// plays the message ringtone; defined by the firmware (tftSetup.cpp), absent elsewhere
++void timerAlarmSound(void) __attribute__((weak));
++
++static struct {
++    lv_obj_t *button; // home tab entry
++    lv_obj_t *label;  // its text, with the time left while running
++    lv_obj_t *panel;
++    lv_obj_t *title; // "Timer", or "Time's up!"
++    lv_obj_t *knob[2]; // minutes, seconds
++    lv_obj_t *start;
++    lv_timer_t *tick;
++    uint32_t lastSeconds; // seconds knob before the last turn, for the carry-over into the minutes
++    uint32_t setTime;     // seconds set with the knobs when started
++    uint32_t left;        // seconds left while running or paused (0: not started)
++    uint32_t endTick;     // millis() when it runs out (the lv_tick of the Linux build isn't real time)
++    bool running;
++} countdown;
++
++static void showCountdown(uint32_t seconds)
++{
++    lv_roller_set_selected(countdown.knob[0], seconds / 60 % 60, LV_ANIM_ON);
++    lv_roller_set_selected(countdown.knob[1], seconds % 60, LV_ANIM_ON);
++    countdown.lastSeconds = seconds % 60;
++}
++
++static void updateCountdownLabel(void)
++{
++    char buf[32];
++    if (countdown.left)
++        lv_snprintf(buf, sizeof(buf), "%s %02u:%02u%s", _("Timer"), (unsigned)(countdown.left / 60),
++                    (unsigned)(countdown.left % 60), countdown.running ? "" : _(" (paused)"));
++    else
++        lv_snprintf(buf, sizeof(buf), "%s", _("Timer"));
++    lv_label_set_text(countdown.label, buf);
++    lv_label_set_text(lv_obj_get_child(countdown.start, 0),
++                      countdown.running ? _("Pause") : countdown.left ? _("Resume") : _("Start"));
++}
++
++static void setCountdownKnobsEnabled(bool enabled)
++{
++    for (lv_obj_t *knob : countdown.knob) {
++        if (enabled)
++            lv_obj_add_flag(knob, LV_OBJ_FLAG_CLICKABLE);
++        else
++            lv_obj_remove_flag(knob, LV_OBJ_FLAG_CLICKABLE);
++    }
++}
++
++static void stopCountdown(void)
++{
++    countdown.running = false;
++    countdown.left = 0;
++    lv_timer_pause(countdown.tick);
++    setCountdownKnobsEnabled(true);
++    showCountdown(countdown.setTime);
++    updateCountdownLabel();
++}
++
++/**
++ * @brief count down; the knobs roll along with the time left, and at 0 the ringtone plays and the
++ *        timer page shows "Time's up!"
++ */
++static void countdownTick(lv_timer_t *timer)
++{
++    int32_t ms = (int32_t)(countdown.endTick - millis());
++    uint32_t left = ms > 0 ? (ms + 999) / 1000 : 0;
++    if (left == countdown.left)
++        return;
++    countdown.left = left;
++    if (left) {
++        showCountdown(left);
++        updateCountdownLabel();
++        return;
++    }
++    stopCountdown();
++    lv_label_set_text(countdown.title, _("Time's up!"));
++    lv_obj_set_style_text_color(countdown.title, lv_color_hex(0xffe53935), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(countdown.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(countdown.panel);
++    if (timerAlarmSound)
++        timerAlarmSound();
++}
++
++static void clearCountdownAlarm(void)
++{
++    lv_label_set_text(countdown.title, _("Timer"));
++    lv_obj_remove_local_style_prop(countdown.title, LV_STYLE_TEXT_COLOR, LV_PART_MAIN | LV_STATE_DEFAULT);
++}
++
++static void startOrPauseCountdown(void)
++{
++    clearCountdownAlarm();
++    if (countdown.running) {
++        countdownTick(countdown.tick); // up to date
++        countdown.running = false;
++        lv_timer_pause(countdown.tick);
++    } else {
++        if (!countdown.left) {
++            countdown.setTime = lv_roller_get_selected(countdown.knob[0]) * 60 + lv_roller_get_selected(countdown.knob[1]);
++            if (!countdown.setTime)
++                return;
++            countdown.left = countdown.setTime;
++        }
++        countdown.endTick = millis() + countdown.left * 1000;
++        countdown.running = true;
++        setCountdownKnobsEnabled(false);
++        lv_timer_resume(countdown.tick);
++    }
++    updateCountdownLabel();
++}
++
++static void closeCountdown(void)
++{
++    lv_obj_add_flag(countdown.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(countdown.button);
++}
++
++// turn a knob one step; the seconds carry over into the minutes
++static void stepCountdownKnob(lv_obj_t *knob, int32_t step)
++{
++    uint32_t value = (lv_roller_get_selected(knob) + 60 + step) % 60;
++    lv_roller_set_selected(knob, value, LV_ANIM_ON);
++    if (knob == countdown.knob[1]) {
++        countdown.lastSeconds = value;
++        if ((step > 0 && value == 0) || (step < 0 && value == 59))
++            stepCountdownKnob(countdown.knob[0], step);
++    }
++}
++
++/**
++ * @brief the seconds knob carries over into the minutes: turned forward past 59 the minutes go one
++ *        up, turned back past 0 one down (when swiped, a jump of more than half a turn means it
++ *        wrapped around); on a keyboard Up and Down turn the focused knob (instead of the roller's
++ *        own preview that only counts after Enter), Left and Right pick the knob
++ */
++static void countdownKnobEvent(lv_event_t *e)
++{
++    lv_obj_t *knob = lv_event_get_target_obj(e);
++    if (lv_event_get_code(e) == LV_EVENT_KEY) {
++        uint32_t key = lv_event_get_key(e);
++        if (key == LV_KEY_ESC) {
++            closeCountdown();
++        } else if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
++            if (lv_obj_has_flag(knob, LV_OBJ_FLAG_CLICKABLE)) { // not while running
++                clearCountdownAlarm();
++                stepCountdownKnob(knob, key == LV_KEY_UP ? 1 : -1);
++            }
++        } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++            lv_group_focus_obj(countdown.knob[key == LV_KEY_RIGHT]);
++        } else {
++            return;
++        }
++        lv_event_stop_processing(e);
++        return;
++    }
++    clearCountdownAlarm();
++    if (knob != countdown.knob[1])
++        return;
++    int32_t now = lv_roller_get_selected(knob);
++    int32_t diff = now - (int32_t)countdown.lastSeconds;
++    countdown.lastSeconds = now;
++    int32_t carry = diff < -30 ? 1 : diff > 30 ? -1 : 0;
++    if (carry) {
++        uint32_t minutes = (lv_roller_get_selected(countdown.knob[0]) + 60 + carry) % 60;
++        lv_roller_set_selected(countdown.knob[0], minutes, LV_ANIM_ON);
++    }
++}
++
++void TFTView_320x240::createTimerButton(void)
++{
++    lv_obj_t *btn = lv_btn_create(objects.home_container);
++    countdown.button = btn;
++    lv_obj_set_size(btn, 36, 36);
++    lv_obj_add_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_SCROLLABLE));
++    lv_obj_clear_flag(btn, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_CHAIN_HOR | LV_OBJ_FLAG_SCROLL_CHAIN_VER));
++    add_style_home_button_style(btn);
++    lv_obj_set_style_bg_image_src(btn, timerIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    Themes::recolorButton(btn, true);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_add_event_cb(btn, ui_event_timer, LV_EVENT_CLICKED, (void *)0);
++
++    countdown.label = lv_label_create(objects.home_container);
++    lv_obj_set_size(countdown.label, LV_PCT(80), LV_SIZE_CONTENT);
++    lv_label_set_text(countdown.label, _("Timer"));
++    lv_obj_clear_flag(countdown.label, LV_OBJ_FLAG_SCROLLABLE);
++}
++
++/**
++ * @brief timer over the whole home panel (like the calculator): two knobs that spin like the reels of
++ *        a slot machine, minutes and seconds, then start / pause and reset; it keeps counting down
++ *        when the page is closed
++ */
++void TFTView_320x240::createTimer(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    countdown.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 6, rowH = 30, knobW = 76, knobY = gap + rowH + 6, buttonW = 90, buttonH = 34;
++    auto button = [panel](const char *text, int32_t x, int32_t y, int32_t bw, int32_t bh, uintptr_t action) {
++        lv_obj_t *btn = lv_btn_create(panel);
++        lv_obj_set_pos(btn, x, y);
++        lv_obj_set_size(btn, bw, bh);
++        lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_t *label = lv_label_create(btn);
++        lv_label_set_text(label, text);
++        lv_obj_center(label);
++        lv_obj_add_event_cb(btn, ui_event_timer, LV_EVENT_CLICKED, (void *)action);
++        lv_obj_add_event_cb(btn, ui_event_timer, LV_EVENT_KEY, (void *)action);
++        return btn;
++    };
++    countdown.title = lv_label_create(panel);
++    lv_label_set_text(countdown.title, _("Timer"));
++    lv_obj_set_pos(countdown.title, gap, gap + 7);
++    button("X", w - gap - 40, gap, 40, rowH, 1);
++
++    // the two knobs, 00-59 each, endless like a slot machine reel
++    static char options[60 * 3];
++    for (int i = 0; i < 60; i++)
++        lv_snprintf(options + i * 3, 4, "%02d\n", i);
++    options[60 * 3 - 1] = '\0';
++    for (int i = 0; i < 2; i++) {
++        lv_obj_t *knob = countdown.knob[i] = lv_roller_create(panel);
++        lv_roller_set_options(knob, options, LV_ROLLER_MODE_INFINITE);
++        lv_roller_set_visible_row_count(knob, 3);
++        lv_obj_set_width(knob, knobW);
++        lv_obj_set_pos(knob, i ? w / 2 + 12 : w / 2 - 12 - knobW, knobY);
++        lv_obj_set_style_text_font(knob, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_font(knob, &ui_font_montserrat_20, LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_align(knob, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(knob, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(knob, lv_color_hex(0xff909090), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_width(knob, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_color(knob, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(knob, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(knob, lv_color_hex(0xff67ea94), LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(knob, lv_color_hex(0xff000000), LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_outline_color(knob, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_width(knob, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_add_event_cb(knob, countdownKnobEvent, LV_EVENT_VALUE_CHANGED, NULL);
++        lv_obj_add_event_cb(knob, countdownKnobEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        lv_obj_t *unit = lv_label_create(panel);
++        lv_label_set_text(unit, i ? _("sec") : _("min"));
++        lv_obj_set_width(unit, knobW);
++        lv_obj_set_style_text_align(unit, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_update_layout(knob);
++        lv_obj_set_pos(unit, lv_obj_get_x(knob), knobY + lv_obj_get_height(knob) + 2);
++    }
++    lv_obj_t *colon = lv_label_create(panel);
++    lv_label_set_text(colon, ":");
++    lv_obj_set_style_text_font(colon, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align_to(colon, countdown.knob[0], LV_ALIGN_OUT_RIGHT_MID, 9, -2);
++
++    countdown.start = button(_("Start"), w / 2 - 8 - buttonW, h - gap - buttonH, buttonW, buttonH, 2);
++    button(_("Reset"), w / 2 + 8, h - gap - buttonH, buttonW, buttonH, 3);
++
++    countdown.tick = lv_timer_create(countdownTick, 200, NULL);
++    lv_timer_pause(countdown.tick);
++}
++
++/**
++ * @brief timer events: the home entry (user data 0), close (1), start / pause (2) and reset (3)
++ */
++void TFTView_320x240::ui_event_timer(lv_event_t *e)
++{
++    uintptr_t action = (uintptr_t)lv_event_get_user_data(e);
++    if (lv_event_get_code(e) == LV_EVENT_KEY) {
++        if (lv_event_get_key(e) == LV_KEY_ESC)
++            closeCountdown();
++        return;
++    }
++    switch (action) {
++    case 0:
++        if (!countdown.panel)
++            THIS->createTimer();
++        lv_obj_clear_flag(countdown.panel, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(countdown.panel);
++        lv_group_focus_obj(countdown.running ? countdown.start : countdown.knob[1]);
++        break;
++    case 1:
++        closeCountdown();
++        break;
++    case 2:
++        startOrPauseCountdown();
++        break;
++    case 3:
++        clearCountdownAlarm();
++        stopCountdown();
++        break;
++    default:
++        break;
++    }
++}
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -2740,6 +3088,7 @@
+     createCalculatorButton();
+     createCurrencyButton();
+     createUnitButton();
++    createTimerButton();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
+@@ -4069,6 +4418,7 @@
+     Themes::recolorButton(calculator.button, true);
+     Themes::recolorButton(currency.button, true);
+     Themes::recolorButton(units.button, true);
++    Themes::recolorButton(countdown.button, true);
+ 
+     lv_opa_t opa = Themes::mainButtonImageRecolorOpa();
+     lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);

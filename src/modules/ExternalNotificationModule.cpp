@@ -73,6 +73,16 @@ int32_t ExternalNotificationModule::runOnce()
         return INT32_MAX; // we don't need this thread here...
     } else {
         uint32_t delay = EXT_NOTIFICATION_MODULE_OUTPUT_MS;
+        if (ringtoneRequested) {
+            ringtoneRequested = false;
+            if (moduleConfig.external_notification.use_i2s_as_buzzer) {
+#ifdef HAS_I2S
+                audioThread->beginRttl(rtttlConfig.ringtone, strlen_P(rtttlConfig.ringtone));
+#endif
+            } else if (moduleConfig.external_notification.use_pwm && config.device.buzzer_gpio) {
+                rtttl::begin(config.device.buzzer_gpio, rtttlConfig.ringtone);
+            }
+        }
         bool isRtttlPlaying = rtttl::isPlaying();
 #ifdef HAS_I2S
         // audioThread->isPlaying() also handles actually playing the RTTTL, needs to be called in loop

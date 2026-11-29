@@ -16,8 +16,20 @@
 #include "PortduinoGlue.h"
 #include <thread>
 #endif
+#if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+#include "modules/ExternalNotificationModule.h"
+#endif
 
 DeviceScreen *deviceScreen = nullptr;
+
+// timer alarm of the UI (a weak function there): play the message ringtone
+void timerAlarmSound(void)
+{
+#if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
+    if (externalNotificationModule)
+        externalNotificationModule->requestRingtone();
+#endif
+}
 
 #ifndef TFT_TASK_STACK_SIZE
 #define TFT_TASK_STACK_SIZE 16384

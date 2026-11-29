@@ -73,6 +73,14 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
 
     void stopNow();
 
+    // play the ringtone once, e.g. for the timer alarm of the UI; it is started from the module's
+    // own thread, so this can be called from the UI task
+    void requestRingtone()
+    {
+        ringtoneRequested = true;
+        setIntervalFromNow(0);
+    }
+
     void handleGetRingtone(const meshtastic_MeshPacket &req, meshtastic_AdminMessage *response);
     void handleSetRingtone(const char *from_msg);
 
@@ -90,6 +98,7 @@ class ExternalNotificationModule : public SinglePortModule, private concurrency:
     bool isNagging = false;
 
     bool isSilenced = false;
+    volatile bool ringtoneRequested = false;
 
     virtual AdminMessageHandleResult handleAdminMessageForModule(const meshtastic_MeshPacket &mp,
                                                                  meshtastic_AdminMessage *request,
