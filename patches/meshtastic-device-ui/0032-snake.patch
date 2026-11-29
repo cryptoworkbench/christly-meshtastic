@@ -1,0 +1,456 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -395,6 +395,9 @@
+     void createMinesweeperButton(void);
+     void createMinesweeper(void);
+     static void ui_event_minesweeper(lv_event_t *e);
++    void createSnakeButton(void);
++    void createSnake(void);
++    static void ui_event_snake(lv_event_t *e);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+     void createModExp(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -23,6 +23,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <deque>
+ #include <functional>
+ #include <iomanip>
+ #include <list>
+@@ -8041,6 +8042,425 @@
+     lv_group_focus_obj(ms.board);
+ }
+ 
++// "Snake": steer the snake to the food; each bite makes it one longer; the walls and its own tail end
++// the game
++
++static const char *snFile = "/prefs/uisnake.dat";
++static const char *snLevelNames[] = {"Slow", "Normal", "Fast"};
++static const uint32_t snLevelPeriod[] = {220, 150, 100}; // ms per step
++constexpr int snCols = 20, snRows = 16;
++
++static struct {
++    std::deque<int> body; // cells from the head, row by row from the top left
++    int dir;              // 0 right, 1 down, 2 left, 3 up
++    std::deque<int> turns; // the next directions, at most two (two quick turns between steps)
++    int food;
++    uint8_t level;
++    uint8_t phase;     // 0 ready, 1 playing, 2 paused, 3 over
++    uint32_t best[3];  // best score of each level
++    lv_timer_t *timer;
++    lv_obj_t *button;  // the app tile
++    lv_obj_t *panel, *board, *status, *levelButton, *startButton, *close;
++    std::vector<lv_obj_t *> chain;
++    int32_t cellSize;
++} sn;
++
++static int snScore(void)
++{
++    return sn.body.size() - 3;
++}
++
++// "<level> <best slow> <best normal> <best fast>\n"
++static void loadSn(void)
++{
++    sn.level = 1;
++    memset(sn.best, 0, sizeof(sn.best));
++    File file = fileSystem.open(snFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned level, b[3];
++        if (sscanf(head.c_str(), "%u %u %u %u", &level, &b[0], &b[1], &b[2]) == 4) {
++            sn.level = std::min(level, 2u);
++            for (int i = 0; i < 3; i++)
++                sn.best[i] = b[i];
++        }
++    }
++}
++
++static void saveSn(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(snFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", snFile);
++        return;
++    }
++    char buf[48];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u %u %u\n", (unsigned)sn.level, (unsigned)sn.best[0], (unsigned)sn.best[1],
++                             (unsigned)sn.best[2]);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void snPlaceFood(void)
++{
++    std::vector<int> free;
++    for (int i = 0; i < snCols * snRows; i++)
++        if (std::find(sn.body.begin(), sn.body.end(), i) == sn.body.end())
++            free.push_back(i);
++    sn.food = free.empty() ? -1 : free[lv_rand(0, free.size() - 1)];
++}
++
++// a snake of three in the middle, heading right
++static void resetSn(void)
++{
++    int mid = snRows / 2 * snCols + snCols / 2 - 3;
++    sn.body = {mid, mid - 1, mid - 2};
++    sn.dir = 0;
++    sn.turns.clear();
++    sn.phase = 0;
++    snPlaceFood();
++}
++
++static void updateSnStatus(void)
++{
++    if (!sn.panel)
++        return;
++    static const char *phaseNames[] = {"Ready", "", "Paused", "Game over"};
++    char buf[80];
++    lv_snprintf(buf, sizeof(buf), _("Score %d\nBest %u\n%s"), snScore(), (unsigned)sn.best[sn.level], _(phaseNames[sn.phase]));
++    lv_label_set_text(sn.status, buf);
++    lv_label_set_text(lv_obj_get_child(sn.levelButton, 0), _(snLevelNames[sn.level]));
++    lv_label_set_text(lv_obj_get_child(sn.startButton, 0), sn.phase == 1 ? _("Pause") : sn.phase == 3 ? _("Again") : _("Start"));
++    lv_obj_invalidate(sn.board);
++}
++
++static void snStartPause(void)
++{
++    if (sn.phase == 3)
++        resetSn();
++    sn.phase = sn.phase == 1 ? 2 : 1;
++    updateSnStatus();
++}
++
++// turns at the next step, never straight back
++static void snTurn(int dir)
++{
++    int last = sn.turns.empty() ? sn.dir : sn.turns.back();
++    if (dir == last || dir == (last + 2) % 4 || sn.turns.size() >= 2)
++        return;
++    sn.turns.push_back(dir);
++    if (sn.phase == 0 || sn.phase == 2)
++        snStartPause();
++}
++
++// one step, while the game is open and playing
++static void snTick(lv_timer_t *timer)
++{
++    if (!sn.panel || lv_obj_has_flag(sn.panel, LV_OBJ_FLAG_HIDDEN) || sn.phase != 1)
++        return;
++    if (!sn.turns.empty()) {
++        sn.dir = sn.turns.front();
++        sn.turns.pop_front();
++    }
++    int head = sn.body.front(), col = head % snCols + (sn.dir == 0) - (sn.dir == 2), row = head / snCols + (sn.dir == 1) - (sn.dir == 3);
++    int next = row * snCols + col;
++    bool eats = next == sn.food;
++    // the tail moves away in this step, unless the snake grows
++    bool bites = std::find(sn.body.begin(), sn.body.end() - (eats ? 0 : 1), next) != sn.body.end() - (eats ? 0 : 1);
++    if (col < 0 || col >= snCols || row < 0 || row >= snRows || bites) {
++        sn.phase = 3;
++        if ((uint32_t)snScore() > sn.best[sn.level]) {
++            sn.best[sn.level] = snScore();
++            saveSn();
++        }
++        updateSnStatus();
++        return;
++    }
++    sn.body.push_front(next);
++    if (eats)
++        snPlaceFood();
++    else
++        sn.body.pop_back();
++    if (eats)
++        updateSnStatus();
++    else
++        lv_obj_invalidate(sn.board);
++}
++
++static void closeSn(void)
++{
++    if (sn.phase == 1)
++        sn.phase = 2;
++    lv_obj_add_flag(sn.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(sn.button);
++}
++
++/**
++ * @brief draws the field: the snake (its head darker, with eyes) and the food
++ */
++static void snDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(sn.board, &area);
++    int32_t sz = sn.cellSize;
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff2e4a2e);
++    rect.radius = 4;
++    lv_draw_rect(layer, &rect, &area);
++
++    auto cellArea = [&](int i, int32_t inset) {
++        return lv_area_t{area.x1 + i % snCols * sz + inset, area.y1 + i / snCols * sz + inset, area.x1 + (i % snCols + 1) * sz - 1 - inset,
++                         area.y1 + (i / snCols + 1) * sz - 1 - inset};
++    };
++    if (sn.food >= 0) {
++        rect.bg_color = lv_color_hex(0xffe04040);
++        rect.radius = LV_RADIUS_CIRCLE;
++        lv_area_t a = cellArea(sn.food, 1);
++        lv_draw_rect(layer, &rect, &a);
++    }
++    rect.radius = 3;
++    for (size_t k = sn.body.size(); k-- > 0;) {
++        rect.bg_color = lv_color_hex(k == 0 ? (sn.phase == 3 ? 0xffc06030 : 0xff3c9a3c) : 0xff6ccf5c);
++        lv_area_t a = cellArea(sn.body[k], 0);
++        lv_draw_rect(layer, &rect, &a);
++    }
++    // eyes on the head, on its front side
++    lv_area_t h = cellArea(sn.body.front(), 0);
++    int32_t e1x, e1y, e2x, e2y, q = sz / 4, cx = (h.x1 + h.x2) / 2, cy = (h.y1 + h.y2) / 2;
++    if (sn.dir == 0 || sn.dir == 2) {
++        e1x = e2x = cx + (sn.dir == 0 ? q : -q);
++        e1y = cy - q;
++        e2y = cy + q;
++    } else {
++        e1y = e2y = cy + (sn.dir == 1 ? q : -q);
++        e1x = cx - q;
++        e2x = cx + q;
++    }
++    rect.bg_color = lv_color_hex(0xff102010);
++    rect.radius = LV_RADIUS_CIRCLE;
++    int32_t r = std::max(1, (int)sz / 8);
++    lv_area_t eye1 = {e1x - r, e1y - r, e1x + r, e1y + r}, eye2 = {e2x - r, e2y - r, e2x + r, e2y + r};
++    lv_draw_rect(layer, &rect, &eye1);
++    lv_draw_rect(layer, &rect, &eye2);
++}
++
++static void moveSnFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(sn.chain.begin(), sn.chain.end(), obj);
++    if (it == sn.chain.end())
++        return;
++    int32_t i = it - sn.chain.begin() + step;
++    if (i >= 0 && i < (int32_t)sn.chain.size())
++        lv_group_focus_obj(sn.chain[i]);
++}
++
++/**
++ * @brief keys: on the field the arrows (the trackball) or W A S D steer, Space or Enter (the trackball
++ *        press) starts and pauses, Esc closes; on the buttons the arrows go along them, Esc goes back
++ */
++static void snKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (obj == sn.board) {
++        uint32_t k = key < 0x80 ? tolower(key) : key;
++        if (k == LV_KEY_RIGHT || k == 'd')
++            snTurn(0);
++        else if (k == LV_KEY_DOWN || k == 's')
++            snTurn(1);
++        else if (k == LV_KEY_LEFT || k == 'a')
++            snTurn(2);
++        else if (k == LV_KEY_UP || k == 'w')
++            snTurn(3);
++        else if (k == ' ')
++            snStartPause();
++        else if (k == LV_KEY_ESC)
++            closeSn();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(sn.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveSnFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *snButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, snKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return btn;
++}
++
++// the icon: a snake winding up to its head at the top right, in a 36 x 36 design
++static bool snIconShape(float x, float y)
++{
++    static const float path[][2] = {{7, 28}, {28, 28}, {28, 18}, {8, 18}, {8, 8}, {25, 8}};
++    float hx = 27.5f, hy = 8;
++    if (std::hypot(x - 28.5f, y - 7) < 1.1f) // the eye
++        return false;
++    if (std::hypot(x - hx, y - hy) < 4.2f)
++        return true;
++    for (size_t i = 0; i + 1 < sizeof(path) / sizeof(path[0]); i++) {
++        float x1 = path[i][0], y1 = path[i][1], x2 = path[i + 1][0], y2 = path[i + 1][1];
++        float dx = x2 - x1, dy = y2 - y1;
++        float t = std::max(0.0f, std::min(1.0f, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy)));
++        if (std::hypot(x - x1 - t * dx, y - y1 - t * dy) < 2.6f)
++            return true;
++    }
++    return false;
++}
++
++static const lv_image_dsc_t *snIcon(void)
++{
++    constexpr int size = appIconSize;
++    static uint8_t *data;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += snIconShape((x + (sx + 0.5f) / 4) * iconScale, (y + (sy + 0.5f) / 4) * iconScale);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++void TFTView_320x240::createSnakeButton(void)
++{
++    sn.button = createAppTile(snIcon(), _("Snake"), ui_event_snake);
++    loadSn();
++    resetSn();
++    sn.timer = lv_timer_create(snTick, snLevelPeriod[sn.level], NULL);
++}
++
++/**
++ * @brief snake over the whole home panel: the field on the left, the score and the buttons on the right
++ */
++void TFTView_320x240::createSnake(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    sn.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, sideMin = 58;
++    int32_t sz = sn.cellSize = std::min((h - 2 * gap) / snRows, (w - 3 * gap - sideMin) / snCols);
++    lv_obj_t *board = sn.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, (h - snRows * sz) / 2);
++    lv_obj_set_size(board, snCols * sz, snRows * sz);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(board, snDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a tap turns towards it: up or down when going sideways, left or right when going up or down;
++            // Enter starts and pauses
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) {
++                snStartPause();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(sn.board, &a);
++            int head = sn.body.front();
++            int32_t hx = a.x1 + head % snCols * sn.cellSize + sn.cellSize / 2, hy = a.y1 + head / snCols * sn.cellSize + sn.cellSize / 2;
++            int dir = sn.turns.empty() ? sn.dir : sn.turns.back();
++            if (dir == 0 || dir == 2)
++                snTurn(pt.y > hy ? 1 : 3);
++            else
++                snTurn(pt.x > hx ? 0 : 2);
++        },
++        LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(board, snKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // right of the field: close, the score, the speed and start / pause
++    int32_t x = gap + snCols * sz + gap, sw = w - x - gap, bh = 28;
++    sn.close = snButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeSn(); });
++    sn.status = lv_label_create(panel);
++    lv_obj_set_width(sn.status, sw);
++    lv_label_set_long_mode(sn.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(sn.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(sn.status, x, gap + bh + 6);
++    // another speed starts a new game
++    sn.levelButton = snButton(panel, "", x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) {
++        sn.level = (sn.level + 1) % 3;
++        lv_timer_set_period(sn.timer, snLevelPeriod[sn.level]);
++        saveSn();
++        resetSn();
++        updateSnStatus();
++    });
++    lv_obj_set_style_text_font(sn.levelButton, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    sn.startButton = snButton(panel, "", x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        snStartPause();
++        lv_group_focus_obj(sn.board);
++    });
++
++    sn.chain = {board, sn.close, sn.levelButton, sn.startButton};
++}
++
++void TFTView_320x240::ui_event_snake(lv_event_t *e)
++{
++    if (!sn.panel)
++        THIS->createSnake();
++    lv_obj_clear_flag(sn.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(sn.panel);
++    updateSnStatus();
++    lv_group_focus_obj(sn.board);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -8409,6 +8829,7 @@
+     createChessButton();
+     createTicTacToeButton();
+     createMinesweeperButton();
++    createSnakeButton();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
