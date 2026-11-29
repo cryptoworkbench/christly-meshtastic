@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation and a timer. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation, a timer and setting the date and time on the device. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -11,7 +11,7 @@ This fork is based on:
 | [meshtastic/firmware](https://github.com/meshtastic/firmware)         | **v2.7.26** (`v2.7.26.54e0d8d`), commit [`54e0d8d`](https://github.com/meshtastic/firmware/commit/54e0d8d0a) (2026-06-23)                                    |
 | [meshtastic/device-ui](https://github.com/meshtastic/device-ui) (MUI) | commit [`1c45ebc`](https://github.com/meshtastic/device-ui/commit/1c45ebc7433acb8ba3fe96a6f7deca9c43fa54cf) (2026-06-19), as pinned by that firmware version |
 
-The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses).
+The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses), apart from the small firmware hooks it needs: the timer alarm sound and setting the clock.
 
 ## What's different from Meshtastic
 
@@ -83,6 +83,16 @@ A **Modular exponentiation** button (above Timer) computes `b ^ e % m` while you
 ### Timer
 
 A **Timer** button at the bottom of the home tab opens a countdown timer with two knobs that spin like the reels of a slot machine, minutes and seconds. The seconds knob carries over into the minutes: turned forward past 59 the minutes go one up, turned back past 0 one down. Start, Pause / Resume and Reset are below the knobs; while it runs the knobs roll down with the time left and the home tab entry shows it. At 0 the timer page shows "Time's up!" and the message ringtone plays. On the T-Deck keyboard, Up / Down turn the selected knob, Left / Right pick a knob and Esc closes.
+
+### Date and time
+
+The T-Deck has no battery-backed clock and no GPS by default, so after switching it on it only knows the time once the phone app or another node gives it. **Settings → Date & Time** (below Language), or a long press on the clock on the home tab, opens a page to set it by hand:
+
+- Knobs like the timer's for day, month, year, hour and minute, filled in with the current time (or the build date at 12:00 if the time isn't known yet). The day knob follows the month, so there's no 31 February.
+- A time zone list (UTC−10 Hawaii to UTC+12 Auckland, with summer time where it applies) that sets the device's time zone. A zone set from the phone app that isn't in the list stays selectable as "Other: …". Changing it doesn't reboot the device.
+- **OK** sets the clock in the chosen zone, **Cancel** leaves it. On the T-Deck keyboard, Up and Down turn the focused knob, Left and Right move along the page, Enter is OK and Esc is Cancel.
+
+A time set by hand always replaces the current one, even if the phone set the time shortly before. A time from another node doesn't override it; the phone app (every 30 minutes) and GPS still correct it. A time before the firmware's build date isn't accepted ("Too early, check the date"). The long press on the clock goes through the Settings button, so the Settings Lock asks for the password first; a short tap still switches between the time and uptime.
 
 ## Building
 

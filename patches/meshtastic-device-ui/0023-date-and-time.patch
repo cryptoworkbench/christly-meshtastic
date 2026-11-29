@@ -1,0 +1,438 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -106,7 +106,8 @@
+         eReset,
+         eReboot,
+         eDisplayMode,
+-        eModifyChannel
++        eModifyChannel,
++        eDateTime
+     };
+ 
+   protected:
+@@ -377,6 +378,11 @@
+     static void ui_event_mod_exp(lv_event_t *e);
+     static void ui_event_calibration_button(lv_event_t *e);
+     static void ui_event_timeout_button(lv_event_t *e);
++    void createDateTimeSetting(void);
++    void createDateTime(void);
++    void showDateTime(void);
++    bool applyDateTime(void);
++    static void ui_event_date_time_button(lv_event_t *e);
+     static void ui_event_screen_lock_button(lv_event_t *e);
+     static void ui_event_input_button(lv_event_t *e);
+     static void ui_event_alert_button(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -3352,6 +3352,350 @@
+     }
+ }
+ 
++// sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
++// (tftSetup.cpp), absent elsewhere
++void setClockTime(uint32_t utc) __attribute__((weak));
++
++// time zones of the date & time page, as POSIX TZ strings for the device config (tzdef)
++static const struct {
++    const char *name;
++    const char *tz;
++} timeZones[] = {
++    {"UTC-10 Hawaii", "HST10"},
++    {"UTC-9 Alaska", "AKST9AKDT,M3.2.0,M11.1.0"},
++    {"UTC-8 US Pacific", "PST8PDT,M3.2.0,M11.1.0"},
++    {"UTC-7 US Mountain", "MST7MDT,M3.2.0,M11.1.0"},
++    {"UTC-7 Arizona", "MST7"},
++    {"UTC-6 US Central", "CST6CDT,M3.2.0,M11.1.0"},
++    {"UTC-5 US Eastern", "EST5EDT,M3.2.0,M11.1.0"},
++    {"UTC-3 Sao Paulo", "<-03>3"},
++    {"UTC", "UTC0"},
++    {"UTC+0 London, Lisbon", "GMT0BST,M3.5.0/1,M10.5.0"},
++    {"UTC+1 Amsterdam, Berlin", "CET-1CEST,M3.5.0,M10.5.0/3"},
++    {"UTC+2 Athens, Kyiv", "EET-2EEST,M3.5.0/3,M10.5.0/4"},
++    {"UTC+2 South Africa", "SAST-2"},
++    {"UTC+3 Moscow, Istanbul", "<+03>-3"},
++    {"UTC+4 Dubai", "<+04>-4"},
++    {"UTC+5:30 India", "IST-5:30"},
++    {"UTC+7 Bangkok, Jakarta", "<+07>-7"},
++    {"UTC+8 Beijing, Singapore", "<+08>-8"},
++    {"UTC+9 Tokyo, Seoul", "JST-9"},
++    {"UTC+10 Sydney", "AEST-10AEDT,M10.1.0,M4.1.0/3"},
++    {"UTC+12 Auckland", "NZST-12NZDT,M9.5.0,M4.1.0/3"},
++};
++constexpr uint32_t numTimeZones = sizeof(timeZones) / sizeof(timeZones[0]);
++
++static struct {
++    lv_obj_t *panel;
++    lv_obj_t *knob[5]; // day, month, year, hour, minute
++    lv_obj_t *zone;
++    lv_obj_t *status;
++    lv_obj_t *focusChain[8]; // the knobs, zone, Cancel, OK: Left / Right on the keyboard moves along it
++    int32_t firstYear;
++    bool otherZone; // the first zone entry is the device's own (set elsewhere) that isn't in the list
++} dateTime;
++
++static uint32_t daysInMonth(uint32_t month, uint32_t year) // month 0..11
++{
++    static const uint8_t days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
++    bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
++    return month == 1 && leap ? 29 : days[month];
++}
++
++// the day knob has as many days as the month on the month and year knobs
++static void updateDateTimeDays(void)
++{
++    uint32_t days = daysInMonth(lv_roller_get_selected(dateTime.knob[1]),
++                                dateTime.firstYear + lv_roller_get_selected(dateTime.knob[2]));
++    uint32_t day = lv_roller_get_selected(dateTime.knob[0]);
++    if (lv_roller_get_option_count(dateTime.knob[0]) == days)
++        return;
++    char options[31 * 3];
++    for (uint32_t i = 0; i < days; i++)
++        lv_snprintf(options + i * 3, 4, "%02u\n", (unsigned)i + 1);
++    options[days * 3 - 1] = '\0';
++    lv_roller_set_options(dateTime.knob[0], options, LV_ROLLER_MODE_INFINITE);
++    lv_roller_set_selected(dateTime.knob[0], std::min(day, days - 1), LV_ANIM_OFF);
++}
++
++// turn a knob one step; the day, month, hour and minute go round, the year stops at its ends
++static void stepDateTimeKnob(lv_obj_t *knob, int32_t step)
++{
++    int32_t count = lv_roller_get_option_count(knob);
++    int32_t value = lv_roller_get_selected(knob) + step;
++    if (knob == dateTime.knob[2])
++        value = std::max<int32_t>(0, std::min(value, count - 1));
++    else
++        value = (value + count) % count;
++    lv_roller_set_selected(knob, value, LV_ANIM_ON);
++    if (knob == dateTime.knob[1] || knob == dateTime.knob[2])
++        updateDateTimeDays();
++}
++
++static void moveDateTimeFocus(lv_obj_t *obj, int32_t step)
++{
++    constexpr int32_t n = sizeof(dateTime.focusChain) / sizeof(dateTime.focusChain[0]);
++    for (int32_t i = 0; i < n; i++) {
++        if (dateTime.focusChain[i] == obj) {
++            lv_group_focus_obj(dateTime.focusChain[std::max<int32_t>(0, std::min(i + step, n - 1))]);
++            return;
++        }
++    }
++}
++
++// the zone of the device config in the list, or the extra first entry for one that isn't
++static uint32_t timeZoneIndex(const char *tzdef)
++{
++    if (!*tzdef)
++        tzdef = "UTC0"; // the firmware's default is GMT0
++    for (uint32_t i = 0; i < numTimeZones; i++)
++        if (strcmp(timeZones[i].tz, tzdef) == 0)
++            return i + dateTime.otherZone;
++    return dateTime.otherZone ? 0 : 8; // UTC
++}
++
++/**
++ * @brief "Date & Time" entry in the settings, in place of the unused (hidden) time zone entry
++ *        below Language
++ */
++void TFTView_320x240::createDateTimeSetting(void)
++{
++    lv_obj_clear_flag(objects.basic_settings_timezone_button, LV_OBJ_FLAG_HIDDEN);
++    lv_label_set_text(objects.basic_settings_timezone_label, _("Date & Time"));
++    lv_obj_add_event_cb(objects.basic_settings_timezone_button, ui_event_date_time_button, LV_EVENT_CLICKED, NULL);
++}
++
++/**
++ * @brief date & time page: knobs for day, month, year, hour and minute like the timer's, the time
++ *        zone, Cancel and OK
++ */
++void TFTView_320x240::createDateTime(void)
++{
++    lv_obj_t *panel = lv_obj_create(objects.main_screen);
++    dateTime.panel = panel;
++    lv_obj_set_size(panel, 250, 212);
++    lv_obj_set_align(panel, LV_ALIGN_TOP_MID);
++    lv_obj_set_pos(panel, lv_pct(6), 26); // centered next to the control row on the left
++    addToControlRowLayout(panel);
++    lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_settings_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(panel, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_opa(panel, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("Date & Time"));
++    lv_obj_set_pos(title, 0, 0);
++
++    // keyboard on the knobs: Up / Down turn the focused one, Left / Right go along the page, Enter
++    // is OK and Esc is Cancel; on the zone and the buttons Left / Right and Esc work too
++    auto keyEvent = [](lv_event_t *e) {
++        lv_obj_t *obj = lv_event_get_target_obj(e);
++        uint32_t key = lv_event_get_key(e);
++        bool knob = lv_obj_check_type(obj, &lv_roller_class);
++        if (obj == dateTime.zone && lv_dropdown_is_open(obj))
++            return;
++        lv_event_t click = {.code = LV_EVENT_CLICKED};
++        if (key == LV_KEY_ESC) {
++            ui_event_cancel(&click);
++        } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++            moveDateTimeFocus(obj, key == LV_KEY_RIGHT ? 1 : -1);
++        } else if (knob && (key == LV_KEY_UP || key == LV_KEY_DOWN)) {
++            stepDateTimeKnob(obj, key == LV_KEY_UP ? 1 : -1);
++        } else if (knob && key == LV_KEY_ENTER) {
++            ui_event_ok(&click);
++        } else {
++            return;
++        }
++        lv_event_stop_processing(e);
++    };
++
++    // the knobs; the date ones are filled when the page is opened
++    constexpr int32_t knobY = 22;
++    static const int32_t knobX[] = {0, 38, 88, 156, 200}, knobW[] = {34, 46, 54, 34, 34};
++    static char hours[24 * 3], minutes[60 * 3], years[31 * 5];
++    for (int i = 0; i < 24; i++)
++        lv_snprintf(hours + i * 3, 4, "%02d\n", i);
++    hours[24 * 3 - 1] = '\0';
++    for (int i = 0; i < 60; i++)
++        lv_snprintf(minutes + i * 3, 4, "%02d\n", i);
++    minutes[60 * 3 - 1] = '\0';
++    dateTime.firstYear = atoi(__DATE__ + 7); // the build year: an earlier time isn't accepted
++    for (int i = 0; i < 31; i++)
++        lv_snprintf(years + i * 5, 6, "%04d\n", (int)dateTime.firstYear + i);
++    years[31 * 5 - 1] = '\0';
++    const char *options[] = {"01", _("Jan\nFeb\nMar\nApr\nMay\nJun\nJul\nAug\nSep\nOct\nNov\nDec"), years, hours, minutes};
++    for (int i = 0; i < 5; i++) {
++        lv_obj_t *knob = dateTime.knob[i] = lv_roller_create(panel);
++        lv_roller_set_options(knob, options[i], i == 2 ? LV_ROLLER_MODE_NORMAL : LV_ROLLER_MODE_INFINITE);
++        lv_obj_set_style_text_line_space(knob, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_roller_set_visible_row_count(knob, 3);
++        lv_obj_set_width(knob, knobW[i]);
++        lv_obj_set_pos(knob, knobX[i], knobY);
++        lv_obj_set_style_pad_hor(knob, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_align(knob, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(knob, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(knob, lv_color_hex(0xff909090), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_width(knob, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_color(knob, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(knob, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(knob, lv_color_hex(0xff67ea94), LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(knob, lv_color_hex(0xff000000), LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_outline_color(knob, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_width(knob, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_add_event_cb(knob, keyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        if (i == 1 || i == 2)
++            lv_obj_add_event_cb(
++                knob, [](lv_event_t *e) { updateDateTimeDays(); }, LV_EVENT_VALUE_CHANGED, NULL);
++        dateTime.focusChain[i] = knob;
++    }
++    lv_obj_t *colon = lv_label_create(panel);
++    lv_label_set_text(colon, ":");
++    lv_obj_align_to(colon, dateTime.knob[3], LV_ALIGN_OUT_RIGHT_MID, 3, -1);
++
++    lv_obj_t *zone = dateTime.zone = lv_dropdown_create(panel);
++    lv_obj_set_pos(zone, 0, 100);
++    lv_obj_set_size(zone, LV_PCT(100), 30);
++    add_style_drop_down_style(zone);
++    lv_obj_set_style_pad_top(zone, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(zone, keyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    dateTime.focusChain[5] = zone;
++
++    dateTime.status = lv_label_create(panel);
++    lv_obj_set_pos(dateTime.status, 0, 138);
++    lv_obj_set_style_text_color(dateTime.status, lv_color_hex(0xffe53935), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(dateTime.status, "");
++
++    auto button = [panel, keyEvent](const char *text, int32_t x, lv_event_cb_t cb) {
++        lv_obj_t *btn = lv_btn_create(panel);
++        lv_obj_set_pos(btn, x, 162);
++        lv_obj_set_size(btn, 70, 30);
++        lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_t *label = lv_label_create(btn);
++        lv_label_set_text(label, text);
++        lv_obj_center(label);
++        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++        lv_obj_add_event_cb(btn, keyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        return btn;
++    };
++    dateTime.focusChain[6] = button(_("Cancel"), 78, ui_event_cancel);
++    dateTime.focusChain[7] = button(_("OK"), 156, ui_event_ok);
++}
++
++/**
++ * @brief open the date & time page with the current time (or the build day at noon when the time
++ *        isn't known yet) and the device's time zone
++ */
++void TFTView_320x240::showDateTime(void)
++{
++    if (!dateTime.panel)
++        createDateTime();
++
++    const char *tzdef = db.config.device.tzdef;
++    std::string zones;
++    dateTime.otherZone = false;
++    if (*tzdef) {
++        dateTime.otherZone = std::none_of(std::begin(timeZones), std::end(timeZones),
++                                          [tzdef](const auto &zone) { return strcmp(zone.tz, tzdef) == 0; });
++        if (dateTime.otherZone)
++            zones = std::string(_("Other: ")) + tzdef;
++    }
++    for (const auto &zone : timeZones) {
++        if (!zones.empty())
++            zones += "\n";
++        zones += zone.name;
++    }
++    lv_dropdown_set_options(dateTime.zone, zones.c_str());
++    lv_dropdown_set_selected(dateTime.zone, timeZoneIndex(tzdef));
++
++    time_t now;
++    time(&now);
++    std::tm t{};
++    if (VALID_TIME(now)) {
++        localtime_r(&now, &t);
++    } else {
++        static const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
++        char month[4] = {__DATE__[0], __DATE__[1], __DATE__[2], '\0'};
++        t.tm_mon = (strstr(months, month) - months) / 3;
++        t.tm_mday = atoi(__DATE__ + 4);
++        t.tm_year = dateTime.firstYear - 1900;
++        t.tm_hour = 12;
++    }
++    int32_t year = std::max<int32_t>(0, std::min<int32_t>(t.tm_year + 1900 - dateTime.firstYear, 30));
++    lv_roller_set_selected(dateTime.knob[1], t.tm_mon, LV_ANIM_OFF);
++    lv_roller_set_selected(dateTime.knob[2], year, LV_ANIM_OFF);
++    updateDateTimeDays();
++    lv_roller_set_selected(dateTime.knob[0], t.tm_mday - 1, LV_ANIM_OFF);
++    lv_roller_set_selected(dateTime.knob[3], t.tm_hour, LV_ANIM_OFF);
++    lv_roller_set_selected(dateTime.knob[4], t.tm_min, LV_ANIM_OFF);
++    lv_label_set_text(dateTime.status, "");
++
++    lv_obj_clear_flag(dateTime.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(dateTime.panel);
++    lv_group_focus_obj(dateTime.knob[3]);
++    disablePanel(objects.controller_panel);
++    disablePanel(objects.tab_page_basic_settings);
++    activeSettings = eDateTime;
++}
++
++/**
++ * @brief store the chosen time zone and set the clock to the time on the knobs (in that zone);
++ *        false if the time is too early to be accepted
++ */
++bool TFTView_320x240::applyDateTime(void)
++{
++    uint32_t zone = lv_dropdown_get_selected(dateTime.zone);
++    const char *tz = dateTime.otherZone && zone == 0 ? db.config.device.tzdef : timeZones[zone - dateTime.otherZone].tz;
++
++    std::tm t{};
++    t.tm_mday = lv_roller_get_selected(dateTime.knob[0]) + 1;
++    t.tm_mon = lv_roller_get_selected(dateTime.knob[1]);
++    t.tm_year = dateTime.firstYear + lv_roller_get_selected(dateTime.knob[2]) - 1900;
++    t.tm_hour = lv_roller_get_selected(dateTime.knob[3]);
++    t.tm_min = lv_roller_get_selected(dateTime.knob[4]);
++    t.tm_isdst = -1; // the zone's summer time rule decides
++
++    const char *oldTz = getenv("TZ");
++    std::string restoreTz = oldTz ? oldTz : "";
++    setenv("TZ", tz, 1);
++    tzset();
++    time_t utc = mktime(&t);
++#ifdef BUILD_EPOCH
++    if (utc < (time_t)BUILD_EPOCH) {
++        if (oldTz)
++            setenv("TZ", restoreTz.c_str(), 1);
++        else
++            unsetenv("TZ");
++        tzset();
++        lv_label_set_text(dateTime.status, _("Too early, check the date"));
++        return false;
++    }
++#endif
++    if (strcmp(tz, db.config.device.tzdef) != 0) {
++        meshtastic_Config_DeviceConfig &device = db.config.device;
++        strncpy(device.tzdef, tz, sizeof(device.tzdef) - 1);
++        device.tzdef[sizeof(device.tzdef) - 1] = '\0';
++        controller->sendConfig(meshtastic_Config_DeviceConfig{device}, ownNode);
++    }
++    if (setClockTime)
++        setClockTime((uint32_t)utc);
++    actTime = utc;
++    updateTime();
++    return true;
++}
++
++void TFTView_320x240::ui_event_date_time_button(lv_event_t *e)
++{
++    if (lv_event_get_code(e) == LV_EVENT_CLICKED && THIS->activeSettings == eNone)
++        THIS->showDateTime();
++}
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -3374,6 +3718,7 @@
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
++    createDateTimeSetting();
+ 
+     activeMsgContainer = objects.messages_container;
+     // setup the two channel label panels with arrays that allow indexing
+@@ -4746,6 +5091,7 @@
+     lv_obj_add_event_cb(objects.home_mail_button, this->ui_event_EnvelopeButton, LV_EVENT_CLICKED, NULL);
+     lv_obj_add_event_cb(objects.home_nodes_button, this->ui_event_OnlineNodesButton, LV_EVENT_ALL, NULL);
+     lv_obj_add_event_cb(objects.home_time_button, this->ui_event_TimeButton, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(objects.home_time_button, this->ui_event_TimeButton, LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_lora_button, this->ui_event_LoRaButton, LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_bell_button, this->ui_event_BellButton, LV_EVENT_ALL, NULL);
+     lv_obj_add_event_cb(objects.home_location_button, this->ui_event_LocationButton, LV_EVENT_LONG_PRESSED, NULL);
+@@ -5367,8 +5713,17 @@
+ 
+ void TFTView_320x240::ui_event_TimeButton(lv_event_t *e)
+ {
++    static bool ignoreClicked = false;
+     lv_event_code_t event_code = lv_event_get_code(e);
+-    if (event_code == LV_EVENT_CLICKED) {
++    if (event_code == LV_EVENT_LONG_PRESSED && THIS->activeSettings == eNone) {
++        // open the date & time settings, through the settings button so that its lock applies
++        ignoreClicked = true;
++        lv_obj_send_event(objects.settings_button, LV_EVENT_CLICKED, NULL);
++        if (!THIS->db.uiConfig.settings_lock)
++            THIS->showDateTime();
++    } else if (event_code == LV_EVENT_CLICKED && ignoreClicked) {
++        ignoreClicked = false;
++    } else if (event_code == LV_EVENT_CLICKED) {
+         // toggle date/time <-> uptime display
+         uint32_t toggle = (unsigned long)objects.home_time_button->user_data;
+         objects.home_time_button->user_data = (void *)(1 - toggle);
+@@ -8277,6 +8632,13 @@
+             }
+             return;
+         }
++        case eDateTime: {
++            if (!THIS->applyDateTime())
++                return;
++            lv_obj_add_flag(dateTime.panel, LV_OBJ_FLAG_HIDDEN);
++            lv_group_focus_obj(objects.basic_settings_timezone_button);
++            break;
++        }
+         default:
+             ILOG_ERROR("Unhandled ok event");
+             break;
+@@ -8397,6 +8759,11 @@
+             THIS->activeSettings = eChannel;
+             return;
+         }
++        case TFTView_320x240::eDateTime: {
++            lv_obj_add_flag(dateTime.panel, LV_OBJ_FLAG_HIDDEN);
++            lv_group_focus_obj(objects.basic_settings_timezone_button);
++            break;
++        }
+         default:
+             ILOG_ERROR("Unhandled cancel event");
+             break;

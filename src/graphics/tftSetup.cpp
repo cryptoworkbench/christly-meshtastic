@@ -19,6 +19,8 @@
 #if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
 #include "modules/ExternalNotificationModule.h"
 #endif
+#include "concurrency/OSThread.h"
+#include "gps/RTC.h"
 
 DeviceScreen *deviceScreen = nullptr;
 
@@ -29,6 +31,45 @@ void timerAlarmSound(void)
     if (externalNotificationModule)
         externalNotificationModule->requestRingtone();
 #endif
+}
+
+// sets the clock from the main thread to a time entered in the UI (date & time settings); a time
+// entered by hand always wins over the current one, also when the phone set it shortly before
+class ClockSetter : public concurrency::OSThread
+{
+  public:
+    ClockSetter() : OSThread("ClockSetter") {}
+
+    void request(uint32_t utc)
+    {
+        pending = utc;
+        setIntervalFromNow(0);
+    }
+
+  protected:
+    int32_t runOnce() override
+    {
+        uint32_t utc = pending;
+        if (utc) {
+            pending = 0;
+            struct timeval tv = {.tv_sec = (time_t)utc, .tv_usec = 0};
+            if (perhapsSetRTC(RTCQualityNTP, &tv, true) != RTCSetResultSuccess)
+                LOG_WARN("Time %u from the UI not accepted", utc);
+        }
+        return INT32_MAX;
+    }
+
+  private:
+    volatile uint32_t pending = 0;
+};
+
+static ClockSetter *clockSetter = nullptr;
+
+// date & time setting of the UI (a weak function there)
+void setClockTime(uint32_t utc)
+{
+    if (clockSetter)
+        clockSetter->request(utc);
 }
 
 #ifndef TFT_TASK_STACK_SIZE
@@ -158,6 +199,7 @@ void tftSetup(void)
 
     if (deviceScreen) {
         customizeBootScreen();
+        clockSetter = new ClockSetter();
 #ifdef ARCH_ESP32
         tftSleepObserver.observe(&notifyLightSleep);
         endSleepObserver.observe(&notifyLightSleepEnd);
