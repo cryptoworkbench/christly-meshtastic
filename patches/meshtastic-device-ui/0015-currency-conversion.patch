@@ -12,7 +12,7 @@
      static void ui_event_screen_lock_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -1760,6 +1760,597 @@
+@@ -1760,6 +1760,599 @@
      calculatorKey(key);
  }
  
@@ -431,12 +431,14 @@
 +
 +/**
 + * @brief T-Deck keyboard in the number fields: the letters with a digit printed on them type that
-+ *        digit (also with Shift or Alt), m types '.' and space types 0
++ *        digit (also with Shift or Alt), m types '.', space and Shift + microphone (0xea) type 0
 + */
 +static char currencyKeyDigit(uint32_t key)
 +{
 +    static const char letters[] = "wersdfzxcm ";
 +    static const char digits[] = "123456789.0";
++    if ((key & 0xff) == 0xea) // the key value may arrive sign extended
++        return '0';
 +    if (key >= 'A' && key <= 'Z')
 +        key += 'a' - 'A';
 +    const char *p = key && key < 128 ? strchr(letters, (int)key) : nullptr;
@@ -610,7 +612,7 @@
  /**
   * @brief Initialize all screens and apply customizations
   *
-@@ -1773,6 +2364,7 @@
+@@ -1773,6 +2366,7 @@
      apply_custom_layout();
      createLovedOnesButton();
      createCalculatorButton();
@@ -618,7 +620,7 @@
      createPinKeypads();
      createControlRowSetting();
  
-@@ -2579,6 +3171,7 @@
+@@ -2579,6 +3173,7 @@
      Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
      Themes::recolorButton(lovedOnes.button, true);
      Themes::recolorButton(calculator.button, true);
