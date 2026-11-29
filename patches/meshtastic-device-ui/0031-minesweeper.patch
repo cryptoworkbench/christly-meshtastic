@@ -12,7 +12,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -7445,6 +7445,602 @@
+@@ -7445,6 +7445,607 @@
      showTtt(1);
  }
  
@@ -381,9 +381,14 @@
 +{
 +    lv_obj_t *obj = lv_event_get_target_obj(e);
 +    uint32_t key = lv_event_get_key(e);
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    // W A S D, Space and F act on the field also when one of the buttons has the focus
++    if (obj != ms.board && strchr("wasdf ", (int)k) && k && lv_obj_has_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN)) {
++        obj = ms.board;
++        lv_group_focus_obj(ms.board);
++    }
 +    if (obj == ms.board) {
 +        int col = ms.cursor % msCols, row = ms.cursor / msCols;
-+        uint32_t k = key < 0x80 ? tolower(key) : key;
 +        bool left = k == LV_KEY_LEFT || k == 'a', right = k == LV_KEY_RIGHT || k == 'd';
 +        bool up = k == LV_KEY_UP || k == 'w', down = k == LV_KEY_DOWN || k == 's';
 +        if (left || right || up || down) {
@@ -615,7 +620,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -7812,6 +8408,7 @@
+@@ -7812,6 +8413,7 @@
      createGpsLoggerButton();
      createChessButton();
      createTicTacToeButton();

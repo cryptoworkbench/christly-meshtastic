@@ -20,7 +20,7 @@
  #include <functional>
  #include <iomanip>
  #include <list>
-@@ -8041,6 +8042,425 @@
+@@ -8046,6 +8047,430 @@
      lv_group_focus_obj(ms.board);
  }
  
@@ -248,8 +248,13 @@
 +{
 +    lv_obj_t *obj = lv_event_get_target_obj(e);
 +    uint32_t key = lv_event_get_key(e);
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    // W A S D and Space act on the field also when one of the buttons has the focus
++    if (obj != sn.board && strchr("wasd ", (int)k) && k) {
++        obj = sn.board;
++        lv_group_focus_obj(sn.board);
++    }
 +    if (obj == sn.board) {
-+        uint32_t k = key < 0x80 ? tolower(key) : key;
 +        if (k == LV_KEY_RIGHT || k == 'd')
 +            snTurn(0);
 +        else if (k == LV_KEY_DOWN || k == 's')
@@ -446,7 +451,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -8409,6 +8829,7 @@
+@@ -8414,6 +8839,7 @@
      createChessButton();
      createTicTacToeButton();
      createMinesweeperButton();
