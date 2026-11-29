@@ -67,7 +67,7 @@ A **Currency conversion** button below Calculator opens a list of conversion ent
 - **Edit** next to an entry (or tapping an empty one, or `+`) opens the edit page with the three fields, **Delete** (press twice: it asks "Sure?"), **Cancel** and **Save**.
 - Tapping an entry that is set up opens the convert page: type the amount and the result appears below it (`= 270.00 USD`); `<` goes back to the list.
 
-The on-screen keyboard only appears when a field is tapped, below the fields. On the T-Deck keyboard just type into the field with the cursor (digits and `.` with Alt); Enter moves From → To → Multiplier and then saves. The entries are saved on the device.
+The on-screen keyboard only appears when a field is tapped, below the fields. On the T-Deck keyboard just type into the field with the cursor; Enter moves From → To → Multiplier and then saves. In the Multiplier and Amount fields the keys with a digit printed on them type that digit, with or without Shift or Alt: `w e r s d f z x c` = 1–9, `m` = `.` and space = 0. The entries are saved on the device.
 
 ## Building
 
