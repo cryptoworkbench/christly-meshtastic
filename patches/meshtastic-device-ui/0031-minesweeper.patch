@@ -1,0 +1,609 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -392,6 +392,9 @@
+     void createTicTacToe(void);
+     static void ui_event_tictactoe(lv_event_t *e);
+     static void ui_event_tictactoe_2p(lv_event_t *e);
++    void createMinesweeperButton(void);
++    void createMinesweeper(void);
++    static void ui_event_minesweeper(lv_event_t *e);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+     void createModExp(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -7445,6 +7445,586 @@
+     showTtt(1);
+ }
+ 
++// "Minesweeper": open every cell without a mine; a number tells how many of the 8 cells around it hide
++// one; the mines are laid at the first cell you open, never on or next to it
++
++static const char *msFile = "/prefs/uimines.dat";
++static const char *msLevelNames[] = {"Easy", "Normal", "Hard"};
++static const uint8_t msLevelMines[] = {10, 14, 18};
++constexpr int msCols = 10, msRows = 8, msCells = msCols * msRows;
++
++static struct {
++    bool mine[msCells];
++    uint8_t cell[msCells]; // 0 closed, 1 open, 2 flagged; from the top left, row by row
++    uint8_t level;
++    uint8_t phase;      // 0 no mines yet, 1 playing, 2 won, 3 lost
++    int exploded;       // the mine that was opened, or -1
++    uint32_t seconds;   // playing time
++    uint32_t best[3];   // best time of each level, 0 none yet
++    bool flagMode;      // a tap flags instead of opens
++    int cursor;         // keyboard cursor cell
++    lv_obj_t *button;   // the app tile
++    lv_obj_t *panel, *board, *status, *flagButton, *newGame, *close, *newPage;
++    std::vector<lv_obj_t *> chain;
++    int32_t cellSize;
++} ms;
++
++// calls f for each cell around cell i
++template <typename F> static void msAround(int i, F f)
++{
++    int col = i % msCols, row = i / msCols;
++    for (int r = std::max(0, row - 1); r <= std::min(msRows - 1, row + 1); r++)
++        for (int c = std::max(0, col - 1); c <= std::min(msCols - 1, col + 1); c++)
++            if (r != row || c != col)
++                f(r * msCols + c);
++}
++
++static int msMinesAround(int i)
++{
++    int n = 0;
++    msAround(i, [&](int j) { n += ms.mine[j]; });
++    return n;
++}
++
++static int msFlags(void)
++{
++    return std::count(ms.cell, ms.cell + msCells, 2);
++}
++
++static void clearMs(void)
++{
++    memset(ms.mine, 0, sizeof(ms.mine));
++    memset(ms.cell, 0, sizeof(ms.cell));
++    ms.phase = 0;
++    ms.exploded = -1;
++    ms.seconds = 0;
++}
++
++// "<level> <phase> <seconds> <best easy> <best normal> <best hard>\n<80 cells>\n",
++// cells: . closed, * closed mine, f flagged, F flagged mine, o open, X the opened mine
++static void loadMs(void)
++{
++    clearMs();
++    ms.level = 0;
++    memset(ms.best, 0, sizeof(ms.best));
++    File file = fileSystem.open(msFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        String line = file.readStringUntil('\n');
++        file.close();
++        unsigned level, phase, seconds, b[3];
++        if (sscanf(head.c_str(), "%u %u %u %u %u %u", &level, &phase, &seconds, &b[0], &b[1], &b[2]) == 6) {
++            ms.level = std::min(level, 2u);
++            for (int i = 0; i < 3; i++)
++                ms.best[i] = b[i];
++            if (phase >= 1 && phase <= 3 && (int)line.length() >= msCells) {
++                ms.phase = phase;
++                ms.seconds = seconds;
++                for (int i = 0; i < msCells; i++) {
++                    char ch = line[i];
++                    ms.mine[i] = ch == '*' || ch == 'F' || ch == 'X';
++                    ms.cell[i] = ch == 'o' || ch == 'X' ? 1 : ch == 'f' || ch == 'F' ? 2 : 0;
++                    if (ch == 'X')
++                        ms.exploded = i;
++                }
++                if (std::count(ms.mine, ms.mine + msCells, true) != msLevelMines[ms.level])
++                    clearMs();
++            }
++        }
++    }
++    ms.cursor = msRows / 2 * msCols + msCols / 2;
++}
++
++static void saveMs(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(msFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", msFile);
++        return;
++    }
++    char buf[64 + msCells + 2];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u %u %u %u %u\n", (unsigned)ms.level, (unsigned)ms.phase,
++                             (unsigned)ms.seconds, (unsigned)ms.best[0], (unsigned)ms.best[1], (unsigned)ms.best[2]);
++    for (int i = 0; i < msCells; i++)
++        buf[len++] = ms.cell[i] == 1 ? (ms.mine[i] ? 'X' : 'o') : ms.cell[i] == 2 ? (ms.mine[i] ? 'F' : 'f') : (ms.mine[i] ? '*' : '.');
++    buf[len++] = '\n';
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void updateMsStatus(void)
++{
++    if (!ms.panel)
++        return;
++    char buf[64];
++    if (ms.phase == 2)
++        lv_snprintf(buf, sizeof(buf), _("You win!\n%u s\nBest %u s"), (unsigned)ms.seconds, (unsigned)ms.best[ms.level]);
++    else if (ms.phase == 3)
++        lv_snprintf(buf, sizeof(buf), _("Boom!\n%u s"), (unsigned)ms.seconds);
++    else
++        lv_snprintf(buf, sizeof(buf), _("%s\nMines %d\nTime %u"), _(msLevelNames[ms.level]),
++                    (int)msLevelMines[ms.level] - msFlags(), (unsigned)ms.seconds);
++    lv_label_set_text(ms.status, buf);
++    lv_label_set_text(lv_obj_get_child(ms.flagButton, 0), ms.flagMode ? _("Flag") : _("Dig"));
++    lv_obj_set_style_bg_color(ms.flagButton, lv_color_hex(ms.flagMode ? 0xffe05050 : 0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_invalidate(ms.board);
++}
++
++// opens a cell, and the cells around it as long as they have no mines around them
++static void msOpen(int i)
++{
++    std::vector<int> todo = {i};
++    while (!todo.empty()) {
++        int j = todo.back();
++        todo.pop_back();
++        if (ms.cell[j] != 0)
++            continue;
++        ms.cell[j] = 1;
++        if (ms.mine[j]) {
++            ms.exploded = j;
++            ms.phase = 3;
++            return;
++        }
++        if (!msMinesAround(j))
++            msAround(j, [&](int k) {
++                if (ms.cell[k] == 0)
++                    todo.push_back(k);
++            });
++    }
++}
++
++/**
++ * @brief opens a cell (the first one lays the mines); on an open number with as many flags around it,
++ *        opens the other cells around it
++ */
++static void msDig(int i)
++{
++    if (i < 0 || i >= msCells || ms.phase >= 2 || ms.cell[i] == 2)
++        return;
++    if (ms.phase == 0) {
++        std::vector<int> free;
++        for (int j = 0; j < msCells; j++) {
++            bool near = std::abs(j % msCols - i % msCols) <= 1 && std::abs(j / msCols - i / msCols) <= 1;
++            if (!near)
++                free.push_back(j);
++        }
++        for (int n = 0; n < msLevelMines[ms.level]; n++) {
++            int k = lv_rand(0, free.size() - 1);
++            ms.mine[free[k]] = true;
++            free.erase(free.begin() + k);
++        }
++        ms.phase = 1;
++        ms.seconds = 0;
++    }
++    if (ms.cell[i] == 1) {
++        int flags = 0;
++        msAround(i, [&](int j) { flags += ms.cell[j] == 2; });
++        if (!flags || flags != msMinesAround(i))
++            return;
++        msAround(i, [&](int j) {
++            if (ms.phase == 1)
++                msOpen(j);
++        });
++    } else {
++        msOpen(i);
++    }
++    if (ms.phase == 1) {
++        bool done = true;
++        for (int j = 0; j < msCells; j++)
++            done = done && (ms.mine[j] || ms.cell[j] == 1);
++        if (done) {
++            ms.phase = 2;
++            for (int j = 0; j < msCells; j++)
++                if (ms.mine[j])
++                    ms.cell[j] = 2;
++            if (!ms.best[ms.level] || ms.seconds < ms.best[ms.level])
++                ms.best[ms.level] = ms.seconds;
++        }
++    }
++    saveMs();
++    updateMsStatus();
++}
++
++static void msFlag(int i)
++{
++    if (i < 0 || i >= msCells || ms.phase >= 2 || ms.cell[i] == 1)
++        return;
++    ms.cell[i] = ms.cell[i] ? 0 : 2;
++    saveMs();
++    updateMsStatus();
++}
++
++// the playing time, while the game is open
++static void msTick(lv_timer_t *timer)
++{
++    if (!ms.panel || lv_obj_has_flag(ms.panel, LV_OBJ_FLAG_HIDDEN) || ms.phase != 1)
++        return;
++    ms.seconds = std::min(ms.seconds + 1, (uint32_t)99999);
++    updateMsStatus();
++}
++
++static void closeMs(void)
++{
++    saveMs();
++    lv_obj_add_flag(ms.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(ms.button);
++}
++
++static void newMsGame(int level)
++{
++    clearMs();
++    ms.level = level;
++    saveMs();
++    lv_obj_add_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(ms.board);
++    updateMsStatus();
++}
++
++/**
++ * @brief draws the field: closed cells raised, open ones flat with their number, the flags, and after
++ *        a loss the mines and the wrong flags; and the keyboard cursor
++ */
++static void msDrawBoard(lv_event_t *e)
++{
++    static const uint32_t numberColors[] = {0, 0xff1976d2, 0xff388e3c, 0xffd32f2f, 0xff283593,
++                                            0xff8d2b0b, 0xff00838f, 0xff202020, 0xff707070};
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(ms.board, &area);
++    int32_t sz = ms.cellSize;
++
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    lv_draw_label_dsc_t label;
++    lv_draw_label_dsc_init(&label);
++    label.font = &ui_font_montserrat_14;
++    label.align = LV_TEXT_ALIGN_CENTER;
++    label.text_local = 1;
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.width = 2;
++    line.round_start = 1;
++    line.round_end = 1;
++    bool showMines = ms.phase == 3;
++
++    for (int i = 0; i < msCells; i++) {
++        lv_area_t a = {area.x1 + i % msCols * sz, area.y1 + i / msCols * sz, area.x1 + (i % msCols + 1) * sz - 1,
++                       area.y1 + (i / msCols + 1) * sz - 1};
++        lv_area_t in = {a.x1 + 1, a.y1 + 1, a.x2 - 1, a.y2 - 1};
++        int32_t cx = (a.x1 + a.x2) / 2, cy = (a.y1 + a.y2) / 2;
++        bool open = ms.cell[i] == 1;
++        rect.radius = 3;
++        rect.border_width = open ? 0 : 1;
++        rect.border_color = lv_color_hex(0xff6b7785);
++        rect.bg_color = lv_color_hex(i == ms.exploded ? 0xffe05050 : open ? 0xffe8e4dc : 0xffa9b4c0);
++        lv_draw_rect(layer, &rect, &in);
++
++        if (open && !ms.mine[i]) {
++            int n = msMinesAround(i);
++            if (n) {
++                char buf[2] = {(char)('0' + n), 0};
++                label.text = buf;
++                label.color = lv_color_hex(numberColors[n]);
++                int32_t lh = lv_font_get_line_height(label.font);
++                lv_area_t t = {a.x1, cy - lh / 2, a.x2, cy - lh / 2 + lh - 1};
++                lv_draw_label(layer, &label, &t);
++            }
++        } else if (ms.mine[i] && (open || (showMines && ms.cell[i] == 0))) { // a mine: a ball with spikes
++            int32_t r = sz / 4;
++            line.color = lv_color_hex(0xff202020);
++            line.p1 = {(lv_value_precise_t)(cx - r - 2), (lv_value_precise_t)cy};
++            line.p2 = {(lv_value_precise_t)(cx + r + 2), (lv_value_precise_t)cy};
++            lv_draw_line(layer, &line);
++            line.p1 = {(lv_value_precise_t)cx, (lv_value_precise_t)(cy - r - 2)};
++            line.p2 = {(lv_value_precise_t)cx, (lv_value_precise_t)(cy + r + 2)};
++            lv_draw_line(layer, &line);
++            lv_draw_rect_dsc_t ball;
++            lv_draw_rect_dsc_init(&ball);
++            ball.radius = LV_RADIUS_CIRCLE;
++            ball.bg_color = lv_color_hex(0xff202020);
++            lv_area_t b = {cx - r, cy - r, cx + r, cy + r};
++            lv_draw_rect(layer, &ball, &b);
++        } else if (ms.cell[i] == 2) { // a flag: a pole with a red pennant
++            int32_t h = sz / 2, x = cx - sz / 8;
++            line.color = lv_color_hex(0xff202020);
++            line.p1 = {(lv_value_precise_t)x, (lv_value_precise_t)(cy - h / 2)};
++            line.p2 = {(lv_value_precise_t)x, (lv_value_precise_t)(cy + h / 2)};
++            lv_draw_line(layer, &line);
++            lv_draw_triangle_dsc_t flag;
++            lv_draw_triangle_dsc_init(&flag);
++            flag.color = lv_color_hex(0xffe02020);
++            flag.p[0] = {(lv_value_precise_t)(x + 1), (lv_value_precise_t)(cy - h / 2)};
++            flag.p[1] = {(lv_value_precise_t)(x + 1), (lv_value_precise_t)(cy + 1)};
++            flag.p[2] = {(lv_value_precise_t)(x + sz / 3), (lv_value_precise_t)(cy - h / 4)};
++            lv_draw_triangle(layer, &flag);
++            if (showMines && !ms.mine[i]) { // a wrong flag, crossed out
++                line.color = lv_color_hex(0xffe02020);
++                line.p1 = {(lv_value_precise_t)(a.x1 + 4), (lv_value_precise_t)(a.y1 + 4)};
++                line.p2 = {(lv_value_precise_t)(a.x2 - 4), (lv_value_precise_t)(a.y2 - 4)};
++                lv_draw_line(layer, &line);
++                line.p1 = {(lv_value_precise_t)(a.x2 - 4), (lv_value_precise_t)(a.y1 + 4)};
++                line.p2 = {(lv_value_precise_t)(a.x1 + 4), (lv_value_precise_t)(a.y2 - 4)};
++                lv_draw_line(layer, &line);
++            }
++        }
++
++        if (i == ms.cursor && lv_obj_has_state(ms.board, LV_STATE_FOCUS_KEY) && ms.phase < 2) {
++            lv_draw_rect_dsc_t cursor;
++            lv_draw_rect_dsc_init(&cursor);
++            cursor.bg_opa = LV_OPA_TRANSP;
++            cursor.radius = 3;
++            cursor.border_width = 2;
++            cursor.border_color = lv_color_hex(0xff216ad8);
++            lv_draw_rect(layer, &cursor, &a);
++        }
++    }
++}
++
++static void moveMsFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(ms.chain.begin(), ms.chain.end(), obj);
++    if (it == ms.chain.end())
++        return;
++    int32_t i = it - ms.chain.begin();
++    do
++        i += step;
++    while (i >= 0 && i < (int32_t)ms.chain.size() &&
++           (lv_obj_has_flag(ms.chain[i], LV_OBJ_FLAG_HIDDEN) || lv_obj_has_flag(lv_obj_get_parent(ms.chain[i]), LV_OBJ_FLAG_HIDDEN)));
++    if (i >= 0 && i < (int32_t)ms.chain.size())
++        lv_group_focus_obj(ms.chain[i]);
++}
++
++/**
++ * @brief keys: on the field the arrows move the cursor, Enter opens, F or Space flags (so does holding
++ *        Enter), Esc closes; on the buttons the arrows go along them, Esc goes back
++ */
++static void msKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (obj == ms.board) {
++        int col = ms.cursor % msCols, row = ms.cursor / msCols;
++        if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++            col = std::max(0, std::min(msCols - 1, col + (key == LV_KEY_RIGHT) - (key == LV_KEY_LEFT)));
++            row = std::max(0, std::min(msRows - 1, row + (key == LV_KEY_DOWN) - (key == LV_KEY_UP)));
++            ms.cursor = row * msCols + col;
++            lv_obj_invalidate(ms.board);
++        } else if (key == 'f' || key == 'F' || key == ' ') {
++            msFlag(ms.cursor);
++        } else if (key == LV_KEY_ESC) {
++            closeMs();
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        if (!lv_obj_has_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN))
++            lv_obj_add_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(ms.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveMsFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++// the cell under the finger (and the cursor moved there), or the cursor cell with the keyboard
++static int msEventCell(void)
++{
++    lv_indev_t *indev = lv_indev_active();
++    if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
++        lv_point_t pt;
++        lv_indev_get_point(indev, &pt);
++        lv_area_t a;
++        lv_obj_get_coords(ms.board, &a);
++        int col = (pt.x - a.x1) / ms.cellSize, row = (pt.y - a.y1) / ms.cellSize;
++        if (pt.x < a.x1 || pt.y < a.y1 || col >= msCols || row >= msRows)
++            return -1;
++        ms.cursor = row * msCols + col;
++    }
++    return ms.cursor;
++}
++
++static lv_obj_t *msButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
++                          uintptr_t data = 0)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
++    lv_obj_add_event_cb(btn, msKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return btn;
++}
++
++// the icon: a mine, a ball with four spikes and a shine, in a 36 x 36 design
++static bool msIconShape(float x, float y)
++{
++    float dx = x - 18, dy = y - 18, r = std::hypot(dx, dy);
++    if (std::hypot(x - 14.5f, y - 14.5f) < 2.3f)
++        return false;
++    if (r < 9.5f)
++        return true;
++    bool spike = std::fabs(dx) < 1.4f || std::fabs(dy) < 1.4f || std::fabs(dx - dy) < 1.9f || std::fabs(dx + dy) < 1.9f;
++    float len = std::fabs(dx) < 1.4f || std::fabs(dy) < 1.4f ? 15.5f : 13.5f;
++    return spike && r < len;
++}
++
++static const lv_image_dsc_t *msIcon(void)
++{
++    constexpr int size = appIconSize;
++    static uint8_t *data;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += msIconShape((x + (sx + 0.5f) / 4) * iconScale, (y + (sy + 0.5f) / 4) * iconScale);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++void TFTView_320x240::createMinesweeperButton(void)
++{
++    ms.button = createAppTile(msIcon(), _("Minesweeper"), ui_event_minesweeper);
++    loadMs();
++    lv_timer_create(msTick, 1000, NULL);
++}
++
++/**
++ * @brief minesweeper over the whole home panel: the field on the left, the status and the buttons on
++ *        the right; the new game page over it
++ */
++void TFTView_320x240::createMinesweeper(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    ms.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, sideMin = 58;
++    int32_t sz = ms.cellSize = std::min((h - 2 * gap) / msRows, (w - 3 * gap - sideMin) / msCols);
++    lv_obj_t *board = ms.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, (h - msRows * sz) / 2);
++    lv_obj_set_size(board, msCols * sz, msRows * sz);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(board, msDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    // a tap (or Enter) opens, or flags in flag mode; holding does the other
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            int i = msEventCell();
++            ms.flagMode ? msFlag(i) : msDig(i);
++        },
++        LV_EVENT_SHORT_CLICKED, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            int i = msEventCell();
++            ms.flagMode ? msDig(i) : msFlag(i);
++        },
++        LV_EVENT_LONG_PRESSED, NULL);
++    lv_obj_add_event_cb(board, msKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ms.board); }, LV_EVENT_FOCUSED, NULL);
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ms.board); }, LV_EVENT_DEFOCUSED, NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // right of the field: close, the status, dig or flag, and new game
++    int32_t x = gap + msCols * sz + gap, sw = w - x - gap, bh = 28;
++    ms.close = msButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeMs(); });
++    ms.status = lv_label_create(panel);
++    lv_obj_set_width(ms.status, sw);
++    lv_label_set_long_mode(ms.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(ms.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(ms.status, x, gap + bh + 6);
++    ms.flagButton = msButton(panel, "", x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) {
++        ms.flagMode = !ms.flagMode;
++        updateMsStatus();
++    });
++    ms.newGame = msButton(panel, _("New"), x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        lv_obj_remove_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(ms.newPage);
++        lv_group_focus_obj(lv_obj_get_child(ms.newPage, 1 + ms.level));
++    });
++
++    // new game: the level, or cancel
++    lv_obj_t *page = ms.newPage = lv_obj_create(panel);
++    add_style_panel_style(page);
++    lv_obj_set_size(page, w - 4 * gap, h - 4 * gap);
++    lv_obj_center(page);
++    lv_obj_set_style_pad_all(page, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(page, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(page, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_t *title = lv_label_create(page);
++    lv_label_set_text(title, _("New game"));
++    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
++    int32_t bw = w - 4 * gap - 4 - 2 * 12;
++    static const char *levelTexts[] = {"Easy (10 mines)", "Normal (14 mines)", "Hard (18 mines)"};
++    lv_obj_t *levels[3];
++    for (int i = 0; i < 3; i++)
++        levels[i] = msButton(page, _(levelTexts[i]), 12, 34 + i * (bh + 8), bw, bh,
++                             [](lv_event_t *e) { newMsGame((uintptr_t)lv_event_get_user_data(e)); }, i);
++    lv_obj_t *cancel = msButton(page, _("Cancel"), 12, 34 + 3 * (bh + 8) + 6, bw, bh, [](lv_event_t *e) {
++        lv_obj_add_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(ms.board);
++    });
++
++    // the focus order: field, buttons, the new game page
++    ms.chain = {board, ms.close, ms.flagButton, ms.newGame, levels[0], levels[1], levels[2], cancel};
++}
++
++void TFTView_320x240::ui_event_minesweeper(lv_event_t *e)
++{
++    if (!ms.panel)
++        THIS->createMinesweeper();
++    lv_obj_add_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(ms.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(ms.panel);
++    updateMsStatus();
++    lv_group_focus_obj(ms.board);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -7812,6 +8392,7 @@
+     createGpsLoggerButton();
+     createChessButton();
+     createTicTacToeButton();
++    createMinesweeperButton();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
