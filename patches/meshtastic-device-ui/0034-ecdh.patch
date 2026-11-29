@@ -12,7 +12,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -9058,6 +9058,643 @@
+@@ -9058,6 +9058,671 @@
      showC4(1);
  }
  
@@ -275,7 +275,8 @@
 +
 +/**
 + * @brief the number fields (a, b, p, the search and k): a tap opens the on-screen keyboard, the T-Deck
-+ *        letters with digits printed on them type those digits, up and down (the trackball) and Enter
++ *        letters with digits printed on them type those digits (Space 0, but in the search the space
++ *        between x and y), up and down (the trackball) and Enter
 + *        go to the next or previous control, Esc closes
 + */
 +static void ecFieldEvent(lv_event_t *e)
@@ -299,8 +300,8 @@
 +        }
 +        break;
 +    case LV_EVENT_READY:
-+        // Enter (or the on-screen keyboard's OK): from a search or k to the list, else the next field
-+        if (field == ec.search || field == ec.kField) {
++        // Enter (or the on-screen keyboard's OK): from p, a search or k to the list, else the next field
++        if (field == ec.field[2] || field == ec.search || field == ec.kField) {
 +            hideEcKeyboard();
 +            lv_group_focus_obj(ec.list);
 +        } else {
@@ -312,12 +313,32 @@
 +    }
 +}
 +
++// the letters a, b, p and k (no digits on them on the T-Deck): the focus to that field, from anywhere
++static bool ecJumpKey(uint32_t key)
++{
++    if (key >= 'A' && key <= 'Z')
++        key += 'a' - 'A';
++    lv_obj_t *target = key == 'a' ? ec.field[0] : key == 'b' ? ec.field[1] : key == 'p' ? ec.field[2] : key == 'k' ? ec.kField : nullptr;
++    if (!target)
++        return false;
++    lv_group_focus_obj(target);
++    lv_textarea_set_cursor_pos(target, LV_TEXTAREA_CURSOR_LAST);
++    if (!lv_obj_has_flag(ec.keyboard, LV_OBJ_FLAG_HIDDEN))
++        lv_keyboard_set_textarea(ec.keyboard, target);
++    return true;
++}
++
 +// the keys of a number field, before the field itself gets them
 +static void ecFieldKey(lv_event_t *e)
 +{
 +    lv_obj_t *field = lv_event_get_target_obj(e);
 +    uint32_t key = lv_event_get_key(e);
-+    char digit = currencyKeyDigit(key);
++    if (ecJumpKey(key)) {
++        lv_event_stop_processing(e);
++        return;
++    }
++    // Space types 0 in a number field, but in the search it goes between x and y
++    char digit = field == ec.search && key == ' ' ? 0 : currencyKeyDigit(key);
 +    if (key == LV_KEY_ESC)
 +        closeEc();
 +    else if (key == LV_KEY_UP || key == LV_KEY_DOWN)
@@ -391,8 +412,9 @@
 +}
 +
 +/**
-+ * @brief the list: up and down (the trackball) move the selector, left and right a page, a digit starts
-+ *        a search, Enter goes to k, Esc closes; a tap selects a point, a drag scrolls
++ * @brief the list: up and down (the trackball) move the selector (up from the first point goes to p),
++ *        left and right a page, a digit starts a search, a, b, p and k go to that field, Enter goes to k,
++ *        Esc closes; a tap selects a point, a drag scrolls
 + */
 +static void ecListEvent(lv_event_t *e)
 +{
@@ -403,7 +425,11 @@
 +        char digit = currencyKeyDigit(key);
 +        if (key >= '0' && key <= '9')
 +            digit = key;
-+        if (key == LV_KEY_UP || key == LV_KEY_DOWN)
++        if (ecJumpKey(key))
++            ;
++        else if (key == LV_KEY_UP && ec.cursor == 0)
++            lv_group_focus_obj(ec.field[2]); // above the first point: p
++        else if (key == LV_KEY_UP || key == LV_KEY_DOWN)
 +            ecSelect(ec.cursor + (key == LV_KEY_DOWN ? 1 : -1));
 +        else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)
 +            ecSelect(ec.cursor + (key == LV_KEY_RIGHT ? rows : -rows));
@@ -632,6 +658,8 @@
 +    copyKeyboardStyle(ec.keyboard);
 +    lv_obj_add_flag(ec.keyboard, LV_OBJ_FLAG_HIDDEN);
 +    lv_obj_add_event_cb(ec.keyboard, [](lv_event_t *e) { hideEcKeyboard(); }, LV_EVENT_CANCEL, NULL);
++    // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
++    lv_group_remove_obj(ec.keyboard);
 +
 +    ec.chain = {ec.field[0], ec.field[1], ec.field[2], ec.list, ec.search, ec.kField, ec.close};
 +
@@ -656,7 +684,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -9428,6 +10065,7 @@
+@@ -9428,6 +10093,7 @@
      createMinesweeperButton();
      createSnakeButton();
      createConnect4Button();
