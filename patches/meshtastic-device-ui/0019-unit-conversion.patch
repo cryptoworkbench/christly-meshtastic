@@ -12,7 +12,7 @@
      static void ui_event_screen_lock_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -2351,6 +2351,305 @@
+@@ -2351,6 +2351,336 @@
      showCurrencyList(0);
  }
  
@@ -64,10 +64,11 @@
 +    double (*toRight)(double);
 +    double (*toLeft)(double);
 +} unitPairs[] = {
-+    {"mi - km", "mi", "km", [](double v) { return v * 1.609344; }, [](double v) { return v / 1.609344; }},
-+    {"\xc2\xb0" "F - \xc2\xb0" "C", "\xc2\xb0" "F", "\xc2\xb0" "C", [](double v) { return (v - 32) * 5 / 9; },
++    {"mi-km", "mi", "km", [](double v) { return v * 1.609344; }, [](double v) { return v / 1.609344; }},
++    {"\xc2\xb0" "F-\xc2\xb0" "C", "\xc2\xb0" "F", "\xc2\xb0" "C", [](double v) { return (v - 32) * 5 / 9; },
 +     [](double v) { return v * 9 / 5 + 32; }},
-+    {"cm - in", "cm", "in", [](double v) { return v / 2.54; }, [](double v) { return v * 2.54; }},
++    {"cm-in", "cm", "in", [](double v) { return v / 2.54; }, [](double v) { return v * 2.54; }},
++    {"kcal-J", "kcal", "J", [](double v) { return v * 4184; }, [](double v) { return v / 4184; }},
 +};
 +constexpr uint32_t unitPairCount = sizeof(unitPairs) / sizeof(unitPairs[0]);
 +static const char *unitNumberChars = "0123456789.-";
@@ -80,8 +81,15 @@
 +    lv_obj_t *unit[2];
 +    lv_obj_t *keyboard;
 +    uint32_t pair;
++    bool swapped;  // the right unit of the pair is in the left field
 +    bool updating; // a field is being set from the other one
 +} units;
++
++static void updateUnitLabels(void)
++{
++    lv_label_set_text(units.unit[0], units.swapped ? unitPairs[units.pair].right : unitPairs[units.pair].left);
++    lv_label_set_text(units.unit[1], units.swapped ? unitPairs[units.pair].left : unitPairs[units.pair].right);
++}
 +
 +static void hideUnitsKeyboard(void)
 +{
@@ -99,9 +107,9 @@
 +static void selectUnitPair(uint32_t pair)
 +{
 +    units.pair = pair;
++    units.swapped = false;
 +    lv_buttonmatrix_set_button_ctrl(units.pairs, pair, LV_BUTTONMATRIX_CTRL_CHECKED);
-+    lv_label_set_text(units.unit[0], unitPairs[pair].left);
-+    lv_label_set_text(units.unit[1], unitPairs[pair].right);
++    updateUnitLabels();
 +    units.updating = true;
 +    lv_textarea_set_text(units.field[0], "");
 +    lv_textarea_set_text(units.field[1], "");
@@ -117,7 +125,8 @@
 +    char buf[32] = ""; // empty, or only "-" / ".": the other field is emptied
 +    if (strspn(text, "-.") != strlen(text)) {
 +        double value = atof(text);
-+        double result = from == 0 ? unitPairs[units.pair].toRight(value) : unitPairs[units.pair].toLeft(value);
++        bool toRight = (from == 0) != units.swapped; // from the pair's left unit to its right one
++        double result = toRight ? unitPairs[units.pair].toRight(value) : unitPairs[units.pair].toLeft(value);
 +        snprintf(buf, sizeof(buf), "%.3f", result);
 +        char *end = buf + strlen(buf) - 1;
 +        while (*end == '0')
@@ -193,8 +202,9 @@
 +}
 +
 +/**
-+ * @brief unit conversion over the whole home panel (like the calculator): the unit pair, a field for
-+ *        each unit (editing either one converts into the other) and an on-screen keyboard below
++ * @brief unit conversion over the whole home panel (like the calculator): the unit pair and close, a
++ *        field for each unit (editing either one converts into the other), a swap button below them
++ *        and an on-screen keyboard below that
 + */
 +void TFTView_320x240::createUnits(void)
 +{
@@ -213,10 +223,7 @@
 +    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
 +    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
 +
-+    constexpr int32_t gap = 6, rowH = 30, row2 = gap + rowH + 8, row3 = row2 + rowH + 10;
-+    lv_obj_t *title = lv_label_create(panel);
-+    lv_label_set_text(title, _("Unit conversion"));
-+    lv_obj_set_pos(title, gap, gap + 7);
++    constexpr int32_t gap = 6, rowH = 30, row2 = gap + rowH + 8, row3 = row2 + rowH + 8, swapW = 64, swapH = 36;
 +    lv_obj_t *close = lv_btn_create(panel);
 +    lv_obj_set_pos(close, w - gap - 40, gap);
 +    lv_obj_set_size(close, 40, rowH);
@@ -238,8 +245,8 @@
 +    lv_buttonmatrix_set_map(pairs, pairMap);
 +    lv_buttonmatrix_set_button_ctrl_all(pairs, (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_CLICK_TRIG));
 +    lv_buttonmatrix_set_one_checked(pairs, true);
-+    lv_obj_set_pos(pairs, gap, row2);
-+    lv_obj_set_size(pairs, w - 2 * gap, rowH);
++    lv_obj_set_pos(pairs, gap, gap);
++    lv_obj_set_size(pairs, w - 3 * gap - 40, rowH);
 +    lv_obj_set_style_pad_all(pairs, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
 +    lv_obj_set_style_pad_gap(pairs, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
 +    lv_obj_set_style_radius(pairs, 13, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -257,8 +264,8 @@
 +    lv_obj_set_style_text_color(pairs, lv_color_hex(0xff000000), LV_PART_ITEMS | LV_STATE_CHECKED);
 +    lv_obj_add_event_cb(pairs, ui_event_units, LV_EVENT_VALUE_CHANGED, (void *)2);
 +
-+    // [left] unit = [right] unit
-+    constexpr int32_t unitW = 30, equalsW = 14;
++    // [field] unit = [field] unit
++    constexpr int32_t unitW = 36, equalsW = 14;
 +    int32_t fieldW = (w - 2 * gap - 2 * unitW - equalsW) / 2;
 +    for (int i = 0; i < 2; i++) {
 +        int32_t x = gap + i * (fieldW + unitW + equalsW);
@@ -266,21 +273,31 @@
 +        lv_textarea_set_one_line(field, true);
 +        lv_textarea_set_max_length(field, 12);
 +        lv_textarea_set_accepted_chars(field, unitNumberChars);
-+        lv_obj_set_pos(field, x, row3);
++        lv_obj_set_pos(field, x, row2);
 +        lv_obj_set_size(field, fieldW, rowH);
 +        lv_obj_set_style_pad_ver(field, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
 +        lv_obj_set_style_pad_hor(field, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
 +        lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
 +        lv_obj_add_event_cb(field, unitsFieldEvent, LV_EVENT_ALL, NULL);
 +        units.unit[i] = lv_label_create(panel);
-+        lv_obj_set_pos(units.unit[i], x + fieldW + 4, row3 + 7);
++        lv_obj_set_pos(units.unit[i], x + fieldW + 4, row2 + 7);
 +    }
 +    lv_obj_t *equals = lv_label_create(panel);
 +    lv_label_set_text(equals, "=");
-+    lv_obj_set_pos(equals, gap + fieldW + unitW + 2, row3 + 7);
++    lv_obj_set_pos(equals, gap + fieldW + unitW + 2, row2 + 7);
++
++    // swap, centered below the fields, with the exchange arrows of the currency conversion icon
++    lv_obj_t *swap = lv_btn_create(panel);
++    lv_obj_set_pos(swap, (w - swapW) / 2, row3);
++    lv_obj_set_size(swap, swapW, swapH);
++    lv_obj_set_style_bg_color(swap, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_image_src(swap, currencyIcon(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(swap, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(swap, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(swap, ui_event_units, LV_EVENT_CLICKED, (void *)3);
 +
 +    units.keyboard = lv_keyboard_create(panel);
-+    lv_obj_set_size(units.keyboard, LV_PCT(100), h - row3 - rowH - 6);
++    lv_obj_set_size(units.keyboard, LV_PCT(100), h - row3 - swapH - 4);
 +    lv_obj_align(units.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
 +    lv_keyboard_set_popovers(units.keyboard, false);
 +    copyKeyboardStyle(units.keyboard);
@@ -292,7 +309,8 @@
 +}
 +
 +/**
-+ * @brief unit conversion events: the home entry (user data 0), close (1) and the pair selector (2)
++ * @brief unit conversion events: the home entry (user data 0), close (1), the pair selector (2) and
++ *        swap (3), which exchanges the units of the two fields along with their values
 + */
 +void TFTView_320x240::ui_event_units(lv_event_t *e)
 +{
@@ -309,7 +327,20 @@
 +        break;
 +    case 2:
 +        selectUnitPair(lv_buttonmatrix_get_selected_button(units.pairs));
++        lv_group_focus_obj(units.field[0]); // type right away
 +        break;
++    case 3: {
++        char left[16];
++        lv_snprintf(left, sizeof(left), "%s", lv_textarea_get_text(units.field[0]));
++        units.swapped = !units.swapped;
++        updateUnitLabels();
++        units.updating = true;
++        lv_textarea_set_text(units.field[0], lv_textarea_get_text(units.field[1]));
++        lv_textarea_set_text(units.field[1], left);
++        units.updating = false;
++        lv_group_focus_obj(units.field[0]);
++        break;
++    }
 +    default:
 +        break;
 +    }
@@ -318,7 +349,7 @@
  static void createTimeoutSwitch(void);
  
  /**
-@@ -2367,6 +2666,7 @@
+@@ -2367,6 +2697,7 @@
      createLovedOnesButton();
      createCalculatorButton();
      createCurrencyButton();
@@ -326,7 +357,7 @@
      createPinKeypads();
      createControlRowSetting();
      createTimeoutSwitch();
-@@ -3695,6 +3995,7 @@
+@@ -3695,6 +4026,7 @@
      Themes::recolorButton(lovedOnes.button, true);
      Themes::recolorButton(calculator.button, true);
      Themes::recolorButton(currency.button, true);
