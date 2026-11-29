@@ -1,0 +1,80 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -2395,15 +2395,15 @@
+ 
+ // unit pairs, converted both ways
+ static const struct {
+-    const char *name, *left, *right;
++    const char *left, *right;
+     double (*toRight)(double);
+     double (*toLeft)(double);
+ } unitPairs[] = {
+-    {"mi-km", "mi", "km", [](double v) { return v * 1.609344; }, [](double v) { return v / 1.609344; }},
+-    {"\xc2\xb0" "F-\xc2\xb0" "C", "\xc2\xb0" "F", "\xc2\xb0" "C", [](double v) { return (v - 32) * 5 / 9; },
++    {"mi", "km", [](double v) { return v * 1.609344; }, [](double v) { return v / 1.609344; }},
++    {"\xc2\xb0" "F", "\xc2\xb0" "C", [](double v) { return (v - 32) * 5 / 9; },
+      [](double v) { return v * 9 / 5 + 32; }},
+-    {"cm-in", "cm", "in", [](double v) { return v / 2.54; }, [](double v) { return v * 2.54; }},
+-    {"kcal-J", "kcal", "J", [](double v) { return v * 4184; }, [](double v) { return v / 4184; }},
++    {"cm", "in", [](double v) { return v / 2.54; }, [](double v) { return v * 2.54; }},
++    {"kcal", "kJ", [](double v) { return v * 4.184; }, [](double v) { return v / 4.184; }},
+ };
+ constexpr uint32_t unitPairCount = sizeof(unitPairs) / sizeof(unitPairs[0]);
+ static const char *unitNumberChars = "0123456789.-";
+@@ -2460,6 +2460,23 @@
+     file.close();
+ }
+ 
++// the pair selector names follow the order of each pair, e.g. "km-mi" once swapped
++static void updateUnitPairNames(void)
++{
++    static char names[unitPairCount][16];
++    static const char *map[unitPairCount + 1];
++    for (uint32_t i = 0; i < unitPairCount; i++) {
++        lv_snprintf(names[i], sizeof(names[i]), "%s-%s", unitSwapped[i] ? unitPairs[i].right : unitPairs[i].left,
++                    unitSwapped[i] ? unitPairs[i].left : unitPairs[i].right);
++        map[i] = names[i];
++    }
++    map[unitPairCount] = "";
++    lv_buttonmatrix_set_map(units.pairs, map); // resets the button controls
++    lv_buttonmatrix_set_button_ctrl_all(units.pairs,
++                                        (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_CLICK_TRIG));
++    lv_buttonmatrix_set_button_ctrl(units.pairs, units.pair, LV_BUTTONMATRIX_CTRL_CHECKED);
++}
++
+ static void updateUnitLabels(void)
+ {
+     lv_label_set_text(units.unit[0], units.swapped ? unitPairs[units.pair].right : unitPairs[units.pair].left);
+@@ -2483,7 +2500,7 @@
+ {
+     units.pair = pair;
+     units.swapped = unitSwapped[pair];
+-    lv_buttonmatrix_set_button_ctrl(units.pairs, pair, LV_BUTTONMATRIX_CTRL_CHECKED);
++    updateUnitPairNames();
+     updateUnitLabels();
+     units.updating = true;
+     lv_textarea_set_text(units.field[0], "");
+@@ -2611,14 +2628,8 @@
+     lv_obj_center(closeLabel);
+     lv_obj_add_event_cb(close, ui_event_units, LV_EVENT_CLICKED, (void *)1);
+ 
+-    // unit pair selector, styled like the lock settings switches
+-    static const char *pairMap[unitPairCount + 1];
+-    for (uint32_t i = 0; i < unitPairCount; i++)
+-        pairMap[i] = unitPairs[i].name;
+-    pairMap[unitPairCount] = "";
++    // unit pair selector (its names are set by selectUnitPair), styled like the lock settings switches
+     lv_obj_t *pairs = units.pairs = lv_buttonmatrix_create(panel);
+-    lv_buttonmatrix_set_map(pairs, pairMap);
+-    lv_buttonmatrix_set_button_ctrl_all(pairs, (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_CLICK_TRIG));
+     lv_buttonmatrix_set_one_checked(pairs, true);
+     lv_obj_set_pos(pairs, gap, gap);
+     lv_obj_set_size(pairs, w - 3 * gap - 40, rowH);
+@@ -2710,6 +2721,7 @@
+         lv_snprintf(left, sizeof(left), "%s", lv_textarea_get_text(units.field[0]));
+         units.swapped = unitSwapped[units.pair] = !units.swapped;
+         saveUnitSettings();
++        updateUnitPairNames();
+         updateUnitLabels();
+         units.updating = true;
+         lv_textarea_set_text(units.field[0], lv_textarea_get_text(units.field[1]));
