@@ -1,0 +1,128 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -408,6 +408,7 @@
+     void createDhButton(void);
+     void createDh(void);
+     static void ui_event_dh(lv_event_t *e);
++    void createHomeTabs(void);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+     void createModExp(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1105,11 +1105,30 @@
+  *        row's button color (so it follows the theme) and the name in small below it, which is
+  *        returned in label if given
+  */
++// the home panel's two tabs, chosen with a tab bar at its top: the apps (the app tiles, in a container
++// beside the home container) and the home rows; the first tile, and which tab is shown
++static lv_obj_t *appsContainer = nullptr;
++static lv_obj_t *firstAppTile = nullptr;
++static lv_obj_t *homeTab[2] = {}; // the tab bar's buttons: apps, home
++static bool appsTabShown = true;
++constexpr int32_t homeTabBarH = 30;
++
+ static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_event_cb_t cb, lv_obj_t **label = nullptr)
+ {
+     static lv_obj_t *grid = nullptr;
+     if (!grid) {
+-        grid = lv_obj_create(objects.home_container);
++        // scrolls like the home container, with its look
++        appsContainer = lv_obj_create(objects.home_panel);
++        lv_obj_set_pos(appsContainer, 0, 0);
++        lv_obj_set_size(appsContainer, LV_PCT(98), LV_PCT(100));
++        lv_obj_remove_flag(appsContainer, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICK_FOCUSABLE | LV_OBJ_FLAG_SCROLL_ELASTIC |
++                                                          LV_OBJ_FLAG_SCROLL_MOMENTUM));
++        lv_obj_set_scroll_dir(appsContainer, LV_DIR_VER);
++        lv_obj_set_scrollbar_mode(appsContainer, LV_SCROLLBAR_MODE_OFF);
++        add_style_home_container_style(appsContainer);
++        lv_obj_set_style_pad_top(appsContainer, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_add_flag(appsContainer, LV_OBJ_FLAG_HIDDEN);
++        grid = lv_obj_create(appsContainer);
+         lv_obj_remove_style_all(grid);
+         lv_obj_set_size(grid, LV_PCT(100), LV_SIZE_CONTENT);
+         lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
+@@ -1126,6 +1145,8 @@
+     lv_obj_remove_flag(cell, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+ 
+     lv_obj_t *btn = lv_btn_create(cell);
++    if (!firstAppTile)
++        firstAppTile = btn;
+     lv_obj_set_size(btn, appTileSize, appTileSize);
+     lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+     add_style_main_button_style(btn);
+@@ -10418,6 +10439,57 @@
+     return &dsc;
+ }
+ 
++// shows one of the home panel's tabs; an app open over the panel stays with the apps tab
++static void showHomeTab(bool apps)
++{
++    appsTabShown = apps;
++    lv_obj_set_flag(appsContainer, LV_OBJ_FLAG_HIDDEN, !apps);
++    lv_obj_set_flag(objects.home_container, LV_OBJ_FLAG_HIDDEN, apps);
++    if (!apps) {
++        lv_obj_t *home = objects.home_panel;
++        for (uint32_t i = 0; i < lv_obj_get_child_count(home); i++) {
++            lv_obj_t *child = lv_obj_get_child(home, i);
++            if (child != objects.home_container && child != appsContainer && child != homeTab[0] && child != homeTab[1])
++                lv_obj_add_flag(child, LV_OBJ_FLAG_HIDDEN);
++        }
++    }
++    for (int i = 0; i < 2; i++)
++        lv_obj_set_style_bg_color(homeTab[i], lv_color_hex(apps == (i == 0) ? 0xff216ad8 : 0xff8a8a8a),
++                                  LV_PART_MAIN | LV_STATE_DEFAULT);
++}
++
++/**
++ * @brief the tab bar at the top of the home panel: "Apps" and "Home", each half of it wide (big
++ *        enough for a finger); the containers of the two tabs move down below it
++ */
++void TFTView_320x240::createHomeTabs(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t w = lv_obj_get_content_width(home), h = lv_obj_get_content_height(home);
++    static const char *names[] = {"Apps", "Home"};
++    for (int i = 0; i < 2; i++) {
++        lv_obj_t *btn = homeTab[i] = lv_btn_create(home);
++        lv_obj_set_pos(btn, i * (w / 2 + 2), 0);
++        lv_obj_set_size(btn, w / 2 - 2, homeTabBarH);
++        lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(btn, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_t *label = lv_label_create(btn);
++        lv_label_set_text(label, _(names[i]));
++        lv_obj_center(label);
++        lv_obj_add_event_cb(
++            btn, [](lv_event_t *e) { showHomeTab(lv_event_get_target_obj(e) == homeTab[0]); }, LV_EVENT_CLICKED, NULL);
++    }
++    for (lv_obj_t *container : {objects.home_container, appsContainer}) {
++        lv_obj_set_y(container, homeTabBarH + 4);
++        lv_obj_set_height(container, h - homeTabBarH - 4);
++    }
++    showHomeTab(true);
++}
++
+ void TFTView_320x240::createDhButton(void)
+ {
+     dh.button = createAppTile(dhIcon(), _("DH"), ui_event_dh);
+@@ -10919,6 +10991,7 @@
+     createDhButton();
+     // the home tab's frame is gone (see apply_style_home_container_style), its shadow too
+     lv_obj_set_style_shadow_width(objects.home_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    createHomeTabs();
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
+@@ -18631,7 +18704,7 @@
+ void TFTView_320x240::setGroupFocus(lv_obj_t *panel)
+ {
+     if (panel == objects.home_panel) {
+-        lv_group_focus_obj(objects.home_mail_button);
++        lv_group_focus_obj(appsTabShown ? firstAppTile : objects.home_mail_button);
+     } else if (panel == objects.nodes_panel) {
+         lv_group_focus_obj(objects.node_button);
+     } else if (panel == objects.groups_panel) {
