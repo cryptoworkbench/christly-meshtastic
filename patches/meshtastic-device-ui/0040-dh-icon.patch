@@ -1,0 +1,36 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -10397,15 +10397,26 @@
+     }
+ }
+ 
+-// the icon: a key, in a 36 x 36 design
++// the icon: "DH" in bold, Diffie-Hellman's mark in the Finite Groups tool's menu, in a 36 x 36 design
+ static bool dhIconShape(float x, float y)
+ {
+-    float r = std::hypot(x - 11, y - 18);
+-    if (r < 7.5f)
+-        return r > 3.2f; // the bow, with its hole
+-    if (x >= 17 && x < 33 && y >= 16.2f && y < 19.8f)
+-        return true; // the shaft
+-    return y >= 19.8f && y < 25 && ((x >= 24 && x < 26.8f) || (x >= 29.5f && x < 32.3f)); // the bit
++    constexpr float top = 10.5f, bottom = 25.5f, mid = (top + bottom) / 2, stem = 3.6f;
++    if (y < top || y >= bottom)
++        return false;
++    // D: a stem and a bowl, round on the right
++    constexpr float dLeft = 3.5f, dRound = 8.5f, outer = (bottom - top) / 2;
++    if (x >= dLeft && x < dLeft + stem)
++        return true;
++    if (x >= dLeft + stem && x < dRound + outer) {
++        float dx = std::max(0.0f, x - dRound), dy = y - mid;
++        float r = std::sqrt(dx * dx + dy * dy);
++        return r < outer && (r >= outer - stem || (x < dRound && (y < top + stem || y >= bottom - stem)));
++    }
++    // H: two stems and the bar between them
++    constexpr float hLeft = 20.0f, hRight = 32.5f;
++    if ((x >= hLeft && x < hLeft + stem) || (x >= hRight - stem && x < hRight))
++        return true;
++    return x >= hLeft && x < hRight && y >= mid - stem / 2 && y < mid + stem / 2;
+ }
+ 
+ static const lv_image_dsc_t *dhIcon(void)
