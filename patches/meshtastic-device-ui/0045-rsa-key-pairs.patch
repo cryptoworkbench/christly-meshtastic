@@ -1,0 +1,444 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -10789,20 +10789,25 @@
+     lv_group_focus_obj(dh.list);
+ }
+ 
+-// "RSA": a key pair from two primes p and q and an exponent e: n = pq, d = e^-1 mod φ(n), the public key
+-// (e, n) and the private key (d, n), and a message m encrypted with one and decrypted with the other;
+-// p and q below 65536, so that n and the products mod n fit 64 bits
++// "RSA": the key pairs for two primes p and q: n = pq, and for each exponent e coprime to φ(n) its
++// inverse d = e^-1 mod φ(n), the public key (e, n) and the private key (d, n); a list of such (e, d)
++// pairs to choose from, and a message m encrypted with the chosen pair and decrypted again; p and q
++// below 65536, so that n and the products mod n fit 64 bits
+ 
+ constexpr uint32_t rsaMaxPrime = 65535;
++constexpr int rsaMaxPairs = 32;
+ static const char *rsaFile = "/prefs/uirsa.dat";
+ 
+ static struct {
+     lv_obj_t *button; // the app tile
+-    lv_obj_t *panel, *field[4], *status, *publicKey, *privateKey, *cipher, *decrypted, *random, *close, *keyboard;
+-    std::vector<lv_obj_t *> chain; // the focus order
++    lv_obj_t *panel, *field[3], *status, *caption, *pairList, *pairItem[rsaMaxPairs], *cipher, *decrypted, *random, *close,
++        *keyboard;
++    uint64_t n, e[rsaMaxPairs], d[rsaMaxPairs]; // the pairs listed
++    int pairs, chosen;                          // how many, and the chosen one (-1: none)
++    std::vector<lv_obj_t *> chain;              // the focus order
+ } rsa;
+ 
+-enum { eRsaP, eRsaQ, eRsaE, eRsaM };
++enum { eRsaP, eRsaQ, eRsaM };
+ 
+ // the inverse of e mod m, or 0 when there is none
+ static uint64_t rsaInverse(uint64_t e, uint64_t m)
+@@ -10828,69 +10833,104 @@
+     return a;
+ }
+ 
++// the chosen pair's e, or 0 when there is none
++static uint64_t rsaChosenE(void)
++{
++    return rsa.chosen >= 0 ? rsa.e[rsa.chosen] : 0;
++}
++
++// the chosen pair marked, and m encrypted with it (c = m^e mod n) and decrypted again (c^d mod n, which
++// is m when all is well)
++static void updateRsaMessage(void)
++{
++    for (int i = 0; i < rsa.pairs; i++)
++        lv_obj_set_state(rsa.pairItem[i], LV_STATE_CHECKED, i == rsa.chosen);
++    const char *text = lv_textarea_get_text(rsa.field[eRsaM]);
++    if (rsa.chosen < 0 || !*text) {
++        lv_label_set_text(rsa.cipher, "");
++        lv_label_set_text(rsa.decrypted, "");
++        return;
++    }
++    uint64_t m = strtoull(text, nullptr, 10);
++    if (m >= rsa.n) {
++        lv_label_set_text(rsa.cipher, _("m must be below n"));
++        lv_label_set_text(rsa.decrypted, "");
++        return;
++    }
++    char buf[40];
++    uint64_t c = powerMod(m, rsa.e[rsa.chosen], rsa.n), back = powerMod(c, rsa.d[rsa.chosen], rsa.n);
++    lv_snprintf(buf, sizeof(buf), "c = m^e = %lu", (unsigned long)c);
++    lv_label_set_text(rsa.cipher, buf);
++    lv_snprintf(buf, sizeof(buf), "c^d = %lu", (unsigned long)back);
++    lv_label_set_text(rsa.decrypted, buf);
++}
++
+ /**
+- * @brief the keys for the fields, or why there are none; and m encrypted (c = m^e mod n) and decrypted
+- *        again (c^d mod n, which is m when all is well)
++ * @brief n and φ(n) for p and q, or why there are none; and the (e, d) pairs that go with them: 65537
++ *        first when it fits, then the smallest e (odd, as φ(n) is even); the pair with e = wanted is
++ *        chosen when it is there, else the first
+  */
+-static void updateRsa(void)
++static void updateRsa(uint64_t wanted)
+ {
+-    const char *text[4];
+-    for (int i = 0; i < 4; i++)
+-        text[i] = lv_textarea_get_text(rsa.field[i]);
+-    uint64_t p = strtoull(text[eRsaP], nullptr, 10), q = strtoull(text[eRsaQ], nullptr, 10), e = strtoull(text[eRsaE], nullptr, 10);
+-    uint64_t n = p * q, phi = (p - 1) * (q - 1), d = 0;
++    const char *textP = lv_textarea_get_text(rsa.field[eRsaP]), *textQ = lv_textarea_get_text(rsa.field[eRsaQ]);
++    uint64_t p = strtoull(textP, nullptr, 10), q = strtoull(textQ, nullptr, 10);
++    uint64_t phi = (p - 1) * (q - 1);
++    rsa.n = p * q;
+     char buf[64];
+     const char *problem = nullptr;
+-    if (!*text[eRsaP] || !*text[eRsaQ])
++    if (!*textP || !*textQ)
+         problem = _("two primes p and q");
+     else if (p > rsaMaxPrime || q > rsaMaxPrime || !ecIsPrime(p) || !ecIsPrime(q))
+         problem = _("p and q: primes below 65536");
+     else if (p == q)
+         problem = _("p and q must differ");
+-    if (!problem) {
+-        if (*text[eRsaE] && (e < 2 || e >= phi || rsaGcd(e, phi) != 1)) {
+-            lv_snprintf(buf, sizeof(buf), _("e: from 2 to φ(n), coprime to %lu"), (unsigned long)phi);
+-            problem = buf;
+-        } else {
+-            lv_snprintf(buf, sizeof(buf), "n = %lu, φ(n) = %lu", (unsigned long)n, (unsigned long)phi);
+-            if (*text[eRsaE])
+-                d = rsaInverse(e, phi);
+-        }
+-    }
++    else
++        lv_snprintf(buf, sizeof(buf), "n = %lu, φ(n) = %lu", (unsigned long)rsa.n, (unsigned long)phi);
+     lv_label_set_text(rsa.status, problem ? problem : buf);
+     // a problem with what was typed in red, else in the panel's text color
+-    if (problem && *text[eRsaP] && *text[eRsaQ])
++    if (problem && *textP && *textQ)
+         lv_obj_set_style_text_color(rsa.status, lv_color_hex(0xffff7070), LV_PART_MAIN | LV_STATE_DEFAULT);
+     else
+         lv_obj_remove_local_style_prop(rsa.status, LV_STYLE_TEXT_COLOR, LV_PART_MAIN | LV_STATE_DEFAULT);
+ 
+-    if (!d) {
+-        lv_label_set_text(rsa.publicKey, "");
+-        lv_label_set_text(rsa.privateKey, "");
+-        lv_label_set_text(rsa.cipher, "");
+-        lv_label_set_text(rsa.decrypted, "");
+-        return;
+-    }
+-    lv_snprintf(buf, sizeof(buf), "(%lu, %lu)", (unsigned long)e, (unsigned long)n);
+-    lv_label_set_text(rsa.publicKey, buf);
+-    lv_snprintf(buf, sizeof(buf), "(%lu, %lu)", (unsigned long)d, (unsigned long)n);
+-    lv_label_set_text(rsa.privateKey, buf);
+-    if (!*text[eRsaM]) {
+-        lv_label_set_text(rsa.cipher, "");
+-        lv_label_set_text(rsa.decrypted, "");
+-        return;
+-    }
+-    uint64_t m = strtoull(text[eRsaM], nullptr, 10);
+-    if (m >= n) {
+-        lv_label_set_text(rsa.cipher, _("m must be below n"));
+-        lv_label_set_text(rsa.decrypted, "");
+-        return;
+-    }
+-    uint64_t c = powerMod(m, e, n), back = powerMod(c, d, n);
+-    lv_snprintf(buf, sizeof(buf), "c = m^e = %lu", (unsigned long)c);
+-    lv_label_set_text(rsa.cipher, buf);
+-    lv_snprintf(buf, sizeof(buf), "c^d = %lu", (unsigned long)back);
+-    lv_label_set_text(rsa.decrypted, buf);
++    rsa.pairs = 0;
++    if (!problem) {
++        auto add = [phi](uint64_t e) {
++            rsa.e[rsa.pairs] = e;
++            rsa.d[rsa.pairs] = rsaInverse(e, phi);
++            rsa.pairs++;
++        };
++        if (65537 < phi && rsaGcd(65537, phi) == 1)
++            add(65537);
++        for (uint64_t e = 3; e < phi && rsa.pairs < rsaMaxPairs; e += 2)
++            if (e != 65537 && rsaGcd(e, phi) == 1)
++                add(e);
++    }
++    rsa.chosen = rsa.pairs ? 0 : -1;
++    for (int i = 0; i < rsaMaxPairs; i++) {
++        if (i >= rsa.pairs) {
++            lv_obj_add_flag(rsa.pairItem[i], LV_OBJ_FLAG_HIDDEN);
++            continue;
++        }
++        if (rsa.e[i] == wanted)
++            rsa.chosen = i;
++        lv_snprintf(buf, sizeof(buf), "%lu, %lu", (unsigned long)rsa.e[i], (unsigned long)rsa.d[i]);
++        lv_label_set_text(lv_obj_get_child(rsa.pairItem[i], 0), buf);
++        lv_obj_remove_flag(rsa.pairItem[i], LV_OBJ_FLAG_HIDDEN);
++    }
++    lv_label_set_text(rsa.caption, problem ? "" : rsa.pairs ? _("(e, d): public key (e, n), private (d, n)") : _("no e fits this φ(n)"));
++    lv_obj_update_layout(rsa.pairList);
++    lv_obj_scroll_to_y(rsa.pairList, 0, LV_ANIM_OFF);
++    if (rsa.chosen >= 0)
++        lv_obj_scroll_to_view(rsa.pairItem[rsa.chosen], LV_ANIM_OFF);
++    updateRsaMessage();
++}
++
++static void chooseRsaPair(int i)
++{
++    rsa.chosen = i;
++    lv_obj_scroll_to_view(rsa.pairItem[i], LV_ANIM_OFF);
++    updateRsaMessage();
+ }
+ 
+ // a random prime from 1024 to 65535 other than avoid
+@@ -10903,25 +10943,20 @@
+     return p;
+ }
+ 
+-// Random: two random primes and e = 65537, or the smallest odd e coprime to φ(n) when that doesn't fit
++// Random: two random primes, and the pair with e = 65537 (always there for these)
+ static void rsaRandomKeys(void)
+ {
+     uint32_t p = rsaRandomPrime(0), q = rsaRandomPrime(p);
+-    uint64_t phi = (uint64_t)(p - 1) * (q - 1), e = 65537;
+-    if (e >= phi || rsaGcd(e, phi) != 1)
+-        for (e = 3; rsaGcd(e, phi) != 1; e += 2)
+-            ;
+-    char buf[24];
+-    uint64_t values[3] = {p, q, e};
+-    for (int i = 0; i < 3; i++) {
+-        lv_snprintf(buf, sizeof(buf), "%lu", (unsigned long)values[i]);
+-        lv_textarea_set_text(rsa.field[i], buf);
+-    }
+-    updateRsa();
++    char buf[12];
++    lv_snprintf(buf, sizeof(buf), "%lu", (unsigned long)p);
++    lv_textarea_set_text(rsa.field[eRsaP], buf);
++    lv_snprintf(buf, sizeof(buf), "%lu", (unsigned long)q);
++    lv_textarea_set_text(rsa.field[eRsaQ], buf);
++    updateRsa(65537);
+ }
+ 
+-// "<p> <q> <e> <m>\n" (empty fields as -)
+-static void loadRsa(void)
++// "<p> <q> <e> <m>\n" (empty fields, or no pair, as -); e is the chosen pair's, returned in e
++static void loadRsa(uint64_t &e)
+ {
+     File file = fileSystem.open(rsaFile, "r");
+     if (!file)
+@@ -10931,8 +10966,10 @@
+     char values[4][12];
+     if (sscanf(line.c_str(), "%11s %11s %11s %11s", values[0], values[1], values[2], values[3]) != 4)
+         return;
+-    for (int i = 0; i < 4; i++)
+-        lv_textarea_set_text(rsa.field[i], strcmp(values[i], "-") ? values[i] : "");
++    lv_textarea_set_text(rsa.field[eRsaP], strcmp(values[0], "-") ? values[0] : "");
++    lv_textarea_set_text(rsa.field[eRsaQ], strcmp(values[1], "-") ? values[1] : "");
++    lv_textarea_set_text(rsa.field[eRsaM], strcmp(values[3], "-") ? values[3] : "");
++    e = strtoull(values[2], nullptr, 10);
+ }
+ 
+ static void saveRsa(void)
+@@ -10943,12 +10980,12 @@
+         ILOG_ERROR("cannot write %s", rsaFile);
+         return;
+     }
+-    String line;
+-    for (int i = 0; i < 4; i++) {
+-        const char *t = lv_textarea_get_text(rsa.field[i]);
+-        line += (*t ? t : "-");
+-        line += i < 3 ? " " : "\n";
+-    }
++    char e[12] = "-";
++    if (rsa.chosen >= 0)
++        lv_snprintf(e, sizeof(e), "%lu", (unsigned long)rsaChosenE());
++    const char *p = lv_textarea_get_text(rsa.field[eRsaP]), *q = lv_textarea_get_text(rsa.field[eRsaQ]),
++               *m = lv_textarea_get_text(rsa.field[eRsaM]);
++    String line = String(*p ? p : "-") + " " + (*q ? q : "-") + " " + e + " " + (*m ? m : "-") + "\n";
+     file.write((const uint8_t *)line.c_str(), line.length());
+     file.close();
+ }
+@@ -10979,15 +11016,18 @@
+ }
+ 
+ /**
+- * @brief the number fields: a tap opens the on-screen keyboard, Enter (or OK) goes to the next one (from
+- *        m it closes the on-screen keyboard)
++ * @brief the number fields: a tap opens the on-screen keyboard, Enter (or OK) goes to the next control
++ *        (from m it closes the on-screen keyboard)
+  */
+ static void rsaFieldEvent(lv_event_t *e)
+ {
+     lv_obj_t *field = lv_event_get_target_obj(e);
+     switch (lv_event_get_code(e)) {
+     case LV_EVENT_VALUE_CHANGED:
+-        updateRsa();
++        if (field == rsa.field[eRsaM])
++            updateRsaMessage();
++        else
++            updateRsa(rsaChosenE());
+         break;
+     case LV_EVENT_CLICKED:
+         if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
+@@ -11061,6 +11101,28 @@
+     lv_event_stop_processing(e);
+ }
+ 
++/**
++ * @brief the keys of the pair list: left and right choose the previous or next pair, up and down (the
++ *        trackball) the one in the row above or below, and past the first or last row they go to the
++ *        previous or next control; p and q go to those fields, Esc closes
++ */
++static void rsaListKey(lv_event_t *e)
++{
++    lv_obj_t *list = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (rsaJumpKey(key))
++        return;
++    if (key == LV_KEY_ESC) {
++        closeRsa();
++    } else if (key == LV_KEY_UP || key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++        int i = rsa.chosen + (key == LV_KEY_LEFT ? -1 : key == LV_KEY_RIGHT ? 1 : key == LV_KEY_UP ? -2 : 2);
++        if (rsa.chosen >= 0 && i >= 0 && i < rsa.pairs)
++            chooseRsaPair(i);
++        else if (key == LV_KEY_UP || key == LV_KEY_DOWN)
++            moveRsaFocus(list, key == LV_KEY_DOWN ? 1 : -1);
++    }
++}
++
+ // the icon: a padlock, in a 36 x 36 design
+ static bool rsaIconShape(float x, float y)
+ {
+@@ -11135,8 +11197,8 @@
+ }
+ 
+ /**
+- * @brief RSA over the whole home panel, laid out as ECDH: p, q and e on top, n and φ(n) under them, the
+- *        public and the private key, then m with its encryption and decryption, and Random
++ * @brief RSA over the whole home panel, laid out as ECDH: p and q on top, n and φ(n) under them, the
++ *        (e, d) pairs to choose from, then m with its encryption and decryption, and Random
+  */
+ void TFTView_320x240::createRsa(void)
+ {
+@@ -11170,40 +11232,74 @@
+         return f;
+     };
+ 
+-    // p [ ] q [ ] e [ ]   X
++    // p [ ] q [ ]   X
+     constexpr int32_t gap = 4, closeW = 30, labelW = 11;
+-    int32_t fieldW = (w - 2 * gap - closeW - gap - 3 * labelW - 2 * gap) / 3;
+-    static const char *names[] = {"p", "q", "e"};
+-    static const uint32_t lengths[] = {5, 5, 10};
++    int32_t fieldW = (w - 2 * gap - closeW - gap - 2 * labelW - gap) / 2;
++    static const char *names[] = {"p", "q"};
+     int32_t x = gap;
+-    for (int i = 0; i < 3; i++) {
++    for (int i = 0; i < 2; i++) {
+         ecLabel(panel, names[i], x, gap + 7);
+         x += labelW;
+-        rsa.field[i] = field(x, gap, fieldW, lengths[i]);
++        rsa.field[i] = field(x, gap, fieldW, 5);
+         x += fieldW + gap;
+     }
+     rsa.close = rsaButton(panel, "X", w - gap - closeW, gap, closeW, [](lv_event_t *e) { closeRsa(); });
+ 
+-    int32_t row2 = gap + 28 + 4, row3 = row2 + 22;
++    int32_t row2 = gap + 28 + 4, row3 = row2 + 16, listY = row3 + 16, row4 = 140;
+     rsa.status = ecLabel(panel, "", gap, row2, w - 2 * gap);
++    rsa.caption = ecLabel(panel, "", gap, row3, w - 2 * gap);
++    lv_obj_set_style_text_opa(rsa.caption, LV_OPA_70, LV_PART_MAIN | LV_STATE_DEFAULT);
+ 
+-    // the keys, each a caption over it in larger type
+-    auto key = [panel, w](const char *caption, int32_t y) {
+-        lv_obj_t *c = ecLabel(panel, caption, gap, y, w - 2 * gap);
+-        lv_obj_set_style_text_opa(c, LV_OPA_70, LV_PART_MAIN | LV_STATE_DEFAULT);
+-        lv_obj_t *value = lv_label_create(panel);
+-        lv_obj_set_pos(value, gap, y + 14);
+-        lv_obj_set_width(value, w - 2 * gap);
+-        lv_label_set_long_mode(value, LV_LABEL_LONG_DOT);
+-        lv_obj_set_style_text_font(value, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
+-        lv_label_set_text(value, "");
+-        return value;
+-    };
+-    rsa.publicKey = key(_("public key (e, n)"), row3);
+-    rsa.privateKey = key(_("private key (d, n)"), row3 + 38);
++    // the pairs, two to a row, in a list that scrolls; the chosen one in the buttons' blue
++    lv_obj_t *list = rsa.pairList = lv_obj_create(panel);
++    lv_obj_remove_style_all(list);
++    lv_obj_set_pos(list, gap, listY);
++    lv_obj_set_size(list, w - 2 * gap, row4 - 4 - listY);
++    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_ROW_WRAP);
++    lv_obj_set_style_pad_all(list, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_row(list, 3, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_column(list, gap, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(list, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(list, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(list, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_scroll_dir(list, LV_DIR_VER);
++    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_remove_flag(list, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM));
++    lv_obj_add_event_cb(list, rsaListKey, LV_EVENT_KEY, NULL);
++    // Enter (or the trackball's press) goes on to m
++    lv_obj_add_event_cb(
++        list,
++        [](lv_event_t *e) {
++            if (lv_indev_get_type(lv_indev_active()) != LV_INDEV_TYPE_POINTER)
++                moveRsaFocus(rsa.pairList, 1);
++        },
++        LV_EVENT_CLICKED, NULL);
++    if (lv_group_t *group = lv_obj_get_group(rsa.field[eRsaP]))
++        lv_group_add_obj(group, list);
++    int32_t itemW = (w - 2 * gap - 2 - gap) / 2;
++    lv_color_t textColor = lv_obj_get_style_text_color(panel, LV_PART_MAIN);
++    for (int i = 0; i < rsaMaxPairs; i++) {
++        lv_obj_t *item = rsa.pairItem[i] = lv_obj_create(list);
++        lv_obj_remove_style_all(item);
++        lv_obj_set_size(item, itemW, 20);
++        lv_obj_set_style_radius(item, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_width(item, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_color(item, textColor, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_opa(item, LV_OPA_40, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_font(item, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(item, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_CHECKED);
++        lv_obj_set_style_bg_opa(item, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_CHECKED);
++        lv_obj_set_style_border_width(item, 0, LV_PART_MAIN | LV_STATE_CHECKED);
++        lv_obj_set_style_text_color(item, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_CHECKED);
++        lv_obj_remove_flag(item, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_add_flag(item, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_HIDDEN));
++        lv_obj_t *label = lv_label_create(item);
++        lv_obj_center(label);
++        lv_obj_add_event_cb(
++            item, [](lv_event_t *e) { chooseRsaPair((intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED, (void *)(intptr_t)i);
++    }
+ 
+     // m [ ]  c = m^e and c^d beside it; Random at the bottom right
+-    int32_t row4 = row3 + 82;
+     ecLabel(panel, "m", gap, row4 + 7);
+     rsa.field[eRsaM] = field(gap + labelW + 2, row4, 96, 10);
+     int32_t rx = gap + labelW + 2 + 96 + 8;
+@@ -11212,7 +11308,7 @@
+     rsa.random = rsaButton(panel, _("Random"), w - gap - 84, h - gap - 28, 84, [](lv_event_t *e) { rsaRandomKeys(); });
+ 
+     rsa.keyboard = lv_keyboard_create(panel);
+-    lv_obj_set_size(rsa.keyboard, LV_PCT(100), h - row3);
++    lv_obj_set_size(rsa.keyboard, LV_PCT(100), h - listY);
+     lv_obj_align(rsa.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(rsa.keyboard, false);
+     copyKeyboardStyle(rsa.keyboard);
+@@ -11221,14 +11317,15 @@
+     // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
+     lv_group_remove_obj(rsa.keyboard);
+ 
+-    rsa.chain = {rsa.field[eRsaP], rsa.field[eRsaQ], rsa.field[eRsaE], rsa.field[eRsaM], rsa.random, rsa.close};
++    rsa.chain = {rsa.field[eRsaP], rsa.field[eRsaQ], rsa.pairList, rsa.field[eRsaM], rsa.random, rsa.close};
+ 
+-    // the textbook example to start with, or the last keys
+-    static const char *start[] = {"61", "53", "17", "65"};
+-    for (int i = 0; i < 4; i++)
+-        lv_textarea_set_text(rsa.field[i], start[i]);
+-    loadRsa();
+-    updateRsa();
++    // the textbook example to start with (e = 17, d = 2753), or the last keys
++    lv_textarea_set_text(rsa.field[eRsaP], "61");
++    lv_textarea_set_text(rsa.field[eRsaQ], "53");
++    lv_textarea_set_text(rsa.field[eRsaM], "65");
++    uint64_t e = 17;
++    loadRsa(e);
++    updateRsa(e);
+ }
+ 
+ void TFTView_320x240::ui_event_rsa(lv_event_t *e)
