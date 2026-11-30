@@ -1,0 +1,181 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -242,6 +242,8 @@
+     void createPinKeypads(void);
+     void createControlRowSetting(void);
+     static void ui_event_control_row_button(lv_event_t *e);
++    void createClockSetting(void);
++    static void ui_event_clock_button(lv_event_t *e);
+     void showPinKeyboard(void);
+     static void ui_event_pin_keyboard(lv_event_t *e);
+     static void ui_event_lock_cancel_button(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -499,6 +499,151 @@
+     updateControlRowLabel();
+ }
+ 
++// "Clock in UI": a 24-hour clock at the left of every top bar; the left-aligned objects of the top
++// bar (tab icon and name) move right to make room for it while it's shown
++struct TopClockShift {
++    lv_obj_t *obj;
++    int32_t x;
++};
++static std::vector<lv_obj_t *> topClocks;
++static std::vector<TopClockShift> topClockShifts;
++static bool clockInUi = false;
++static const char *clockInUiFile = "/prefs/uiclock.dat";
++static const int32_t topClockWidth = 50;
++static lv_obj_t *clockInUiLabel = nullptr;
++
++static void loadClockInUi(void)
++{
++    File file = fileSystem.open(clockInUiFile, "r");
++    if (file) {
++        char on = '0';
++        file.read((uint8_t *)&on, 1);
++        file.close();
++        clockInUi = on == '1';
++    }
++}
++
++static void saveClockInUi(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(clockInUiFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", clockInUiFile);
++        return;
++    }
++    file.write((const uint8_t *)(clockInUi ? "1\n" : "0\n"), 2);
++    file.close();
++}
++
++/**
++ * @brief show the top bar clocks with the current time (hh:mm, or --:-- while the time isn't known)
++ */
++static void updateTopClocks(time_t now)
++{
++    if (!clockInUi)
++        return;
++    char buf[8] = "--:--";
++    if (VALID_TIME(now)) {
++        std::tm t{};
++        localtime_r(&now, &t);
++        strftime(buf, sizeof(buf), "%H:%M", &t);
++    }
++    if (strcmp(lv_label_get_text(topClocks.front()), buf) == 0)
++        return;
++    for (lv_obj_t *clock : topClocks)
++        lv_label_set_text(clock, buf);
++}
++
++static void showTopClocks(bool on)
++{
++    clockInUi = on;
++    for (lv_obj_t *clock : topClocks)
++        lv_obj_set_flag(clock, LV_OBJ_FLAG_HIDDEN, !on);
++    for (const TopClockShift &item : topClockShifts)
++        lv_obj_set_x(item.obj, on ? item.x + topClockWidth : item.x);
++    lv_label_set_text(clockInUiLabel, on ? _("Clock in UI: On") : _("Clock in UI: Off"));
++}
++
++/**
++ * @brief "Clock in UI: On/Off" entry below "Control Row" in the settings, and a (hidden) clock in
++ *        each top bar
++ */
++void TFTView_320x240::createClockSetting(void)
++{
++    lv_obj_t *controlRowButton = lv_obj_get_parent(controlRowLabel);
++    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(controlRowButton));
++    lv_obj_set_size(btn, LV_PCT(95), 30);
++    add_style_settings_button_style(btn);
++    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_move_to_index(btn, lv_obj_get_index(controlRowButton) + 1);
++
++    clockInUiLabel = lv_label_create(btn);
++    lv_obj_set_size(clockInUiLabel, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(clockInUiLabel, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_color(clockInUiLabel, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(clockInUiLabel, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(clockInUiLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(btn, ui_event_clock_button, LV_EVENT_CLICKED, NULL);
++
++    lv_obj_t *topPanels[] = {objects.top_panel,
++                             objects.top_nodes_panel,
++                             objects.top_groups_panel,
++                             objects.top_group_chat_panel,
++                             objects.top_settings_panel,
++                             objects.top_advanced_settings_panel,
++                             objects.top_map_panel,
++                             objects.top_chats_panel,
++                             objects.top_messages_panel,
++                             objects.top_node_search_panel,
++                             objects.top_mesh_detector_panel,
++                             objects.top_signal_scanner_panel,
++                             objects.top_trace_route_panel,
++                             objects.top_neighbors_panel,
++                             objects.top_statistics_panel,
++                             objects.top_packet_log_panel,
++                             objects.top_node_options_panel,
++                             objects.top_lora_tx_panel,
++                             objects.top_setup_panel};
++    for (lv_obj_t *panel : topPanels) {
++        uint32_t count = lv_obj_get_child_count(panel);
++        for (uint32_t i = 0; i < count; i++) {
++            lv_obj_t *obj = lv_obj_get_child(panel, i);
++            switch (lv_obj_get_style_align(obj, LV_PART_MAIN)) {
++            case LV_ALIGN_DEFAULT:
++            case LV_ALIGN_TOP_LEFT:
++            case LV_ALIGN_LEFT_MID:
++            case LV_ALIGN_BOTTOM_LEFT:
++                topClockShifts.push_back({obj, lv_obj_get_style_x(obj, LV_PART_MAIN)});
++                break;
++            default:
++                break;
++            }
++        }
++        lv_obj_t *clock = lv_label_create(panel);
++        lv_obj_set_pos(clock, -5, 0);
++        lv_obj_set_size(clock, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++        lv_obj_set_style_text_font(clock, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_align(clock, LV_ALIGN_LEFT_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_label_set_text(clock, "--:--");
++        topClocks.push_back(clock);
++    }
++
++    loadClockInUi();
++    showTopClocks(clockInUi);
++}
++
++void TFTView_320x240::ui_event_clock_button(lv_event_t *e)
++{
++    if (THIS->activeSettings != eNone)
++        return;
++    showTopClocks(!clockInUi);
++    saveClockInUi();
++    THIS->updateTime();
++}
++
+ static bool customColorsSaved = false; // true if a custom palette exists on flash
+ static const char *customColorsFile = "/prefs/uicolors.dat";
+ static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
+@@ -12533,6 +12678,7 @@
+     createHomeTabs();
+     createPinKeypads();
+     createControlRowSetting();
++    createClockSetting();
+     createTimeoutSwitch();
+     createDateTimeSetting();
+ 
+@@ -20838,6 +20984,7 @@
+ #else
+     curr_time = actTime;
+ #endif
++    updateTopClocks(curr_time);
+     tm *curr_tm = localtime(&curr_time);
+ 
+     int len = 0;
