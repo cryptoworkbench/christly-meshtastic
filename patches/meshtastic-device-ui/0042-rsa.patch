@@ -1,0 +1,480 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -408,6 +408,9 @@
+     void createDhButton(void);
+     void createDh(void);
+     static void ui_event_dh(lv_event_t *e);
++    void createRsaButton(void);
++    void createRsa(void);
++    static void ui_event_rsa(lv_event_t *e);
+     void createHomeTabs(void);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -10628,6 +10628,457 @@
+     lv_group_focus_obj(dh.list);
+ }
+ 
++// "RSA": a key pair from two primes p and q and an exponent e: n = pq, d = e^-1 mod φ(n), the public key
++// (e, n) and the private key (d, n), and a message m encrypted with one and decrypted with the other;
++// p and q below 65536, so that n and the products mod n fit 64 bits
++
++constexpr uint32_t rsaMaxPrime = 65535;
++static const char *rsaFile = "/prefs/uirsa.dat";
++
++static struct {
++    lv_obj_t *button; // the app tile
++    lv_obj_t *panel, *field[4], *status, *publicKey, *privateKey, *cipher, *decrypted, *random, *close, *keyboard;
++    std::vector<lv_obj_t *> chain; // the focus order
++} rsa;
++
++enum { eRsaP, eRsaQ, eRsaE, eRsaM };
++
++// the inverse of e mod m, or 0 when there is none
++static uint64_t rsaInverse(uint64_t e, uint64_t m)
++{
++    int64_t r0 = m, r1 = e % m, t0 = 0, t1 = 1;
++    while (r1) {
++        int64_t q = r0 / r1, r = r0 - q * r1, t = t0 - q * t1;
++        r0 = r1;
++        r1 = r;
++        t0 = t1;
++        t1 = t;
++    }
++    return r0 == 1 ? (t0 % (int64_t)m + m) % m : 0;
++}
++
++static uint64_t rsaGcd(uint64_t a, uint64_t b)
++{
++    while (b) {
++        uint64_t t = a % b;
++        a = b;
++        b = t;
++    }
++    return a;
++}
++
++/**
++ * @brief the keys for the fields, or why there are none; and m encrypted (c = m^e mod n) and decrypted
++ *        again (c^d mod n, which is m when all is well)
++ */
++static void updateRsa(void)
++{
++    const char *text[4];
++    for (int i = 0; i < 4; i++)
++        text[i] = lv_textarea_get_text(rsa.field[i]);
++    uint64_t p = strtoull(text[eRsaP], nullptr, 10), q = strtoull(text[eRsaQ], nullptr, 10), e = strtoull(text[eRsaE], nullptr, 10);
++    uint64_t n = p * q, phi = (p - 1) * (q - 1), d = 0;
++    char buf[64];
++    const char *problem = nullptr;
++    if (!*text[eRsaP] || !*text[eRsaQ])
++        problem = _("two primes p and q");
++    else if (p > rsaMaxPrime || q > rsaMaxPrime || !ecIsPrime(p) || !ecIsPrime(q))
++        problem = _("p and q: primes below 65536");
++    else if (p == q)
++        problem = _("p and q must differ");
++    if (!problem) {
++        if (*text[eRsaE] && (e < 2 || e >= phi || rsaGcd(e, phi) != 1)) {
++            lv_snprintf(buf, sizeof(buf), _("e: from 2 to φ(n), coprime to %lu"), (unsigned long)phi);
++            problem = buf;
++        } else {
++            lv_snprintf(buf, sizeof(buf), "n = %lu, φ(n) = %lu", (unsigned long)n, (unsigned long)phi);
++            if (*text[eRsaE])
++                d = rsaInverse(e, phi);
++        }
++    }
++    lv_label_set_text(rsa.status, problem ? problem : buf);
++    // a problem with what was typed in red, else in the panel's text color
++    if (problem && *text[eRsaP] && *text[eRsaQ])
++        lv_obj_set_style_text_color(rsa.status, lv_color_hex(0xffff7070), LV_PART_MAIN | LV_STATE_DEFAULT);
++    else
++        lv_obj_remove_local_style_prop(rsa.status, LV_STYLE_TEXT_COLOR, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    if (!d) {
++        lv_label_set_text(rsa.publicKey, "");
++        lv_label_set_text(rsa.privateKey, "");
++        lv_label_set_text(rsa.cipher, "");
++        lv_label_set_text(rsa.decrypted, "");
++        return;
++    }
++    lv_snprintf(buf, sizeof(buf), "(%lu, %lu)", (unsigned long)e, (unsigned long)n);
++    lv_label_set_text(rsa.publicKey, buf);
++    lv_snprintf(buf, sizeof(buf), "(%lu, %lu)", (unsigned long)d, (unsigned long)n);
++    lv_label_set_text(rsa.privateKey, buf);
++    if (!*text[eRsaM]) {
++        lv_label_set_text(rsa.cipher, "");
++        lv_label_set_text(rsa.decrypted, "");
++        return;
++    }
++    uint64_t m = strtoull(text[eRsaM], nullptr, 10);
++    if (m >= n) {
++        lv_label_set_text(rsa.cipher, _("m must be below n"));
++        lv_label_set_text(rsa.decrypted, "");
++        return;
++    }
++    uint64_t c = powerMod(m, e, n), back = powerMod(c, d, n);
++    lv_snprintf(buf, sizeof(buf), "c = m^e = %lu", (unsigned long)c);
++    lv_label_set_text(rsa.cipher, buf);
++    lv_snprintf(buf, sizeof(buf), "c^d = %lu", (unsigned long)back);
++    lv_label_set_text(rsa.decrypted, buf);
++}
++
++// a random prime from 1024 to 65535 other than avoid
++static uint32_t rsaRandomPrime(uint32_t avoid)
++{
++    uint32_t p;
++    do
++        p = lv_rand(1024, rsaMaxPrime) | 1;
++    while (!ecIsPrime(p) || p == avoid);
++    return p;
++}
++
++// Random: two random primes and e = 65537, or the smallest odd e coprime to φ(n) when that doesn't fit
++static void rsaRandomKeys(void)
++{
++    uint32_t p = rsaRandomPrime(0), q = rsaRandomPrime(p);
++    uint64_t phi = (uint64_t)(p - 1) * (q - 1), e = 65537;
++    if (e >= phi || rsaGcd(e, phi) != 1)
++        for (e = 3; rsaGcd(e, phi) != 1; e += 2)
++            ;
++    char buf[24];
++    uint64_t values[3] = {p, q, e};
++    for (int i = 0; i < 3; i++) {
++        lv_snprintf(buf, sizeof(buf), "%lu", (unsigned long)values[i]);
++        lv_textarea_set_text(rsa.field[i], buf);
++    }
++    updateRsa();
++}
++
++// "<p> <q> <e> <m>\n" (empty fields as -)
++static void loadRsa(void)
++{
++    File file = fileSystem.open(rsaFile, "r");
++    if (!file)
++        return;
++    String line = file.readStringUntil('\n');
++    file.close();
++    char values[4][12];
++    if (sscanf(line.c_str(), "%11s %11s %11s %11s", values[0], values[1], values[2], values[3]) != 4)
++        return;
++    for (int i = 0; i < 4; i++)
++        lv_textarea_set_text(rsa.field[i], strcmp(values[i], "-") ? values[i] : "");
++}
++
++static void saveRsa(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(rsaFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", rsaFile);
++        return;
++    }
++    String line;
++    for (int i = 0; i < 4; i++) {
++        const char *t = lv_textarea_get_text(rsa.field[i]);
++        line += (*t ? t : "-");
++        line += i < 3 ? " " : "\n";
++    }
++    file.write((const uint8_t *)line.c_str(), line.length());
++    file.close();
++}
++
++static void hideRsaKeyboard(void)
++{
++    lv_obj_add_flag(rsa.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_keyboard_set_textarea(rsa.keyboard, NULL);
++}
++
++static void closeRsa(void)
++{
++    saveRsa();
++    hideRsaKeyboard();
++    lv_obj_add_flag(rsa.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(rsa.button);
++}
++
++static void moveRsaFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(rsa.chain.begin(), rsa.chain.end(), obj);
++    if (it == rsa.chain.end())
++        return;
++    int32_t i = (it - rsa.chain.begin() + step + rsa.chain.size()) % rsa.chain.size();
++    lv_group_focus_obj(rsa.chain[i]);
++    if (!lv_obj_has_flag(rsa.keyboard, LV_OBJ_FLAG_HIDDEN) && lv_obj_check_type(rsa.chain[i], &lv_textarea_class))
++        lv_keyboard_set_textarea(rsa.keyboard, rsa.chain[i]);
++}
++
++/**
++ * @brief the number fields: a tap opens the on-screen keyboard, Enter (or OK) goes to the next one (from
++ *        m it closes the on-screen keyboard)
++ */
++static void rsaFieldEvent(lv_event_t *e)
++{
++    lv_obj_t *field = lv_event_get_target_obj(e);
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_VALUE_CHANGED:
++        updateRsa();
++        break;
++    case LV_EVENT_CLICKED:
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++            lv_keyboard_set_mode(rsa.keyboard, LV_KEYBOARD_MODE_NUMBER);
++            lv_keyboard_set_textarea(rsa.keyboard, field);
++            lv_obj_remove_flag(rsa.keyboard, LV_OBJ_FLAG_HIDDEN);
++            lv_obj_move_foreground(rsa.keyboard);
++        }
++        break;
++    case LV_EVENT_READY:
++        if (field == rsa.field[eRsaM])
++            hideRsaKeyboard();
++        else
++            moveRsaFocus(field, 1);
++        break;
++    default:
++        break;
++    }
++}
++
++// the letters p and q (no digits on them on the T-Deck): the focus to that field, from anywhere
++static bool rsaJumpKey(uint32_t key)
++{
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    if (k != 'p' && k != 'q')
++        return false;
++    lv_obj_t *target = rsa.field[k == 'p' ? eRsaP : eRsaQ];
++    lv_group_focus_obj(target);
++    lv_textarea_set_cursor_pos(target, LV_TEXTAREA_CURSOR_LAST);
++    if (!lv_obj_has_flag(rsa.keyboard, LV_OBJ_FLAG_HIDDEN))
++        lv_keyboard_set_textarea(rsa.keyboard, target);
++    return true;
++}
++
++/**
++ * @brief the keys of a number field, before the field itself gets them: the T-Deck letters with digits
++ *        printed on them type those digits (Space 0), p and q go to those fields, up and down (the
++ *        trackball) go to the next or previous control, Esc closes
++ */
++static void rsaFieldKey(lv_event_t *e)
++{
++    lv_obj_t *field = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    char digit = currencyKeyDigit(key);
++    if (rsaJumpKey(key))
++        ;
++    else if (key == LV_KEY_ESC)
++        closeRsa();
++    else if (key == LV_KEY_UP || key == LV_KEY_DOWN)
++        moveRsaFocus(field, key == LV_KEY_DOWN ? 1 : -1);
++    else if (digit >= '0' && digit <= '9')
++        lv_textarea_add_char(field, digit);
++    else
++        return;
++    lv_event_stop_processing(e);
++}
++
++// the keys of a button: up and down (the trackball) go along the controls, p and q go to those fields,
++// Esc closes
++static void rsaButtonKey(lv_event_t *e)
++{
++    uint32_t key = lv_event_get_key(e);
++    if (rsaJumpKey(key))
++        ;
++    else if (key == LV_KEY_ESC)
++        closeRsa();
++    else if (key == LV_KEY_UP || key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT)
++        moveRsaFocus(lv_event_get_target_obj(e), key == LV_KEY_DOWN || key == LV_KEY_RIGHT ? 1 : -1);
++    else
++        return;
++    lv_event_stop_processing(e);
++}
++
++// the icon: a padlock, in a 36 x 36 design
++static bool rsaIconShape(float x, float y)
++{
++    // the body, with corners of radius 3, and its keyhole
++    if (x >= 8 && x < 28 && y >= 15 && y < 32) {
++        float cx = std::min(std::max(x, 11.0f), 25.0f), cy = std::min(std::max(y, 18.0f), 29.0f);
++        if ((x - cx) * (x - cx) + (y - cy) * (y - cy) > 9)
++            return false;
++        bool hole = std::hypot(x - 18, y - 22) < 2.4f || (std::fabs(x - 18) < 1.1f && y >= 22 && y < 27);
++        return !hole;
++    }
++    // the shackle: a half ring over the body, its legs down to it
++    float r = std::hypot(x - 18, y - 11);
++    if (y < 11)
++        return r >= 3.8f && r < 7;
++    return y < 15 && ((x >= 11 && x < 14.2f) || (x >= 21.8f && x < 25));
++}
++
++static const lv_image_dsc_t *rsaIcon(void)
++{
++    constexpr int size = appIconSize;
++    static uint8_t *data;
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    data = (uint8_t *)lv_malloc(size * size * 3);
++
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int inside = 0;
++            for (int sy = 0; sy < 4; sy++)
++                for (int sx = 0; sx < 4; sx++)
++                    inside += rsaIconShape((x + (sx + 0.5f) / 4) * iconScale, (y + (sy + 0.5f) / 4) * iconScale);
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = inside * 255 / 16;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = size;
++    dsc.header.h = size;
++    dsc.header.stride = size * 2;
++    dsc.data_size = size * size * 3;
++    dsc.data = data;
++    return &dsc;
++}
++
++void TFTView_320x240::createRsaButton(void)
++{
++    rsa.button = createAppTile(rsaIcon(), _("RSA"), ui_event_rsa);
++}
++
++static lv_obj_t *rsaButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, 28);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, rsaButtonKey, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return btn;
++}
++
++/**
++ * @brief RSA over the whole home panel, laid out as ECDH: p, q and e on top, n and φ(n) under them, the
++ *        public and the private key, then m with its encryption and decryption, and Random
++ */
++void TFTView_320x240::createRsa(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    rsa.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    auto field = [panel](int32_t x, int32_t y, int32_t width, uint32_t maxLength) {
++        lv_obj_t *f = lv_textarea_create(panel);
++        lv_textarea_set_one_line(f, true);
++        lv_textarea_set_max_length(f, maxLength);
++        lv_textarea_set_accepted_chars(f, "0123456789");
++        lv_obj_set_pos(f, x, y);
++        lv_obj_set_size(f, width, 28);
++        lv_obj_set_style_pad_ver(f, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_hor(f, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_scrollbar_mode(f, LV_SCROLLBAR_MODE_OFF);
++        lv_obj_add_event_cb(f, rsaFieldEvent, LV_EVENT_ALL, NULL);
++        lv_obj_add_event_cb(f, rsaFieldKey, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        return f;
++    };
++
++    // p [ ] q [ ] e [ ]   X
++    constexpr int32_t gap = 4, closeW = 30, labelW = 11;
++    int32_t fieldW = (w - 2 * gap - closeW - gap - 3 * labelW - 2 * gap) / 3;
++    static const char *names[] = {"p", "q", "e"};
++    static const uint32_t lengths[] = {5, 5, 10};
++    int32_t x = gap;
++    for (int i = 0; i < 3; i++) {
++        ecLabel(panel, names[i], x, gap + 7);
++        x += labelW;
++        rsa.field[i] = field(x, gap, fieldW, lengths[i]);
++        x += fieldW + gap;
++    }
++    rsa.close = rsaButton(panel, "X", w - gap - closeW, gap, closeW, [](lv_event_t *e) { closeRsa(); });
++
++    int32_t row2 = gap + 28 + 4, row3 = row2 + 22;
++    rsa.status = ecLabel(panel, "", gap, row2, w - 2 * gap);
++
++    // the keys, each a caption over it in larger type
++    auto key = [panel, w](const char *caption, int32_t y) {
++        lv_obj_t *c = ecLabel(panel, caption, gap, y, w - 2 * gap);
++        lv_obj_set_style_text_opa(c, LV_OPA_70, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_t *value = lv_label_create(panel);
++        lv_obj_set_pos(value, gap, y + 14);
++        lv_obj_set_width(value, w - 2 * gap);
++        lv_label_set_long_mode(value, LV_LABEL_LONG_DOT);
++        lv_obj_set_style_text_font(value, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_label_set_text(value, "");
++        return value;
++    };
++    rsa.publicKey = key(_("public key (e, n)"), row3);
++    rsa.privateKey = key(_("private key (d, n)"), row3 + 38);
++
++    // m [ ]  c = m^e and c^d beside it; Random at the bottom right
++    int32_t row4 = row3 + 82;
++    ecLabel(panel, "m", gap, row4 + 7);
++    rsa.field[eRsaM] = field(gap + labelW + 2, row4, 96, 10);
++    int32_t rx = gap + labelW + 2 + 96 + 8;
++    rsa.cipher = ecLabel(panel, "", rx, row4 - 1, w - rx - gap);
++    rsa.decrypted = ecLabel(panel, "", rx, row4 + 14, w - rx - gap);
++    rsa.random = rsaButton(panel, _("Random"), w - gap - 84, h - gap - 28, 84, [](lv_event_t *e) { rsaRandomKeys(); });
++
++    rsa.keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(rsa.keyboard, LV_PCT(100), h - row3);
++    lv_obj_align(rsa.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(rsa.keyboard, false);
++    copyKeyboardStyle(rsa.keyboard);
++    lv_obj_add_flag(rsa.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(rsa.keyboard, [](lv_event_t *e) { hideRsaKeyboard(); }, LV_EVENT_CANCEL, NULL);
++    // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
++    lv_group_remove_obj(rsa.keyboard);
++
++    rsa.chain = {rsa.field[eRsaP], rsa.field[eRsaQ], rsa.field[eRsaE], rsa.field[eRsaM], rsa.random, rsa.close};
++
++    // the textbook example to start with, or the last keys
++    static const char *start[] = {"61", "53", "17", "65"};
++    for (int i = 0; i < 4; i++)
++        lv_textarea_set_text(rsa.field[i], start[i]);
++    loadRsa();
++    updateRsa();
++}
++
++void TFTView_320x240::ui_event_rsa(lv_event_t *e)
++{
++    if (!rsa.panel)
++        THIS->createRsa();
++    lv_obj_clear_flag(rsa.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(rsa.panel);
++    lv_group_focus_obj(rsa.field[eRsaP]);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -11000,6 +11451,7 @@
+     createConnect4Button();
+     createEcdhButton();
+     createDhButton();
++    createRsaButton();
+     // the home tab's frame is gone (see apply_style_home_container_style), its shadow too
+     lv_obj_set_style_shadow_width(objects.home_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+     createHomeTabs();
