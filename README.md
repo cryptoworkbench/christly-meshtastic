@@ -11,7 +11,14 @@ This fork is based on:
 | [meshtastic/firmware](https://github.com/meshtastic/firmware)         | **v2.8.3 alpha** (`v2.8.3.65961e2`), commit [`65961e2`](https://github.com/meshtastic/firmware/commit/65961e2) (2026-11-29)                                |
 | [meshtastic/device-ui](https://github.com/meshtastic/device-ui) (MUI) | commit [`fb3c069`](https://github.com/meshtastic/device-ui/commit/fb3c069926505c1d59a9ab7b547edfda9f82e70e) (2026-11-19), as pinned by that firmware version |
 
-The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses), apart from the small firmware hooks it needs: the timer and alarm sound, setting the clock, and reading the GPS position and setting the GPS update interval for the GPS logger.
+Until 30 November 2026 the fork was based on v2.7.26 (beta, upstream's 2.7 branch). The move to 2.8.3 brings upstream's 2.8 changes, among them packet signing (XEdDSA) with a choice of signing policy, AES-CCM encrypted channels, and a reworked MUI with new keyboard and focus handling and a new SD card storage layer. All the features below were carried over. Note that 2.8.3 is an **alpha** release.
+
+Coming from a 2.7 build:
+
+- The first boot on 2.8 migrates the saved settings; going back to a 2.7 build may not keep them.
+- 2.8 turns off position sharing on public channels and channels with the default key. Turn it back on per channel in the app if other nodes should see your position.
+
+The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses), apart from the small firmware hooks it needs: the timer and alarm sound, setting the clock, reading the GPS position and setting the GPS update interval for the GPS logger, keeping MUI working beside a phone connected over Bluetooth, taking the phone's time and location only when the user agrees, and reading GPT partitioned SD cards.
 
 ## What's different from Meshtastic
 
@@ -153,11 +160,13 @@ A time set by hand always replaces the current one, even if the phone set the ti
 
 ## Building
 
-Build with [PlatformIO](https://platformio.org/):
+Build with [PlatformIO](https://platformio.org/) Core 6.2.0 or newer:
 
 ```sh
 pio run -e t-deck-tft
 ```
+
+Since 2.8 the T-Deck build uses the pioarduino ESP32 platform, which first rebuilds the ESP-IDF libraries (the first build takes a while) and then runs PlatformIO again from its own environment in `~/.platformio/penv`. If that second step fails with "IncompatiblePlatform … depends on PlatformIO Core >=6.2.0", install a plain release there: `~/.platformio/penv/bin/python -m pip install 'platformio==6.2.0'`.
 
 The UI changes are kept as patches against the downloaded libraries:
 
@@ -166,14 +175,14 @@ The UI changes are kept as patches against the downloaded libraries:
 
 `bin/apply-lib-patches.py` applies them automatically before each build (and reverts and re-applies them when they change), so no manual steps are needed.
 
-The UI can also be run on a Linux desktop in an X11 window with the `native-tft` build.
+The UI can also be run on a Linux desktop in an X11 window with the `native-tft` build. On Fedora it needs, besides the packages upstream lists, `jsoncpp-devel` and `libcurl-devel`.
 
 ## Installing on a T-Deck
 
 - **With an SD card launcher** (such as [Bmorcelli's Launcher](https://github.com/bmorcelli/Launcher)): copy `.pio/build/t-deck-tft/firmware-t-deck-tft-<version>.bin` to the SD card and install it from the launcher.
 - **Over USB**: `pio run -e t-deck-tft -t upload`, or flash `firmware-t-deck-tft-<version>.factory.bin` at offset `0x0` with esptool for a fresh install.
 
-To use Loved ones, put your photos in a folder named `LOVED ONES` in the root of the SD card. The GPS logger needs the SD card too.
+To use Loved ones, put your photos in a folder named `LOVED ONES` in the root of the SD card. The GPS logger needs the SD card too. The card can be FAT32 or exFAT, with an MBR or a GPT partition table; the first FAT or exFAT data partition is used, so the card can hold other partitions as well.
 
 ## License and credits
 
