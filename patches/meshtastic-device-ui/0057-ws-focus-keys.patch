@@ -12,13 +12,13 @@
  
  extern const char *firmware_version;
  
-+// objects whose key handler uses the letters W and S itself (games, PIN pad, ...), so these letters
++// objects whose key handler uses the letters W, S, J or K itself (games, PIN pad, ...), so these letters
 +// don't move the focus there; in text fields they're typed anyway
 +constexpr lv_obj_flag_t LV_OBJ_FLAG_LETTER_KEYS = LV_OBJ_FLAG_USER_1;
 +
 +/**
-+ * @brief keyboards: W and S move the focus to the previous and next item, as rolling the trackball up and
-+ *        down does (in a widget being edited they send left and right, as the trackball does), and on a
++ * @brief keyboards: W and S (and Vim's K and J) move the focus to the previous and next item, as rolling
++ *        the trackball up and down does (in a widget being edited they send left and right, as the trackball does), and on a
 + *        slider A and D move it left and right; not in text fields or objects with
 + *        LV_OBJ_FLAG_LETTER_KEYS, there they stay letters
 + */
@@ -32,7 +32,8 @@
 +static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
 +{
 +    bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
-+    if (!slide && key != 'w' && key != 'W' && key != 's' && key != 'S')
++    bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
++    if (!slide && !up && key != 's' && key != 'S' && key != 'j' && key != 'J')
 +        return key;
 +    lv_group_t *group = lv_indev_get_group(indev);
 +    lv_obj_t *obj = group ? lv_group_get_focused(group) : nullptr;
@@ -41,7 +42,6 @@
 +    // A and D move a slider left and right, as the trackball does
 +    if (slide)
 +        return !lv_obj_has_class(obj, &lv_slider_class) ? key : key == 'a' || key == 'A' ? LV_KEY_LEFT : LV_KEY_RIGHT;
-+    bool up = key == 'w' || key == 'W';
 +    if (lv_group_get_editing(group))
 +        return up ? LV_KEY_LEFT : LV_KEY_RIGHT;
 +    return up ? LV_KEY_PREV : LV_KEY_NEXT;
@@ -79,7 +79,104 @@
  TFTView_320x240 *TFTView_320x240::gui = nullptr;
  lv_obj_t *TFTView_320x240::currentPanel = nullptr;
  lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
-@@ -8367,6 +8432,7 @@
+@@ -7001,8 +7066,34 @@
+         lv_group_focus_obj(chess.chain[i]);
+ }
+ 
++// a key in the games, in lower case and with Vim's H J K L as A S W D (left, down, up, right)
++static uint32_t gameKey(uint32_t key)
++{
++    static const char vim[] = "hjkl", wasd[] = "aswd";
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    const char *p = k && k < 0x80 ? strchr(vim, (int)k) : nullptr;
++    return p ? wasd[p - vim] : k;
++}
++
++// the arrow of a game key: W A S D and H J K L as the arrows, other keys as they are
++static uint32_t gameArrow(uint32_t key)
++{
++    switch (gameKey(key)) {
++    case 'a':
++        return LV_KEY_LEFT;
++    case 'd':
++        return LV_KEY_RIGHT;
++    case 'w':
++        return LV_KEY_UP;
++    case 's':
++        return LV_KEY_DOWN;
++    default:
++        return key;
++    }
++}
++
+ /**
+- * @brief keys: on the board the arrows move the cursor (Enter selects and moves, Backspace undoes,
++ * @brief keys: on the board the arrows, W A S D or H J K L move the cursor (Enter selects and moves, Backspace undoes,
+  *        Esc deselects or closes); on the buttons they go along them, Esc goes back
+  */
+ static void chessKeyEvent(lv_event_t *e)
+@@ -7010,6 +7101,7 @@
+     lv_obj_t *obj = lv_event_get_target_obj(e);
+     uint32_t key = lv_event_get_key(e);
+     if (obj == chess.board) {
++        key = gameArrow(key);
+         int col = chess.flipped ? 7 - chess.cursor % 8 : chess.cursor % 8, row = chess.flipped ? chess.cursor / 8 : 7 - chess.cursor / 8;
+         if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
+             col = std::max(0, std::min(7, col + (key == LV_KEY_RIGHT) - (key == LV_KEY_LEFT)));
+@@ -7260,6 +7352,7 @@
+         },
+         LV_EVENT_CLICKED, NULL);
+     lv_obj_add_event_cb(board, chessKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
+     lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(chess.board); }, LV_EVENT_FOCUSED, NULL);
+     lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(chess.board); }, LV_EVENT_DEFOCUSED, NULL);
+     lv_group_add_obj(lv_group_get_default(), board);
+@@ -7682,7 +7775,7 @@
+ }
+ 
+ /**
+- * @brief keys: on the board the arrows move the cursor, Enter or 1..9 (like the phone keypad: 1 is the
++ * @brief keys: on the board the arrows, W A S D or H J K L move the cursor, Enter or 1..9 (like the phone keypad: 1 is the
+  *        top left) puts your mark, Esc closes; on the buttons the arrows go along them, Esc goes back
+  */
+ static void tttKeyEvent(lv_event_t *e)
+@@ -7690,6 +7783,7 @@
+     lv_obj_t *obj = lv_event_get_target_obj(e);
+     uint32_t key = lv_event_get_key(e);
+     if (obj == ttt.board) {
++        key = gameArrow(key);
+         int col = ttt.cursor % 3, row = ttt.cursor / 3;
+         if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
+             col = std::max(0, std::min(2, col + (key == LV_KEY_RIGHT) - (key == LV_KEY_LEFT)));
+@@ -7843,6 +7937,7 @@
+         },
+         LV_EVENT_CLICKED, NULL);
+     lv_obj_add_event_cb(board, tttKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
+     lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ttt.board); }, LV_EVENT_FOCUSED, NULL);
+     lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ttt.board); }, LV_EVENT_DEFOCUSED, NULL);
+     lv_group_add_obj(lv_group_get_default(), board);
+@@ -8285,7 +8380,7 @@
+ }
+ 
+ /**
+- * @brief keys: on the field the arrows or W A S D move the selector, Enter (the trackball press) or
++ * @brief keys: on the field the arrows, W A S D or H J K L move the selector, Enter (the trackball press) or
+  *        Space opens the selected cell, F flags it (so does holding Enter), Esc closes; on the buttons
+  *        the arrows go along them, Esc goes back
+  */
+@@ -8293,8 +8388,8 @@
+ {
+     lv_obj_t *obj = lv_event_get_target_obj(e);
+     uint32_t key = lv_event_get_key(e);
+-    uint32_t k = key < 0x80 ? tolower(key) : key;
+-    // W A S D, Space and F act on the field also when one of the buttons has the focus
++    uint32_t k = gameKey(key);
++    // W A S D (H J K L), Space and F act on the field also when one of the buttons has the focus
+     if (obj != ms.board && strchr("wasdf ", (int)k) && k && lv_obj_has_flag(ms.newPage, LV_OBJ_FLAG_HIDDEN)) {
+         obj = ms.board;
+         lv_group_focus_obj(ms.board);
+@@ -8367,6 +8462,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
      lv_obj_add_event_cb(btn, msKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -87,7 +184,7 @@
      return btn;
  }
  
-@@ -8469,6 +8535,7 @@
+@@ -8469,6 +8565,7 @@
          },
          LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(board, msKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -95,7 +192,26 @@
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ms.board); }, LV_EVENT_FOCUSED, NULL);
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ms.board); }, LV_EVENT_DEFOCUSED, NULL);
      lv_group_add_obj(lv_group_get_default(), board);
-@@ -8802,6 +8869,7 @@
+@@ -8746,15 +8843,15 @@
+ }
+ 
+ /**
+- * @brief keys: on the field the arrows (the trackball) or W A S D steer, Space or Enter (the trackball
++ * @brief keys: on the field the arrows (the trackball), W A S D or H J K L steer, Space or Enter (the trackball
+  *        press) starts and pauses, Esc closes; on the buttons the arrows go along them, Esc goes back
+  */
+ static void snKeyEvent(lv_event_t *e)
+ {
+     lv_obj_t *obj = lv_event_get_target_obj(e);
+     uint32_t key = lv_event_get_key(e);
+-    uint32_t k = key < 0x80 ? tolower(key) : key;
+-    // W A S D and Space act on the field also when one of the buttons has the focus
++    uint32_t k = gameKey(key);
++    // W A S D (H J K L) and Space act on the field also when one of the buttons has the focus
+     if (obj != sn.board && strchr("wasd ", (int)k) && k) {
+         obj = sn.board;
+         lv_group_focus_obj(sn.board);
+@@ -8802,6 +8899,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
      lv_obj_add_event_cb(btn, snKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -103,7 +219,7 @@
      return btn;
  }
  
-@@ -8916,6 +8984,7 @@
+@@ -8916,6 +9014,7 @@
          },
          LV_EVENT_CLICKED, NULL);
      lv_obj_add_event_cb(board, snKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -111,7 +227,26 @@
      lv_group_add_obj(lv_group_get_default(), board);
  
      // right of the field: close, the score, the speed and start / pause
-@@ -9349,6 +9418,7 @@
+@@ -9288,15 +9387,15 @@
+ }
+ 
+ /**
+- * @brief keys: on the board left and right (the trackball, or A and D) select a column, Enter (the
+- *        trackball press), Space or S drops a piece in it, 1..7 drop in that column, Esc closes;
++ * @brief keys: on the board left and right (the trackball, A and D, or H and L) select a column, Enter (the
++ *        trackball press), Space, S or J drops a piece in it, 1..7 drop in that column, Esc closes;
+  *        on the buttons the arrows go along them, Esc goes back
+  */
+ static void c4KeyEvent(lv_event_t *e)
+ {
+     lv_obj_t *obj = lv_event_get_target_obj(e);
+     uint32_t key = lv_event_get_key(e);
+-    uint32_t k = key < 0x80 ? tolower(key) : key;
++    uint32_t k = gameKey(key);
+     // the board keys work also when one of the buttons has the focus
+     if (obj != c4.board && k && (strchr("ads ", (int)k) || (k >= '1' && k <= '7')) && lv_obj_has_flag(c4.newPage, LV_OBJ_FLAG_HIDDEN)) {
+         obj = c4.board;
+@@ -9349,6 +9448,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
      lv_obj_add_event_cb(btn, c4KeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -119,7 +254,7 @@
      return btn;
  }
  
-@@ -9457,6 +9527,7 @@
+@@ -9457,6 +9557,7 @@
          },
          LV_EVENT_CLICKED, NULL);
      lv_obj_add_event_cb(board, c4KeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -127,7 +262,37 @@
      lv_group_add_obj(lv_group_get_default(), board);
  
      // right of the board: close, the status, the level and new game
-@@ -9992,6 +10063,7 @@
+@@ -9891,7 +9992,7 @@
+ }
+ 
+ /**
+- * @brief keys: on the grid the arrows or W A S D move the selector, a number key puts that number,
++ * @brief keys: on the grid the arrows, W A S D or H J K L move the selector, a number key puts that number,
+  *        Space (or the trackball press) activates the cell; in an active cell a number key (or the
+  *        letter it's on) puts it, up and down change it, Space or the trackball press confirms, Esc
+  *        undoes; Esc closes; on the buttons the arrows go along them, Esc goes back
+@@ -9901,15 +10002,17 @@
+     lv_obj_t *obj = lv_event_get_target_obj(e);
+     uint32_t key = lv_event_get_key(e);
+     uint32_t k = key < 0x80 ? tolower(key) : key;
+-    // W A S D, Space and the numbers act on the grid also when one of the buttons has the focus
+-    if (obj != sd.board && ((k && strchr("wasd ", (int)k)) || sdDigitKey(k, false) >= 0) &&
++    // W A S D, H J K L, Space and the numbers act on the grid also when one of the buttons has the focus
++    if (obj != sd.board && ((k && strchr("wasdhjkl ", (int)k)) || sdDigitKey(k, false) >= 0) &&
+         lv_obj_has_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN)) {
+         obj = sd.board;
+         lv_group_focus_obj(sd.board);
+     }
+     if (obj == sd.board) {
+         int col = sd.cursor % 9, row = sd.cursor / 9;
+-        bool left = k == LV_KEY_LEFT, right = k == LV_KEY_RIGHT, up = k == LV_KEY_UP, down = k == LV_KEY_DOWN;
++        // H J K L (no digits on them) move also in an active cell, like the arrows
++        bool left = k == LV_KEY_LEFT || k == 'h', right = k == LV_KEY_RIGHT || k == 'l', up = k == LV_KEY_UP || k == 'k',
++             down = k == LV_KEY_DOWN || k == 'j';
+         int d = sdDigitKey(k, sd.active);
+         if (d >= 0) {
+             sdPut(d);
+@@ -9992,6 +10095,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
      lv_obj_add_event_cb(btn, sdKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -135,7 +300,7 @@
      return btn;
  }
  
-@@ -10066,6 +10138,7 @@
+@@ -10066,6 +10170,7 @@
          },
          LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(board, sdKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -143,7 +308,7 @@
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(sd.board); }, LV_EVENT_FOCUSED, NULL);
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(sd.board); }, LV_EVENT_DEFOCUSED, NULL);
      lv_group_add_obj(lv_group_get_default(), board);
-@@ -10851,6 +10924,7 @@
+@@ -10851,6 +10956,7 @@
      lv_obj_add_flag(ec.list, LV_OBJ_FLAG_CLICKABLE);
      lv_obj_add_event_cb(ec.list, ecDrawList, LV_EVENT_DRAW_MAIN_END, NULL);
      lv_obj_add_event_cb(ec.list, ecListEvent, LV_EVENT_ALL, NULL);
@@ -151,7 +316,15 @@
      lv_group_add_obj(lv_group_get_default(), ec.list);
  
      // on the right: the search, P, its order, k and kP
-@@ -11510,6 +11584,7 @@
+@@ -11496,6 +11602,7 @@
+             lv_event_stop_processing(e);
+         },
+         (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(dh.close, LV_OBJ_FLAG_LETTER_KEYS); // k goes to the k field
+ 
+     int32_t row2 = gap + 28 + 4, row3 = row2 + 18;
+     dh.status = ecLabel(panel, "", gap, row2, w - 2 * gap);
+@@ -11510,6 +11617,7 @@
      lv_obj_add_flag(dh.list, LV_OBJ_FLAG_CLICKABLE);
      lv_obj_add_event_cb(dh.list, dhDrawList, LV_EVENT_DRAW_MAIN_END, NULL);
      lv_obj_add_event_cb(dh.list, dhListEvent, LV_EVENT_ALL, NULL);
@@ -159,7 +332,7 @@
      lv_group_add_obj(lv_group_get_default(), dh.list);
  
      // on the right: the search, g, its order, k and g^k
-@@ -13574,6 +13649,7 @@
+@@ -13574,6 +13682,7 @@
      lv_obj_set_user_data(obj, state);
      state->finger.x = -1;
      lv_obj_add_event_cb(obj, swipePatternEvent, LV_EVENT_ALL, NULL);
@@ -167,7 +340,7 @@
      if (lv_group_get_default())
          lv_group_add_obj(lv_group_get_default(), obj);
      return obj;
-@@ -14228,6 +14304,7 @@
+@@ -14228,6 +14337,7 @@
      // screen
      lv_obj_add_event_cb(objects.calibration_screen, ui_event_calibration_screen_loaded, LV_EVENT_SCREEN_LOADED, (void *)7);
      lv_obj_add_event_cb(objects.screen_lock_button_matrix, ui_event_pin_screen_button, LV_EVENT_ALL, 0);
@@ -175,7 +348,7 @@
  
      lv_obj_add_event_cb(objects.settings_backup_checkbox, ui_event_backup_restore_radio_button, LV_EVENT_ALL, NULL);
      lv_obj_add_event_cb(objects.settings_restore_checkbox, ui_event_backup_restore_radio_button, LV_EVENT_ALL, NULL);
-@@ -16210,6 +16287,7 @@
+@@ -16210,6 +16320,7 @@
          lv_obj_center(l);
          lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
          lv_obj_add_event_cb(b, keys, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -183,7 +356,7 @@
          lv_group_add_obj(lv_group_get_default(), b);
          return b;
      };
-@@ -21198,6 +21276,7 @@
+@@ -21198,6 +21309,7 @@
  void TFTView_320x240::task_handler(void)
  {
      MeshtasticView::task_handler();
