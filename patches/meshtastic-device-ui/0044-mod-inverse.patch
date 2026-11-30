@@ -1,0 +1,224 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -411,6 +411,9 @@
+     void createRsaButton(void);
+     void createRsa(void);
+     static void ui_event_rsa(lv_event_t *e);
++    void createModInvButton(void);
++    void createModInv(void);
++    static void ui_event_mod_inv(lv_event_t *e);
+     void createHomeTabs(void);
+     static void ui_event_gps_overlay(lv_event_t *e);
+     void createModExpButton(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -11240,6 +11240,201 @@
+     lv_group_focus_obj(rsa.field[eRsaP]);
+ }
+ 
++// "Mod inverse": the multiplicative inverse of a mod m, the x with a * x ≡ 1 (mod m), found with the
++// extended Euclidean algorithm (rsaInverse); there is one only when a and m are coprime
++
++static struct {
++    lv_obj_t *button; // the app tile
++    lv_obj_t *panel;
++    lv_obj_t *field[2]; // a, modulus
++    lv_obj_t *result;
++    lv_obj_t *keyboard;
++} modInv;
++
++static void hideModInvKeyboard(void)
++{
++    lv_obj_add_flag(modInv.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_keyboard_set_textarea(modInv.keyboard, NULL);
++}
++
++static void closeModInv(void)
++{
++    hideModInvKeyboard();
++    lv_obj_add_flag(modInv.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(modInv.button);
++}
++
++static void updateModInv(void)
++{
++    const char *text[2];
++    for (int i = 0; i < 2; i++)
++        text[i] = lv_textarea_get_text(modInv.field[i]);
++    uint64_t a = strtoull(text[0], nullptr, 10), modulus = strtoull(text[1], nullptr, 10);
++    char buf[48] = "";
++    if (*text[0] && *text[1]) {
++        if (modulus < 2)
++            lv_snprintf(buf, sizeof(buf), "%s", _("modulus at least 2"));
++        else if (modulus > UINT32_MAX)
++            lv_snprintf(buf, sizeof(buf), _("modulus at most %lu"), (unsigned long)UINT32_MAX);
++        else if (uint64_t x = rsaInverse(a, modulus))
++            lv_snprintf(buf, sizeof(buf), "= %lu", (unsigned long)x);
++        else
++            lv_snprintf(buf, sizeof(buf), _("none: gcd = %lu"), (unsigned long)rsaGcd(a % modulus, modulus));
++    }
++    lv_label_set_text(modInv.result, buf);
++}
++
++static void modInvFieldEvent(lv_event_t *e)
++{
++    lv_obj_t *field = lv_event_get_target_obj(e);
++    int index = field == modInv.field[1];
++    switch (lv_event_get_code(e)) {
++    case LV_EVENT_VALUE_CHANGED:
++        updateModInv();
++        break;
++    case LV_EVENT_CLICKED:
++        // a tap opens the on-screen keyboard; Enter on the hardware keyboard clicks too
++        if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++            lv_keyboard_set_mode(modInv.keyboard, LV_KEYBOARD_MODE_NUMBER);
++            lv_keyboard_set_textarea(modInv.keyboard, field);
++            lv_obj_remove_flag(modInv.keyboard, LV_OBJ_FLAG_HIDDEN);
++        }
++        break;
++    case LV_EVENT_READY: {
++        // Enter (or the on-screen keyboard's OK): the other field
++        lv_obj_t *next = modInv.field[!index];
++        lv_group_focus_obj(next);
++        if (!lv_obj_has_flag(modInv.keyboard, LV_OBJ_FLAG_HIDDEN))
++            lv_keyboard_set_textarea(modInv.keyboard, next);
++        break;
++    }
++    case LV_EVENT_KEY: {
++        uint32_t key = lv_event_get_key(e);
++        if (key == LV_KEY_ESC) {
++            closeModInv();
++        } else {
++            // T-Deck letters with digits printed on them, as in the currency number fields
++            char digit = currencyKeyDigit(key);
++            if (digit)
++                lv_textarea_add_char(field, digit);
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++// the icon: a big x with a small -1 raised, in a 36 x 36 design
++static bool modInvIconShape(float x, float y)
++{
++    // distance from (x, y) to the segment a-b
++    auto segment = [x, y](float ax, float ay, float bx, float by) {
++        float dx = bx - ax, dy = by - ay;
++        float t = std::min(std::max(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy), 0.0f), 1.0f);
++        return std::hypot(ax + t * dx - x, ay + t * dy - y);
++    };
++    bool big = segment(4, 13, 20, 31) <= 1.8f || segment(20, 13, 4, 31) <= 1.8f;
++    bool minus = x >= 21 && x < 27 && y >= 8.5f && y < 10.5f;
++    bool one = (x >= 30 && x < 32 && y >= 4 && y < 16) || segment(27.5f, 7, 30.5f, 4.5f) <= 1;
++    return big || minus || one;
++}
++
++void TFTView_320x240::createModInvButton(void)
++{
++    static lv_image_dsc_t icon;
++    modInv.button = createAppTile(shapeIcon(icon, modInvIconShape), _("Mod inverse"), ui_event_mod_inv);
++}
++
++/**
++ * @brief the multiplicative inverse over the whole home panel, laid out as modular exponentiation:
++ *        a ^-1 mod modulus, the result below, and an on-screen keyboard
++ */
++void TFTView_320x240::createModInv(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    modInv.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 6, rowH = 30, row2 = gap + rowH + 8, row3 = row2 + rowH + 10;
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("Multiplicative inverse"));
++    lv_obj_set_pos(title, gap, gap + 7);
++    lv_obj_t *close = lv_btn_create(panel);
++    lv_obj_set_pos(close, w - gap - 40, gap);
++    lv_obj_set_size(close, 40, rowH);
++    lv_obj_set_style_bg_color(close, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(close, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(close, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(close, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_t *closeLabel = lv_label_create(close);
++    lv_label_set_text(closeLabel, "X");
++    lv_obj_center(closeLabel);
++    lv_obj_add_event_cb(close, [](lv_event_t *e) { closeModInv(); }, LV_EVENT_CLICKED, NULL);
++
++    // [a] ^-1 mod [modulus]
++    constexpr int32_t opW = 72;
++    int32_t fieldW = (w - 2 * gap - opW) / 2;
++    static const char *placeholder[] = {"a", "m"};
++    int32_t x = gap;
++    for (int i = 0; i < 2; i++) {
++        lv_obj_t *field = modInv.field[i] = lv_textarea_create(panel);
++        lv_textarea_set_one_line(field, true);
++        lv_textarea_set_max_length(field, 10);
++        lv_textarea_set_accepted_chars(field, "0123456789");
++        lv_textarea_set_placeholder_text(field, placeholder[i]);
++        lv_obj_set_pos(field, x, row2);
++        lv_obj_set_size(field, fieldW, rowH);
++        lv_obj_set_style_pad_ver(field, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_hor(field, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_scrollbar_mode(field, LV_SCROLLBAR_MODE_OFF);
++        lv_obj_add_event_cb(field, modInvFieldEvent, LV_EVENT_ALL, NULL);
++        x += fieldW;
++        if (i == 0) {
++            lv_obj_t *op = lv_label_create(panel);
++            lv_label_set_text(op, "^-1 mod");
++            lv_obj_set_width(op, opW);
++            lv_obj_set_style_text_align(op, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_pos(op, x, row2 + 7);
++            x += opW;
++        }
++    }
++    modInv.result = lv_label_create(panel);
++    lv_obj_set_pos(modInv.result, gap, row3);
++    lv_obj_set_width(modInv.result, w - 2 * gap);
++    lv_label_set_long_mode(modInv.result, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_font(modInv.result, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(modInv.result, "");
++
++    modInv.keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(modInv.keyboard, LV_PCT(100), h - row3 - 28);
++    lv_obj_align(modInv.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(modInv.keyboard, false);
++    copyKeyboardStyle(modInv.keyboard);
++    lv_obj_add_flag(modInv.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(modInv.keyboard, [](lv_event_t *e) { hideModInvKeyboard(); }, LV_EVENT_CANCEL, NULL);
++}
++
++void TFTView_320x240::ui_event_mod_inv(lv_event_t *e)
++{
++    if (!modInv.panel)
++        THIS->createModInv();
++    lv_obj_clear_flag(modInv.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(modInv.panel);
++    lv_group_focus_obj(modInv.field[0]);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -11614,6 +11809,7 @@
+     createConnect4Button();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
+     createModExpButton();
++    createModInvButton();
+     createEcdhButton();
+     createDhButton();
+     createRsaButton();
