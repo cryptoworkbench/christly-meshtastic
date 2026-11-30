@@ -1,0 +1,21 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -18815,12 +18815,13 @@
+         lv_obj_clear_flag(objects.home_bluetooth_button, LV_OBJ_FLAG_HIDDEN);
+         if (db.config.bluetooth.enabled) {
+             if (status.bluetooth.is_connected) {
+-                char buf[20];
+-                uint32_t mac = ownNode;
++                // a phone is connected, maybe still pairing: the PIN stays shown
+                 lv_obj_set_style_text_color(objects.home_bluetooth_label, colorLightGray, LV_PART_MAIN | LV_STATE_DEFAULT);
+-                sprintf(buf, "??:??:%02x:%02x:%02x:%02x", mac & 0xff, (mac & 0xff00) >> 8, (mac & 0xff0000) >> 16,
+-                        (mac & 0xff000000) >> 24);
+-                lv_label_set_text(objects.home_bluetooth_label, buf);
++                if (db.config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN)
++                    lv_label_set_text_fmt(objects.home_bluetooth_label, _("Connected, PIN %06u"),
++                                          (unsigned)db.config.bluetooth.fixed_pin);
++                else
++                    lv_label_set_text(objects.home_bluetooth_label, _("Connected"));
+                 lv_obj_set_style_bg_opa(objects.home_bluetooth_button, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+                 lv_obj_set_style_bg_img_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image,
+                                             LV_PART_MAIN | LV_STATE_DEFAULT);
