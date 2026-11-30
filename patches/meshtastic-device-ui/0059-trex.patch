@@ -1,0 +1,653 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -411,6 +411,9 @@
+     void createSudokuButton(void);
+     void createSudoku(void);
+     static void ui_event_sudoku(lv_event_t *e);
++    void createTrexButton(void);
++    void createTrex(void);
++    static void ui_event_trex(lv_event_t *e);
+     void createEcdhButton(void);
+     void createEcdh(void);
+     static void ui_event_ecdh(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -10242,6 +10242,630 @@
+     lv_group_focus_obj(sd.board);
+ }
+ 
++// "T-Rex": the dinosaur runs through the desert by itself; jump over the cacti and the low birds, duck
++// under the middle ones; it runs faster and faster, and the score is the distance
++
++static const char *trFile = "/prefs/uitrex.dat";
++constexpr int32_t trPx = 2;      // screen pixels per pixel of the pictures
++constexpr int32_t trDinoX = 14;  // the dinosaur's left side on the field
++constexpr float trGravity = 1700, trJumpSpeed = 500; // px/s², px/s
++constexpr float trStartSpeed = 150, trMaxSpeed = 400, trSpeedUp = 0.01f; // px/s, and px/s more per px run
++
++// the pictures, # is a pixel: the dinosaur standing (its body and its legs: still, two running steps),
++// ducking (its body and two steps) and the bird (wings up and down)
++static const char *trBody[16] = {
++    "..........########..", //
++    ".........##.########", //
++    ".........###########", //
++    ".........###########", //
++    ".........#####......", //
++    ".........########...", //
++    "#.......#####.......", //
++    "#......######.......", //
++    "##...########.......", //
++    "###.##########......", //
++    "#############.##....", //
++    "############...#....", //
++    ".##########.........", //
++    "..#########.........", //
++    "...#######..........", //
++    "....#####...........", //
++};
++static const char *trLegs[3][3] = {
++    {"....##.##...........", "....#...#...........", "....##..##.........."},
++    {"....##.##...........", "....#...##..........", "....##.............."},
++    {"....##.##...........", ".....##.#...........", ".......##..........."},
++};
++static const char *trDuckBody[8] = {
++    "...............#########", //
++    "#.....###########.######", //
++    "##..####################", //
++    "######################..", //
++    "####################....", //
++    ".################.##....", //
++    "..##############........", //
++    "...#####..####..........", //
++};
++static const char *trDuckLegs[2][2] = {
++    {"...##.....##............", "...#.......##..........."},
++    {"....##...##.............", ".....##..#.............."},
++};
++static const char *trBird[2][13] = {
++    {
++        "......#...........", //
++        "......##..........", //
++        "......###.........", //
++        "...#..####........", //
++        "..##..#####.......", //
++        ".################.", //
++        "##..############..", //
++        "......########....", //
++        "......#######.....", //
++        "..................", //
++        "..................", //
++        "..................", //
++        "..................", //
++    },
++    {
++        "..................", //
++        "..................", //
++        "..................", //
++        "...#..............", //
++        "..##..............", //
++        ".################.", //
++        "##..############..", //
++        "......########....", //
++        "......######......", //
++        "......#####.......", //
++        ".....###..........", //
++        ".....##...........", //
++        ".....#............", //
++    },
++};
++constexpr int trBirdW = 18, trBirdH = 13;
++static const int32_t trBirdHeights[3] = {4, 22, 44}; // its bottom above the ground: jump, duck, run under
++
++// a cactus as rectangles of pixels {left, bottom, right, top}, from its bottom left: small and large
++struct TrBlock {
++    int8_t x1, y1, x2, y2;
++};
++static const TrBlock trCacti[2][5] = {
++    {{2, 0, 4, 15}, {0, 6, 0, 11}, {0, 6, 2, 7}, {6, 8, 6, 13}, {4, 8, 6, 9}},
++    {{3, 0, 6, 22}, {0, 9, 1, 17}, {0, 9, 3, 11}, {8, 12, 9, 19}, {6, 12, 9, 14}},
++};
++static const int trCactusW[2] = {7, 10};
++
++struct TrObstacle {
++    float x;       // its left side on the field
++    uint8_t kind;  // 0 small cacti, 1 large cacti, 2 a bird
++    uint8_t count; // the cacti side by side, or the bird's height (0 to 2)
++};
++
++static struct {
++    float distance;  // run so far, in px
++    float height;    // the dinosaur's feet above the ground
++    float vy;        // and how fast it goes up
++    bool fastDrop;   // falls faster: down was pressed in the air
++    uint32_t duckUntil; // lv_tick_get() until which it ducks
++    std::vector<TrObstacle> obstacles;
++    float toNext;    // the run until the next obstacle comes
++    struct {
++        float x;
++        int32_t y;
++    } clouds[3];
++    uint8_t phase;   // 0 ready, 1 playing, 2 paused, 3 over
++    uint32_t last;   // lv_tick_get() of the last step
++    uint32_t overAt; // and when the game ended
++    uint32_t best;
++    int shown;       // the score on the status
++    lv_timer_t *timer;
++    lv_obj_t *button; // the app tile
++    lv_obj_t *panel, *board, *status, *startButton, *close;
++    std::vector<lv_obj_t *> chain;
++    int32_t fieldW, fieldH, groundY;
++    lv_area_t area; // the board's coordinates while it is drawn
++} tr;
++
++static int trScore(void)
++{
++    return tr.distance / 10;
++}
++
++static float trSpeed(void)
++{
++    return std::min(trMaxSpeed, trStartSpeed + tr.distance * trSpeedUp);
++}
++
++// "<best>\n"
++static void loadTr(void)
++{
++    tr.best = 0;
++    File file = fileSystem.open(trFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned best;
++        if (sscanf(head.c_str(), "%u", &best) == 1)
++            tr.best = best;
++    }
++}
++
++static void saveTr(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(trFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", trFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)tr.best);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void resetTr(void)
++{
++    tr.distance = tr.height = tr.vy = 0;
++    tr.fastDrop = false;
++    tr.duckUntil = 0;
++    tr.obstacles.clear();
++    tr.toNext = 100;
++    for (int i = 0; i < 3; i++)
++        tr.clouds[i] = {(float)(tr.fieldW * (i + 1) / 3 - 20), (int32_t)lv_rand(8, 40)};
++    tr.phase = 0;
++}
++
++static bool trDucking(void)
++{
++    return tr.height <= 0 && (int32_t)(tr.duckUntil - lv_tick_get()) > 0;
++}
++
++// the dinosaur's picture now: its rows from the top in rows, and how many there are
++static int trDinoRows(const char **rows)
++{
++    int step = (int)(tr.distance / 20) & 1;
++    if (trDucking()) {
++        std::copy(trDuckBody, trDuckBody + 8, rows);
++        std::copy(trDuckLegs[step], trDuckLegs[step] + 2, rows + 8);
++        return 10;
++    }
++    int legs = tr.phase == 1 && tr.height <= 0 ? 1 + step : 0;
++    std::copy(trBody, trBody + 16, rows);
++    std::copy(trLegs[legs], trLegs[legs] + 3, rows + 16);
++    return 19;
++}
++
++static int32_t trObstacleW(const TrObstacle &ob)
++{
++    return ob.kind == 2 ? trBirdW * trPx : (ob.count * (trCactusW[ob.kind] + 1) - 1) * trPx;
++}
++
++static int trWings(void)
++{
++    return lv_tick_get() / 200 % 2;
++}
++
++// whether a point of the field is in an obstacle
++static bool trObstacleAt(float x, float y)
++{
++    for (const TrObstacle &ob : tr.obstacles) {
++        if (x < ob.x || x >= ob.x + trObstacleW(ob))
++            continue;
++        if (ob.kind == 2) {
++            float top = tr.groundY - trBirdHeights[ob.count] - trBirdH * trPx;
++            int col = (x - ob.x) / trPx, row = std::floor((y - top) / trPx);
++            if (row >= 0 && row < trBirdH && trBird[trWings()][row][col] == '#')
++                return true;
++            continue;
++        }
++        for (int i = 0; i < ob.count; i++) {
++            float left = ob.x + i * (trCactusW[ob.kind] + 1) * trPx;
++            for (const TrBlock &b : trCacti[ob.kind])
++                if (x >= left + b.x1 * trPx && x < left + (b.x2 + 1) * trPx && y >= tr.groundY - (b.y2 + 1) * trPx &&
++                    y < tr.groundY - b.y1 * trPx)
++                    return true;
++        }
++    }
++    return false;
++}
++
++// whether the dinosaur touches an obstacle: one of its pixels with its middle in one
++static bool trHits(void)
++{
++    const char *rows[19];
++    int n = trDinoRows(rows);
++    float top = tr.groundY - tr.height - n * trPx;
++    for (int r = 0; r < n; r++)
++        for (int c = 0; rows[r][c]; c++)
++            if (rows[r][c] == '#' && trObstacleAt(trDinoX + c * trPx + trPx / 2.0f, top + r * trPx + trPx / 2.0f))
++                return true;
++    return false;
++}
++
++// a new obstacle at the right: cacti, and from 250 on also birds; the gap after it grows with the speed
++static void trSpawn(void)
++{
++    float speed = trSpeed();
++    TrObstacle ob = {(float)tr.fieldW, 0, 1};
++    uint32_t r = lv_rand(0, 99);
++    if (trScore() >= 250 && r < 25) {
++        ob.kind = 2;
++        ob.count = lv_rand(0, 2);
++    } else if (r < 65) {
++        ob.count = lv_rand(1, speed > 220 ? 3 : 2);
++    } else {
++        ob.kind = 1;
++        ob.count = lv_rand(1, speed > 260 ? 3 : speed > 190 ? 2 : 1);
++    }
++    tr.obstacles.push_back(ob);
++    tr.toNext = trObstacleW(ob) + 40 + speed * (0.6f + lv_rand(0, 70) / 100.0f);
++}
++
++static void showTrScore(void)
++{
++    static const char *phaseNames[] = {"Ready", "", "Paused", "Game over"};
++    char buf[80];
++    tr.shown = trScore();
++    lv_snprintf(buf, sizeof(buf), _("Score %d\nBest %u\n%s"), tr.shown, (unsigned)tr.best, _(phaseNames[tr.phase]));
++    lv_label_set_text(tr.status, buf);
++}
++
++static void updateTrStatus(void)
++{
++    if (!tr.panel)
++        return;
++    showTrScore();
++    lv_label_set_text(lv_obj_get_child(tr.startButton, 0), tr.phase == 1 ? _("Pause") : tr.phase == 3 ? _("Again") : _("Start"));
++    lv_obj_invalidate(tr.board);
++}
++
++static void trStartPause(void)
++{
++    if (tr.phase == 3)
++        resetTr();
++    tr.phase = tr.phase == 1 ? 2 : 1;
++    tr.last = lv_tick_get();
++    updateTrStatus();
++}
++
++// jumps when on the ground; also starts the game, or a new one a moment after the last one ended
++static void trJump(void)
++{
++    if (tr.phase == 3 && lv_tick_elaps(tr.overAt) < 600)
++        return;
++    if (tr.phase != 1)
++        trStartPause();
++    if (tr.height <= 0) {
++        tr.duckUntil = 0;
++        tr.vy = trJumpSpeed;
++        tr.height = 0.01f;
++    }
++}
++
++// ducks for a moment (held down, the key repeats), or in the air falls faster
++static void trDuck(void)
++{
++    if (tr.phase != 1)
++        return;
++    if (tr.height > 0)
++        tr.fastDrop = true;
++    tr.duckUntil = lv_tick_get() + 450;
++}
++
++// one step, while the game is open and playing
++static void trTick(lv_timer_t *timer)
++{
++    if (!tr.panel || lv_obj_has_flag(tr.panel, LV_OBJ_FLAG_HIDDEN) || tr.phase != 1)
++        return;
++    float dt = std::min(lv_tick_elaps(tr.last), (uint32_t)60) / 1000.0f;
++    tr.last = lv_tick_get();
++    float speed = trSpeed(), run = speed * dt;
++    tr.distance += run;
++    if (tr.height > 0) {
++        tr.vy -= trGravity * (tr.fastDrop ? 3 : 1) * dt;
++        tr.height += tr.vy * dt;
++        if (tr.height <= 0) {
++            tr.height = tr.vy = 0;
++            tr.fastDrop = false;
++        }
++    }
++    for (TrObstacle &ob : tr.obstacles)
++        ob.x -= run;
++    tr.obstacles.erase(std::remove_if(tr.obstacles.begin(), tr.obstacles.end(),
++                                      [](const TrObstacle &ob) { return ob.x + trObstacleW(ob) < 0; }),
++                       tr.obstacles.end());
++    tr.toNext -= run;
++    if (tr.toNext <= 0)
++        trSpawn();
++    for (auto &cloud : tr.clouds) {
++        cloud.x -= run * 0.15f;
++        if (cloud.x < -40) {
++            cloud.x = tr.fieldW + lv_rand(0, 60);
++            cloud.y = lv_rand(8, 40);
++        }
++    }
++
++    if (trHits()) {
++        tr.phase = 3;
++        tr.overAt = lv_tick_get();
++        if ((uint32_t)trScore() > tr.best) {
++            tr.best = trScore();
++            saveTr();
++        }
++        updateTrStatus();
++        return;
++    }
++    if (trScore() / 5 != tr.shown / 5)
++        showTrScore();
++    lv_obj_invalidate(tr.board);
++}
++
++static void closeTr(void)
++{
++    if (tr.phase == 1)
++        tr.phase = 2;
++    lv_obj_add_flag(tr.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(tr.button);
++}
++
++// a rectangle of the field (from its top left, the corners included), cut off at its sides
++static void trFill(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, int32_t x1, int32_t y1, int32_t x2, int32_t y2)
++{
++    lv_area_t a = {tr.area.x1 + x1, tr.area.y1 + y1, tr.area.x1 + x2, tr.area.y1 + y2}, cut;
++    if (lv_area_intersect(&cut, &a, &tr.area))
++        lv_draw_rect(layer, rect, &cut);
++}
++
++// a picture with its top left at x, y of the field, a rectangle for each run of pixels in a row
++static void trPicture(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const char *const *rows, int n, int32_t x, int32_t y)
++{
++    for (int r = 0; r < n; r++)
++        for (int c = 0; rows[r][c];) {
++            if (rows[r][c] != '#') {
++                c++;
++                continue;
++            }
++            int start = c;
++            while (rows[r][c] == '#')
++                c++;
++            trFill(layer, rect, x + start * trPx, y + r * trPx, x + c * trPx - 1, y + (r + 1) * trPx - 1);
++        }
++}
++
++/**
++ * @brief draws the field: the sky with clouds, the ground with pebbles going by, the obstacles and the
++ *        dinosaur
++ */
++static void trDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_obj_get_coords(tr.board, &tr.area);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff23272e);
++    rect.radius = 4;
++    lv_draw_rect(layer, &rect, &tr.area);
++
++    rect.bg_color = lv_color_hex(0xff3a4049);
++    rect.radius = LV_RADIUS_CIRCLE;
++    for (auto &cloud : tr.clouds) {
++        int32_t x = cloud.x, y = cloud.y;
++        trFill(layer, &rect, x, y + 5, x + 33, y + 12);
++        trFill(layer, &rect, x + 8, y, x + 22, y + 10);
++    }
++
++    // the ground, and its pebbles at fixed places along the way
++    int32_t g = tr.groundY;
++    rect.radius = 0;
++    rect.bg_color = lv_color_hex(0xffb09a70);
++    trFill(layer, &rect, 0, g - 1, tr.fieldW - 1, g);
++    rect.bg_color = lv_color_hex(0xff7a6a50);
++    int32_t run = tr.distance;
++    for (int32_t k = run / 16; k * 16 - run < tr.fieldW; k++) {
++        uint32_t h = (uint32_t)k * 2654435761u;
++        if ((h >> 28) < 6) {
++            int32_t x = k * 16 - run + (h >> 8 & 7), y = g + 3 + (h >> 12 & 3) * 2;
++            trFill(layer, &rect, x, y, x + 1 + (h >> 16 & 3), y);
++        }
++    }
++
++    for (const TrObstacle &ob : tr.obstacles) {
++        int32_t x = ob.x;
++        if (ob.kind == 2) {
++            rect.bg_color = lv_color_hex(0xffc9a06a);
++            trPicture(layer, &rect, trBird[trWings()], trBirdH, x, g - trBirdHeights[ob.count] - trBirdH * trPx);
++            continue;
++        }
++        rect.bg_color = lv_color_hex(0xff4f9a4a);
++        rect.radius = 2;
++        for (int i = 0; i < ob.count; i++) {
++            int32_t left = x + i * (trCactusW[ob.kind] + 1) * trPx;
++            for (const TrBlock &b : trCacti[ob.kind])
++                trFill(layer, &rect, left + b.x1 * trPx, g - (b.y2 + 1) * trPx, left + (b.x2 + 1) * trPx - 1, g - b.y1 * trPx - 1);
++        }
++        rect.radius = 0;
++    }
++
++    const char *rows[19];
++    int n = trDinoRows(rows);
++    rect.bg_color = lv_color_hex(tr.phase == 3 ? 0xffe08060 : 0xffe0e0d8);
++    trPicture(layer, &rect, rows, n, trDinoX, g - (int32_t)tr.height - n * trPx);
++}
++
++static void moveTrFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(tr.chain.begin(), tr.chain.end(), obj);
++    if (it == tr.chain.end())
++        return;
++    int32_t i = it - tr.chain.begin() + step;
++    if (i >= 0 && i < (int32_t)tr.chain.size())
++        lv_group_focus_obj(tr.chain[i]);
++}
++
++/**
++ * @brief keys: on the field up (the trackball), W, K or Space jumps, down, S or J ducks, Enter (the
++ *        trackball press) jumps too, P pauses, Esc closes; on the buttons the arrows go along them, Esc
++ *        goes back
++ */
++static void trKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // W S (K J), P and Space act on the field also when one of the buttons has the focus
++    if (obj != tr.board && strchr("wsp ", (int)k) && k) {
++        obj = tr.board;
++        lv_group_focus_obj(tr.board);
++    }
++    if (obj == tr.board) {
++        if (k == LV_KEY_UP || k == 'w' || k == ' ')
++            trJump();
++        else if (k == LV_KEY_DOWN || k == 's')
++            trDuck();
++        else if (k == 'p')
++            trStartPause();
++        else if (k == LV_KEY_ESC)
++            closeTr();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(tr.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveTrFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *trButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, trKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++// the icon: the dinosaur standing, at 1.6 per pixel in the 36 x 36 design
++static bool trIconShape(float x, float y)
++{
++    int col = std::floor((x - 2) / 1.6f), row = std::floor((y - 3) / 1.6f);
++    if (col < 0 || col >= 20 || row < 0 || row >= 19)
++        return false;
++    return (row < 16 ? trBody[row] : trLegs[0][row - 16])[col] == '#';
++}
++
++void TFTView_320x240::createTrexButton(void)
++{
++    static lv_image_dsc_t icon;
++    tr.button = createAppTile(shapeIcon(icon, trIconShape), _("T-Rex"), ui_event_trex);
++    loadTr();
++    tr.timer = lv_timer_create(trTick, 30, NULL);
++}
++
++/**
++ * @brief T-Rex over the whole home panel: the field on the left, the score and the buttons on the right
++ */
++void TFTView_320x240::createTrex(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    tr.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    // the field no higher than the jumps need, so that less of the screen is redrawn at each step
++    constexpr int32_t gap = 4, sideW = 58;
++    tr.fieldW = w - 3 * gap - sideW;
++    tr.fieldH = std::min(h - 2 * gap, (int32_t)140);
++    tr.groundY = tr.fieldH - 14;
++    lv_obj_t *board = tr.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, (h - tr.fieldH) / 2);
++    lv_obj_set_size(board, tr.fieldW, tr.fieldH);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(board, trDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a touch in the lowest third ducks (as long as it lasts), elsewhere it jumps; Enter jumps
++            lv_event_code_t code = lv_event_get_code(e);
++            if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING)
++                return;
++            lv_indev_t *indev = lv_indev_active();
++            bool touch = indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER;
++            bool pressed = code == LV_EVENT_PRESSED;
++            if (!touch) {
++                if (pressed)
++                    trJump();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(tr.board, &a);
++            if (pt.y > a.y1 + tr.fieldH * 2 / 3)
++                trDuck();
++            else if (pressed)
++                trJump();
++        },
++        LV_EVENT_ALL, NULL);
++    lv_obj_add_event_cb(board, trKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // right of the field: close, the score and start / pause
++    int32_t x = gap + tr.fieldW + gap, sw = w - x - gap, bh = 28;
++    tr.close = trButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeTr(); });
++    tr.status = lv_label_create(panel);
++    lv_obj_set_width(tr.status, sw);
++    lv_label_set_long_mode(tr.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(tr.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(tr.status, x, gap + bh + 6);
++    tr.startButton = trButton(panel, "", x, h - gap - bh, sw, bh, [](lv_event_t *e) {
++        trStartPause();
++        lv_group_focus_obj(tr.board);
++    });
++
++    tr.chain = {board, tr.close, tr.startButton};
++    resetTr();
++}
++
++void TFTView_320x240::ui_event_trex(lv_event_t *e)
++{
++    if (!tr.panel)
++        THIS->createTrex();
++    lv_obj_clear_flag(tr.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(tr.panel);
++    updateTrStatus();
++    lv_group_focus_obj(tr.board);
++}
++
+ // "ECDH": the points of an elliptic curve y² = x³ + ax + b over the integers mod a prime p, and k times
+ // one of them, the step at the heart of elliptic curve Diffie-Hellman; the points are listed by x, then
+ // y, and a search jumps to a point
+@@ -13014,6 +13638,7 @@
+     createSnakeButton();
+     createConnect4Button();
+     createSudokuButton();
++    createTrexButton();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
+     createModExpButton();
+     createModInvButton();
