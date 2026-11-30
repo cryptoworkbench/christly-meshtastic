@@ -62,6 +62,8 @@ void PhoneAPI::handleStartConfig()
 {
     // Must be before setting state (because state is how we know !connected)
     if (!isConnected()) {
+        if (api_type != TYPE_PACKET)
+            service->externalClients++;
         onConnectionChanged(true);
         observe(&service->fromNumChanged);
 #ifdef FSCom
@@ -126,6 +128,8 @@ void PhoneAPI::close()
         service->api_state = service->STATE_DISCONNECTED;
 
     if (state != STATE_SEND_NOTHING) {
+        if (api_type != TYPE_PACKET && service->externalClients > 0)
+            service->externalClients--;
         state = STATE_SEND_NOTHING;
         resetReadIndex();
         unobserve(&service->fromNumChanged);
@@ -770,7 +774,7 @@ bool PhoneAPI::available()
 #endif
 
         if (!packetForPhone)
-            packetForPhone = service->getForPhone();
+            packetForPhone = api_type == TYPE_PACKET ? service->getForUI() : service->getForPhone();
         hasPacket = !!packetForPhone;
         return hasPacket;
     }

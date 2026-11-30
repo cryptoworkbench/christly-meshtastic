@@ -20,23 +20,14 @@ PacketAPI::PacketAPI(PacketServer *_server)
     : concurrency::OSThread("PacketAPI"), isConnected(false), programmingMode(false), server(_server)
 {
     api_type = TYPE_PACKET;
+    MeshService::hasUIClient = true;
 }
 
 int32_t PacketAPI::runOnce()
 {
-    bool success = false;
-#ifndef ARCH_PORTDUINO
-    if (config.bluetooth.enabled) {
-        if (!programmingMode) {
-            // in programmingMode we don't send any packets to the client except this one notify
-            programmingMode = true;
-            success = notifyProgrammingMode();
-        }
-    } else
-#endif
-    {
-        success = sendPacket();
-    }
+    // the screen keeps working with Bluetooth on (no programming mode): a phone gets its own copy of the
+    // packets (see MeshService::sendToPhone)
+    bool success = sendPacket();
     success |= receivePacket();
     return success ? 10 : 50;
 }
@@ -63,6 +54,7 @@ bool PacketAPI::receivePacket(void)
             mp->transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API;
             printPacket("PACKET FROM QUEUE", mp);
             service->handleToRadio(*mp);
+            service->noteUIRequest(mp->id);
             break;
         }
         case meshtastic_ToRadio_want_config_id_tag: {

@@ -1,0 +1,74 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -13905,6 +13905,32 @@
+     lv_obj_add_event_cb(objects.home_lora_button, this->ui_event_LoRaButton, LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_bell_button, this->ui_event_BellButton, LV_EVENT_ALL, NULL);
+     lv_obj_add_event_cb(objects.home_location_button, this->ui_event_LocationButton, LV_EVENT_LONG_PRESSED, NULL);
++    // a long press on the Bluetooth line turns Bluetooth on or off (the device restarts for it); the screen
++    // keeps working beside a connected app; it pairs with a fixed PIN, shown on that line, as the screen
++    // can't show a random one; WiFi goes off with it, the radio can't do both
++    lv_obj_add_event_cb(
++        objects.home_bluetooth_button,
++        [](lv_event_t *e) {
++            if (!THIS->configComplete)
++                return;
++            meshtastic_Config_BluetoothConfig &bluetooth = THIS->db.config.bluetooth;
++            bluetooth.enabled = !bluetooth.enabled;
++            if (bluetooth.enabled) {
++                meshtastic_Config_NetworkConfig &network = THIS->db.config.network;
++                if (network.wifi_enabled) {
++                    network.wifi_enabled = false;
++                    THIS->controller->sendConfig(meshtastic_Config_NetworkConfig{network});
++                }
++                if (bluetooth.mode != meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN || bluetooth.fixed_pin < 100000 ||
++                    bluetooth.fixed_pin > 999999 || bluetooth.fixed_pin == 123456) {
++                    bluetooth.mode = meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN;
++                    bluetooth.fixed_pin = random(100000, 999999);
++                }
++            }
++            THIS->controller->sendConfig(meshtastic_Config_BluetoothConfig{bluetooth}, THIS->ownNode);
++            THIS->notifyReboot(true);
++        },
++        LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_wlan_button, this->ui_event_WLANButton, LV_EVENT_LONG_PRESSED, NULL);
+     lv_obj_add_event_cb(objects.home_mqtt_button, this->ui_event_MQTTButton, LV_EVENT_ALL, NULL);
+     lv_obj_add_event_cb(objects.home_sd_card_button, this->ui_event_SDCardButton, LV_EVENT_CLICKED, NULL);
+@@ -18784,6 +18810,9 @@
+     }
+ 
+     if (status.has_bluetooth) {
++        // the Bluetooth line, hidden in the layout (Bluetooth used to stop the screen), with its on / off
++        lv_obj_clear_flag(objects.home_bluetooth_label, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_clear_flag(objects.home_bluetooth_button, LV_OBJ_FLAG_HIDDEN);
+         if (db.config.bluetooth.enabled) {
+             if (status.bluetooth.is_connected) {
+                 char buf[20];
+@@ -18796,12 +18825,18 @@
+                 lv_obj_set_style_bg_img_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image,
+                                             LV_PART_MAIN | LV_STATE_DEFAULT);
+             } else {
++                // waiting for the app: the PIN to pair with
++                if (db.config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN)
++                    lv_label_set_text_fmt(objects.home_bluetooth_label, "PIN %06u", (unsigned)db.config.bluetooth.fixed_pin);
++                else
++                    lv_label_set_text(objects.home_bluetooth_label, _("Bluetooth on"));
+                 lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN | LV_STATE_DEFAULT);
+                 lv_obj_set_style_bg_img_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image,
+                                             LV_PART_MAIN | LV_STATE_DEFAULT);
+                 lv_obj_set_style_bg_img_recolor_opa(objects.home_bluetooth_button, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+             }
+         } else {
++            lv_label_set_text(objects.home_bluetooth_label, _("Bluetooth off"));
+             lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN | LV_STATE_DEFAULT);
+             lv_obj_set_style_bg_img_src(objects.home_bluetooth_button, &img_home_bluetooth_off_button_image,
+                                         LV_PART_MAIN | LV_STATE_DEFAULT);
+@@ -21014,7 +21049,8 @@
+                 lastrun10 = curtime;
+                 updateFreeMem();
+ 
+-                if ((db.config.network.wifi_enabled || db.module_config.mqtt.enabled) && !displaydriver->isPowersaving()) {
++                // also for the Bluetooth line, which shows whether the app is connected
++                if (!displaydriver->isPowersaving()) {
+                     controller->requestDeviceConnectionStatus();
+                 }
+             }

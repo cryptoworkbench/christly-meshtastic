@@ -65,9 +65,11 @@ Allocator<meshtastic_QueueStatus> &queueStatusPool = staticQueueStatusPool;
 
 #include "Router.h"
 
+bool MeshService::hasUIClient = false;
+
 MeshService::MeshService()
 #ifdef ARCH_PORTDUINO
-    : toPhoneQueue(MAX_RX_TOPHONE), toPhoneQueueStatusQueue(MAX_RX_QUEUESTATUS_TOPHONE),
+    : toPhoneQueue(MAX_RX_TOPHONE), toUIQueue(MAX_RX_TOPHONE), toPhoneQueueStatusQueue(MAX_RX_QUEUESTATUS_TOPHONE),
       toPhoneMqttProxyQueue(MAX_RX_MQTTPROXY_TOPHONE), toPhoneClientNotificationQueue(MAX_RX_NOTIFICATION_TOPHONE)
 #endif
 {
@@ -316,26 +318,43 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
 #endif
 #endif
 
-    if (toPhoneQueue.numFree() == 0) {
+    if (hasUIClient) {
+        // MUI gets the packet, and a connected phone a copy of it, unless it answers MUI
+        if (externalClients > 0 && !(p->which_payload_variant == meshtastic_MeshPacket_decoded_tag &&
+                                     isUIRequest(p->decoded.request_id))) {
+            meshtastic_MeshPacket *copy = packetPool.allocCopy(*p, 0);
+            if (copy)
+                enqueueToPhone(toPhoneQueue, copy);
+            else
+                LOG_WARN("No memory for the phone's copy of a packet");
+        }
+        enqueueToPhone(toUIQueue, p);
+    } else {
+        enqueueToPhone(toPhoneQueue, p);
+    }
+    fromNum++;
+}
+
+template <typename Q> void MeshService::enqueueToPhone(Q &queue, meshtastic_MeshPacket *p)
+{
+    if (queue.numFree() == 0) {
         if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP ||
             p->decoded.portnum == meshtastic_PortNum_RANGE_TEST_APP) {
             LOG_WARN("ToPhone queue is full, discard oldest");
-            meshtastic_MeshPacket *d = toPhoneQueue.dequeuePtr(0);
+            meshtastic_MeshPacket *d = queue.dequeuePtr(0);
             if (d)
                 releaseToPool(d);
         } else {
             LOG_WARN("ToPhone queue is full, drop packet");
             releaseToPool(p);
-            fromNum++; // Make sure to notify observers in case they are reconnected so they can get the packets
             return;
         }
     }
 
-    if (toPhoneQueue.enqueue(p, 0) == false) {
+    if (queue.enqueue(p, 0) == false) {
         LOG_CRIT("Failed to queue a packet into toPhoneQueue!");
         abort();
     }
-    fromNum++;
 }
 
 void MeshService::sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage *m)
@@ -450,7 +469,7 @@ int MeshService::onGPSChanged(const meshtastic::GPSStatus *newStatus)
 #endif
 bool MeshService::isToPhoneQueueEmpty()
 {
-    return toPhoneQueue.isEmpty();
+    return toPhoneQueue.isEmpty() && (!hasUIClient || toUIQueue.isEmpty());
 }
 
 uint32_t MeshService::GetTimeSinceMeshPacket(const meshtastic_MeshPacket *mp)

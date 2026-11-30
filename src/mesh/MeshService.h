@@ -1,5 +1,8 @@
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+
 #include <Arduino.h>
 #include <assert.h>
 #include <string>
@@ -46,6 +49,13 @@ class MeshService
     PointerQueue<meshtastic_MeshPacket> toPhoneQueue;
 #else
     StaticPointerQueue<meshtastic_MeshPacket, MAX_RX_TOPHONE> toPhoneQueue;
+#endif
+
+    /// received packets waiting for the screen's own API client (MUI), which gets every packet beside the phone
+#ifdef ARCH_PORTDUINO
+    PointerQueue<meshtastic_MeshPacket> toUIQueue;
+#else
+    StaticPointerQueue<meshtastic_MeshPacket, MAX_RX_TOPHONE> toUIQueue;
 #endif
 
     // keep list of QueueStatus packets to be send to the phone
@@ -117,6 +127,26 @@ class MeshService
     /// last few packets if needs to.
     meshtastic_MeshPacket *getForPhone() { return toPhoneQueue.dequeuePtr(0); }
 
+    /// MUI, the screen's own API client (set by PacketAPI, before the service exists): it gets its own copy
+    /// of the received packets, so a phone can be connected beside it
+    static bool hasUIClient;
+    /// connected API clients other than MUI (phone over BLE, WiFi, serial ...)
+    std::atomic<int> externalClients{0};
+
+    /// Return the next packet destined to MUI
+    meshtastic_MeshPacket *getForUI() { return hasUIClient ? toUIQueue.dequeuePtr(0) : getForPhone(); }
+
+    /// the last packets MUI sent: the answers to them go to MUI only, not to the phone
+    void noteUIRequest(PacketId id)
+    {
+        uiRequestIds[uiRequestNext] = id;
+        uiRequestNext = (uiRequestNext + 1) % uiRequestCount;
+    }
+    bool isUIRequest(PacketId id) const
+    {
+        return id && std::find(uiRequestIds, uiRequestIds + uiRequestCount, id) != uiRequestIds + uiRequestCount;
+    }
+
     /// Allows the bluetooth handler to free packets after they have been sent
     void releaseToPool(meshtastic_MeshPacket *p) { packetPool.release(p); }
 
@@ -174,6 +204,14 @@ class MeshService
 
     /// Send a packet to the phone
     void sendToPhone(meshtastic_MeshPacket *p);
+
+    /// puts a packet in one of the queues for API clients; when the queue is full the oldest text message goes,
+    /// or else the packet
+    template <typename Q> void enqueueToPhone(Q &queue, meshtastic_MeshPacket *p);
+
+    static constexpr int uiRequestCount = 16;
+    PacketId uiRequestIds[uiRequestCount] = {};
+    int uiRequestNext = 0;
 
     /// Send an MQTT message to the phone for client proxying
     virtual void sendMqttMessageToClientProxy(meshtastic_MqttClientProxyMessage *m);
