@@ -1,0 +1,65 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -5062,6 +5062,20 @@
+ }
+ 
+ // a scrolling list of rows, each a button with a title and a line below it, and optionally a switch
++/**
++ * @brief the note of a list (No SD card, No GPS fix yet, ...): in place of an empty list, or above the
++ *        list, which then moves down a line so the note doesn't cover its first row
++ */
++static void setGpsNote(lv_obj_t *note, lv_obj_t *list, const char *text)
++{
++    lv_label_set_text(note, text);
++    int32_t noteY = lv_obj_get_style_y(note, LV_PART_MAIN), top = noteY - 8; // the list's own place
++    int32_t bottom = lv_obj_get_style_y(list, LV_PART_MAIN) + lv_obj_get_style_height(list, LV_PART_MAIN);
++    int32_t y = *text && lv_obj_get_child_count(list) ? noteY + lv_font_get_line_height(lv_obj_get_style_text_font(note, LV_PART_MAIN)) + 2 : top;
++    lv_obj_set_y(list, y);
++    lv_obj_set_height(list, bottom - y);
++}
++
+ static lv_obj_t *gpsListRow(lv_obj_t *list, const char *title, const char *detail, lv_event_cb_t cb, uintptr_t data,
+                             lv_obj_t **sw = nullptr, bool on = false, lv_event_cb_t swCb = nullptr)
+ {
+@@ -5201,9 +5215,9 @@
+             target = btn;
+     }
+     if (!gpsView->hasSdCard())
+-        lv_label_set_text(gpsLog.trackNote, _("No SD card"));
++        setGpsNote(gpsLog.trackNote, gpsLog.trackList, _("No SD card"));
+     else
+-        lv_label_set_text(gpsLog.trackNote, gpsLog.tracks.empty() ? _("No saved tracks yet") : "");
++        setGpsNote(gpsLog.trackNote, gpsLog.trackList, gpsLog.tracks.empty() ? _("No saved tracks yet") : "");
+     lv_group_focus_obj(target ? target : gpsLog.tab[1]);
+ }
+ 
+@@ -5345,9 +5359,9 @@
+             target = btn;
+     }
+     if (!gpsView->hasSdCard())
+-        lv_label_set_text(gpsLog.pointNote, _("No SD card"));
++        setGpsNote(gpsLog.pointNote, gpsLog.pointList, _("No SD card"));
+     else
+-        lv_label_set_text(gpsLog.pointNote, gpsLog.savedPoints.empty() ? _("No saved points yet") : "");
++        setGpsNote(gpsLog.pointNote, gpsLog.pointList, gpsLog.savedPoints.empty() ? _("No saved points yet") : "");
+     lv_group_focus_obj(target ? target : gpsLog.tab[2]);
+ }
+ 
+@@ -5356,7 +5370,7 @@
+     int32_t lat, lon, alt;
+     uint32_t time, sats;
+     if (!getGpsFix || !getGpsFix(&lat, &lon, &alt, &time, &sats)) {
+-        lv_label_set_text(gpsLog.pointNote, _("No GPS fix yet"));
++        setGpsNote(gpsLog.pointNote, gpsLog.pointList, _("No GPS fix yet"));
+         return;
+     }
+     uint32_t number = 1;
+@@ -5375,7 +5389,7 @@
+     gpsLog.savedPoints.push_back({time, lat, lon, alt, name});
+     if (!savePoints()) {
+         gpsLog.savedPoints.pop_back();
+-        lv_label_set_text(gpsLog.pointNote, _("Cannot write to the SD card"));
++        setGpsNote(gpsLog.pointNote, gpsLog.pointList, _("Cannot write to the SD card"));
+         return;
+     }
+     invalidateGpsMap();
