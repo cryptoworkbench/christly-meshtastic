@@ -75,7 +75,7 @@
 +}
 +
 +/**
-+ * @brief the tab bar at the top of the home panel: "Apps" and "Home", each half of it wide (big
++ * @brief the tab bar at the top of the home panel: "Apps" and "Info", each half of it wide (big
 + *        enough for a finger); the containers of the two tabs move down below it
 + */
 +void TFTView_320x240::createHomeTabs(void)
@@ -83,7 +83,7 @@
 +    lv_obj_t *home = objects.home_panel;
 +    lv_obj_update_layout(home);
 +    int32_t w = lv_obj_get_content_width(home), h = lv_obj_get_content_height(home);
-+    static const char *names[] = {"Apps", "Home"};
++    static const char *names[] = {"Apps", "Info"};
 +    for (int i = 0; i < 2; i++) {
 +        lv_obj_t *btn = homeTab[i] = lv_btn_create(home);
 +        lv_obj_set_pos(btn, i * (w / 2 + 2), 0);
