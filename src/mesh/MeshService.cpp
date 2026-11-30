@@ -335,6 +335,21 @@ void MeshService::sendToPhone(meshtastic_MeshPacket *p)
     fromNum++;
 }
 
+void MeshService::copyToUI(const meshtastic_MeshPacket &p)
+{
+    if (!hasUIClient || p.which_payload_variant != meshtastic_MeshPacket_decoded_tag ||
+        p.decoded.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP)
+        return;
+    meshtastic_MeshPacket *copy = packetPool.allocCopy(p, 0);
+    if (!copy) {
+        LOG_WARN("No memory for MUI's copy of a phone message");
+        return;
+    }
+    copy->from = nodeDB->getNodeNum();
+    enqueueToPhone(toUIQueue, copy);
+    fromNum++;
+}
+
 template <typename Q> void MeshService::enqueueToPhone(Q &queue, meshtastic_MeshPacket *p)
 {
     if (queue.numFree() == 0) {

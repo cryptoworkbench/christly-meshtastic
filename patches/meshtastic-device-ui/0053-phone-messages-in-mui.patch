@@ -1,0 +1,19 @@
+--- a/source/graphics/common/ViewController.cpp
++++ b/source/graphics/common/ViewController.cpp
+@@ -943,6 +943,16 @@
+             ILOG_WARN("ignoring message with invalid channel %d", (int)p.channel);
+             break;
+         }
++        if (p.from == myNodeNum && p.decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
++            // sent by a connected phone: show it as our own message in the chat
++            uint32_t len = std::min<uint32_t>(p.decoded.payload.size, messagePayloadSize - 1);
++            LogMessageEnv msg(myNodeNum, p.to, p.channel, time, LogMessage::eDefault, false, len,
++                              (const uint8_t *)p.decoded.payload.bytes);
++            msg.bytes[len] = 0;
++            view->restoreMessage(msg);
++            log.write(msg);
++            break;
++        }
+         view->newMessage(p.from, p.to, p.channel, (const char *)p.decoded.payload.bytes, time);
+         log.write(LogMessageEnv(p.from, p.to, p.channel, time, LogMessage::eDefault, false, p.decoded.payload.size,
+                                 (const uint8_t *)p.decoded.payload.bytes));

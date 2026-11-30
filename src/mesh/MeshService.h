@@ -136,6 +136,9 @@ class MeshService
     /// Return the next packet destined to MUI
     meshtastic_MeshPacket *getForUI() { return hasUIClient ? toUIQueue.dequeuePtr(0) : getForPhone(); }
 
+    /// a text message a phone sent: MUI shows it in its chat too
+    void copyToUI(const meshtastic_MeshPacket &p);
+
     /// the last packets MUI sent: the answers to them go to MUI only, not to the phone
     void noteUIRequest(PacketId id)
     {
