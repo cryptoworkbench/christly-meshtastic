@@ -12,6 +12,8 @@ static uint32_t offeredUtc = 0;
 static uint32_t offeredAtMsec = 0;
 static uint32_t offerSeq = 0;
 static char offeredZone[65] = "";
+static meshtastic_Position offeredPosition = meshtastic_Position_init_default;
+static uint32_t positionSeq = 0;
 
 bool offerTime(uint32_t utc)
 {
@@ -43,6 +45,27 @@ bool get(uint32_t *utc, char *tzdef, size_t tzdefSize, uint32_t *seq)
     strncpy(tzdef, offeredZone, tzdefSize - 1);
     tzdef[tzdefSize - 1] = '\0';
     *seq = offerSeq;
+    return true;
+}
+
+bool offerPosition(const meshtastic_Position &p)
+{
+    if (!offerOnly)
+        return false;
+    concurrency::LockGuard guard(&lock);
+    offeredPosition = p;
+    positionSeq++;
+    LOG_DEBUG("Phone offers location %d %d", p.latitude_i, p.longitude_i);
+    return true;
+}
+
+bool getPosition(meshtastic_Position *p, uint32_t *seq)
+{
+    concurrency::LockGuard guard(&lock);
+    if (!positionSeq)
+        return false;
+    *p = offeredPosition;
+    *seq = positionSeq;
     return true;
 }
 

@@ -25,6 +25,8 @@
 #include "main.h"
 #include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
+#include "mesh/TypeConversions.h"
+#include "modules/PositionModule.h"
 #if !MESHTASTIC_EXCLUDE_GPS
 #include "gps/GPS.h"
 #endif
@@ -98,6 +100,80 @@ int getPhoneTime(uint32_t *ourUtc, uint32_t *utc, char *tzdef, size_t tzdefSize,
     if (!connected)
         return 0;
     return PhoneTime::get(utc, tzdef, tzdefSize, seq) ? 2 : 1;
+}
+
+// the phone's location for the location sync in the UI's settings (a weak function there): our own
+// location in *ourLat, *ourLon (both 0 without one), and 0 without a phone connected over Bluetooth, 1
+// while it hasn't sent its location yet, 2 with its last location in *lat, *lon, *alt and *seq raised
+// by each new location from it
+int getPhoneLocation(int32_t *ourLat, int32_t *ourLon, int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *seq)
+{
+    *ourLat = localPosition.latitude_i;
+    *ourLon = localPosition.longitude_i;
+    uint32_t ourUtc, utc, timeSeq;
+    char tzdef[2];
+    if (getPhoneTime(&ourUtc, &utc, tzdef, sizeof(tzdef), &timeSeq) == 0) // no phone connected
+        return 0;
+    meshtastic_Position p;
+    if (!PhoneTime::getPosition(&p, seq))
+        return 1;
+    *lat = p.latitude_i;
+    *lon = p.longitude_i;
+    *alt = p.altitude;
+    return 2;
+}
+
+// takes the phone's last location from the main thread when the UI asks: as our position like the
+// phone's position packets in stock firmware, or as the fixed position (like the app sets it) while
+// the position is fixed
+class PhoneLocationSetter : public concurrency::OSThread
+{
+  public:
+    PhoneLocationSetter() : OSThread("PhoneLocationSetter") {}
+
+    void request(void)
+    {
+        pending = true;
+        setIntervalFromNow(0);
+    }
+
+  protected:
+    int32_t runOnce() override
+    {
+        meshtastic_Position p;
+        uint32_t seq;
+        if (!pending || !PhoneTime::getPosition(&p, &seq))
+            return INT32_MAX;
+        pending = false;
+        LOG_INFO("Location from the phone taken in the UI: %d %d", p.latitude_i, p.longitude_i);
+        if (config.position.fixed_position) {
+            meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
+            if (node) {
+                node->has_position = true;
+                node->position = TypeConversions::ConvertToPositionLite(p);
+            }
+            nodeDB->setLocalPosition(p);
+            nodeDB->saveToDisk(SEGMENT_NODEDATABASE);
+            if (positionModule)
+                positionModule->sendOurPosition();
+        } else {
+            nodeDB->setLocalPosition(p);
+            nodeDB->updatePosition(nodeDB->getNodeNum(), p);
+        }
+        return INT32_MAX;
+    }
+
+  private:
+    volatile bool pending = false;
+};
+
+static PhoneLocationSetter *phoneLocationSetter = nullptr;
+
+// location sync of the UI (a weak function there)
+void setPhoneLocation(void)
+{
+    if (phoneLocationSetter)
+        phoneLocationSetter->request();
 }
 
 // our position for the GPS logger of the UI (a weak function there): false without a fix
@@ -314,6 +390,7 @@ void tftSetup(void)
     if (deviceScreen) {
         customizeBootScreen();
         clockSetter = new ClockSetter();
+        phoneLocationSetter = new PhoneLocationSetter();
         PhoneTime::offerOnly = true;
         gpsIntervalSetter = new GpsIntervalSetter();
 #ifdef ARCH_ESP32

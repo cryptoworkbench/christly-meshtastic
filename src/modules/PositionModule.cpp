@@ -73,6 +73,10 @@ bool PositionModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
         // the phone's time (not MUI's, which comes over the internal API) is only an offer with MUI on the screen
         if (p.time && transport != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API)
             timeOffered = PhoneTime::offerTime(p.time);
+        // and so is the phone's location: MUI asks whether to take it (also as the fixed position)
+        if ((p.latitude_i || p.longitude_i) && transport != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API &&
+            PhoneTime::offerPosition(p))
+            return false;
         if (config.position.fixed_position) {
             LOG_DEBUG("Ignore incoming position update from myself except for time, because position.fixed_position is true");
 
