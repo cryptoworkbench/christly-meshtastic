@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -244,6 +244,10 @@
+@@ -321,6 +321,10 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      static void ui_event_control_row_button(lv_event_t *e);
      void createClockSetting(void);
      static void ui_event_clock_button(lv_event_t *e);
@@ -13,7 +13,7 @@
      static void ui_event_lock_cancel_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -12745,6 +12745,246 @@
+@@ -13092,6 +13092,246 @@ void TFTView_320x240::ui_event_date_time_button(lv_event_t *e)
          THIS->showDateTime();
  }
  
@@ -260,7 +260,7 @@
  static void createTimeoutSwitch(void);
  
  /**
-@@ -12789,6 +13029,7 @@
+@@ -13136,6 +13376,7 @@ void TFTView_320x240::init_screens(void)
      createClockSetting();
      createTimeoutSwitch();
      createDateTimeSetting();
@@ -268,10 +268,10 @@
  
      activeMsgContainer = objects.messages_container;
      // setup the two channel label panels with arrays that allow indexing
-@@ -21329,6 +21570,7 @@
-             lastrun1 = curtime;
+@@ -23187,6 +23428,7 @@ void TFTView_320x240::task_handler(void)
              actTime++;
              updateTime();
+             updateTransferStatus();
 +            updatePhoneTimeSync();
  
              if (curtime - lastrun5 >= 5) { // call every 5s

@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -397,7 +397,8 @@
+@@ -744,7 +744,8 @@ static bool customColorsSaved = false; // true if a custom palette exists on fla
  static const char *customColorsFile = "/prefs/uicolors.dat";
  static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
  static const char *savedThemesFile = "/prefs/uithemes.dat";
@@ -10,7 +10,7 @@
  static const uint32_t maxSavedThemes = 10;
  
  struct ThemePalette {
-@@ -406,8 +407,40 @@
+@@ -753,8 +754,40 @@ struct ThemePalette {
      std::vector<uint32_t> colors;
  };
  static ThemePalette customPalette;            // the editable "Custom" theme
@@ -53,7 +53,7 @@
  
  static ThemePalette capturePalette(const char *name)
  {
-@@ -426,6 +459,16 @@
+@@ -773,6 +806,16 @@ static void applyPalette(const ThemePalette &palette)
          Themes::setCustomColor(i, palette.colors[i]);
  }
  
@@ -70,7 +70,7 @@
  static struct {
      lv_obj_t *panel;
      lv_obj_t *slot;
-@@ -473,12 +516,12 @@
+@@ -820,12 +863,12 @@ void TFTView_320x240::loadCustomColors(void)
      customPalette = capturePalette("");
  }
  
@@ -88,7 +88,7 @@
      for (uint32_t i = 0; valid && i < header[1]; i++) {
          ThemePalette theme;
          theme.colors.resize(header[3]);
-@@ -489,29 +532,50 @@
+@@ -836,29 +879,50 @@ static void readSavedThemes(File &file)
          theme.name[sizeof(theme.name) - 1] = '\0';
          savedThemes.push_back(theme);
      }
@@ -99,7 +99,7 @@
          ILOG_WARN("ignoring incompatible %s", savedThemesFile);
          savedThemes.clear();
 +        return;
-+    }
+     }
 +
 +    uint32_t choice = header[2];
 +    if (header[0] == savedThemesMagicV1)
@@ -114,7 +114,7 @@
 +            choice = eChoiceMilitary;
 +        else if (choice > eChoiceSaved + i)
 +            choice--;
-     }
++    }
 +    if (choice <= eChoiceMilitary || (choice >= eChoiceSaved && choice - eChoiceSaved < savedThemes.size()))
 +        themeChoice = choice;
  }
@@ -147,7 +147,7 @@
  }
  
  void TFTView_320x240::saveSavedThemes(void)
-@@ -522,7 +586,7 @@
+@@ -869,7 +933,7 @@ void TFTView_320x240::saveSavedThemes(void)
          ILOG_ERROR("cannot write %s", savedThemesFile);
          return;
      }
@@ -156,7 +156,7 @@
      file.write((uint8_t *)header, sizeof(header));
      for (auto &theme : savedThemes) {
          file.write((uint8_t *)theme.name, sizeof(theme.name));
-@@ -534,20 +598,19 @@
+@@ -881,20 +945,19 @@ void TFTView_320x240::saveSavedThemes(void)
  
  void TFTView_320x240::updateThemeOptions(void)
  {
@@ -181,7 +181,7 @@
  }
  
  void TFTView_320x240::saveCustomColors(void)
-@@ -699,7 +762,7 @@
+@@ -1046,7 +1109,7 @@ void TFTView_320x240::createColorEditor(void)
      colorEditor.applyTimer = lv_timer_create(
          [](lv_timer_t *timer) {
              lv_timer_pause(timer);
@@ -190,7 +190,7 @@
              lv_obj_report_style_change(NULL);
          },
          250, NULL);
-@@ -762,7 +825,7 @@
+@@ -1109,7 +1172,7 @@ void TFTView_320x240::saveTheme(void)
          savedThemes.push_back(theme);
          it = savedThemes.end() - 1;
      }
@@ -199,7 +199,7 @@
      saveSavedThemes();
      updateThemeOptions();
      lv_obj_add_flag(colorEditor.namePanel, LV_OBJ_FLAG_HIDDEN);
-@@ -4659,7 +4722,7 @@
+@@ -6304,7 +6367,7 @@ void TFTView_320x240::setTheme(uint32_t value)
      lv_label_set_text(objects.basic_settings_theme_label, buf2);
  
      // change theme and redraw UI
@@ -208,7 +208,7 @@
      updateTheme();
  }
  
-@@ -4995,37 +5058,29 @@
+@@ -6633,37 +6696,29 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
              break;
          }
          case eTheme: {
@@ -251,7 +251,7 @@
                      THIS->db.uiConfig.theme = theme;
                      THIS->controller->storeUIConfig(THIS->db.uiConfig);
                  }
-                 lv_obj_set_style_bg_img_recolor(objects.settings_button, colorMesh, LV_PART_MAIN | LV_STATE_DEFAULT);
+                 lv_obj_set_style_bg_image_recolor(objects.settings_button, colorMesh, LV_PART_MAIN);
              }
 +            if (choice == eChoiceCustom) {
 +                // open after this handler has re-enabled the settings panels

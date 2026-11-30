@@ -1,0 +1,18 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -23692,6 +23692,15 @@ void TFTView_320x240::setInputGroup(lv_group_t *group, bool restoreFocusState)
+     if (inputGroup && inputdriver->hasEncoderDevice())
+         lv_indev_set_group(inputdriver->getEncoder(), inputGroup);
+ 
++#ifdef USE_X11
++    // the simulator's keyboard: LVGL's keypad of the X11 window, which isn't one of the input driver
++    if (inputGroup) {
++        for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev))
++            if (lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD && indev != inputdriver->getKeyboard())
++                lv_indev_set_group(indev, inputGroup);
++    }
++#endif
++
+     if (restoreFocusState && inputGroup && (inputdriver->hasKeyboardDevice() || inputdriver->hasEncoderDevice())) {
+         lv_obj_t *focused = lv_group_get_focused(inputGroup);
+         // LVGL 9.6 skips refocusing the same object; inactive groups retain their selection but not its focus state.

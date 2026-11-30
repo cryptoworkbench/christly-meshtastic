@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -411,6 +411,9 @@
+@@ -559,6 +559,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createSudokuButton(void);
      void createSudoku(void);
      static void ui_event_sudoku(lv_event_t *e);
@@ -12,7 +12,7 @@
      static void ui_event_ecdh(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -10242,6 +10242,630 @@
+@@ -10589,6 +10589,630 @@ void TFTView_320x240::ui_event_sudoku(lv_event_t *e)
      lv_group_focus_obj(sd.board);
  }
  
@@ -643,7 +643,7 @@
  // "ECDH": the points of an elliptic curve y² = x³ + ax + b over the integers mod a prime p, and k times
  // one of them, the step at the heart of elliptic curve Diffie-Hellman; the points are listed by x, then
  // y, and a search jumps to a point
-@@ -13014,6 +13638,7 @@
+@@ -13361,6 +13985,7 @@ void TFTView_320x240::init_screens(void)
      createSnakeButton();
      createConnect4Button();
      createSudokuButton();

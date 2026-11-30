@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -405,6 +405,9 @@
+@@ -553,6 +553,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createEcdhButton(void);
      void createEcdh(void);
      static void ui_event_ecdh(lv_event_t *e);
@@ -12,7 +12,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -9950,6 +9950,601 @@
+@@ -10297,6 +10297,601 @@ void TFTView_320x240::ui_event_ecdh(lv_event_t *e)
      lv_group_focus_obj(ec.list);
  }
  
@@ -614,7 +614,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -10321,6 +10916,7 @@
+@@ -10668,6 +11263,7 @@ void TFTView_320x240::init_screens(void)
      createSnakeButton();
      createConnect4Button();
      createEcdhButton();

@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -1090,14 +1090,72 @@
+@@ -1437,14 +1437,72 @@ static std::vector<std::string> listLovedOnes(void)
      return files;
  }
  
@@ -76,7 +76,7 @@
  
      // white, so the theme can recolor it like the other home button images
      const uint16_t white = 0xffff;
-@@ -1109,8 +1167,8 @@
+@@ -1456,8 +1514,8 @@ static const lv_image_dsc_t *heartIcon(void)
              for (int sy = 0; sy < 4; sy++) {
                  for (int sx = 0; sx < 4; sx++) {
                      // heart curve (x^2 + y^2 - 1)^3 - x^2 y^3 <= 0, about 26 pixels wide
@@ -87,7 +87,7 @@
                      float a = fx * fx + fy * fy - 1;
                      inside += (a * a * a - fx * fx * fy * fy * fy) <= 0;
                  }
-@@ -1124,7 +1182,7 @@
+@@ -1471,7 +1529,7 @@ static const lv_image_dsc_t *heartIcon(void)
      dsc.header.w = size;
      dsc.header.h = size;
      dsc.header.stride = size * 2;
@@ -96,7 +96,7 @@
      dsc.data = data;
      return &dsc;
  }
-@@ -1291,22 +1349,7 @@
+@@ -1638,22 +1696,7 @@ static uint16_t *lovedOnesDecode(const std::string &name, uint32_t boxW, uint32_
  
  void TFTView_320x240::createLovedOnesButton(void)
  {
@@ -120,7 +120,7 @@
  }
  
  void TFTView_320x240::createLovedOnesViewer(void)
-@@ -1451,14 +1494,15 @@
+@@ -1798,14 +1841,15 @@ void TFTView_320x240::ui_event_loved_ones(lv_event_t *e)
      }
  }
  
@@ -139,7 +139,7 @@
  
      auto inRect = [](float px, float py, float x0, float y0, float x1, float y1) {
          return px >= x0 && px < x1 && py >= y0 && py < y1;
-@@ -1470,7 +1514,7 @@
+@@ -1817,7 +1861,7 @@ static const lv_image_dsc_t *calculatorIcon(void)
              int inside = 0;
              for (int sy = 0; sy < 4; sy++) {
                  for (int sx = 0; sx < 4; sx++) {
@@ -148,7 +148,7 @@
                      // body with corners of radius 3
                      float cx = std::min(std::max(px, 11.0f), 25.0f), cy = std::min(std::max(py, 6.0f), 30.0f);
                      bool body = inRect(px, py, 8, 3, 28, 33) && (px - cx) * (px - cx) + (py - cy) * (py - cy) <= 9;
-@@ -1490,7 +1534,7 @@
+@@ -1837,7 +1881,7 @@ static const lv_image_dsc_t *calculatorIcon(void)
      dsc.header.w = size;
      dsc.header.h = size;
      dsc.header.stride = size * 2;
@@ -157,7 +157,7 @@
      dsc.data = data;
      return &dsc;
  }
-@@ -1633,22 +1677,7 @@
+@@ -1980,22 +2024,7 @@ static void calculatorKey(char key)
  
  void TFTView_320x240::createCalculatorButton(void)
  {
@@ -181,7 +181,7 @@
  }
  
  /**
-@@ -1763,14 +1792,15 @@
+@@ -2110,14 +2139,15 @@ void TFTView_320x240::ui_event_calculator(lv_event_t *e)
  static const char *printableChars(void);
  static void copyKeyboardStyle(lv_obj_t *kb);
  
@@ -200,7 +200,7 @@
  
      auto inRect = [](float px, float py, float x0, float y0, float x1, float y1) {
          return px >= x0 && px < x1 && py >= y0 && py < y1;
-@@ -1782,7 +1812,7 @@
+@@ -2129,7 +2159,7 @@ static const lv_image_dsc_t *currencyIcon(void)
              int inside = 0;
              for (int sy = 0; sy < 4; sy++) {
                  for (int sx = 0; sx < 4; sx++) {
@@ -209,7 +209,7 @@
                      // shafts and triangular heads with the tips at x 32 (top) and x 4 (bottom)
                      bool right = inRect(px, py, 5, 9, 23, 14) ||
                                   (px >= 22 && px < 32 && std::fabs(py - 11.5f) <= 7.0f * (32 - px) / 10);
-@@ -1800,7 +1830,7 @@
+@@ -2147,7 +2177,7 @@ static const lv_image_dsc_t *currencyIcon(void)
      dsc.header.w = size;
      dsc.header.h = size;
      dsc.header.stride = size * 2;
@@ -218,7 +218,7 @@
      dsc.data = data;
      return &dsc;
  }
-@@ -2238,22 +2268,7 @@
+@@ -2585,22 +2615,7 @@ static void currencyFieldEvent(lv_event_t *e)
  
  void TFTView_320x240::createCurrencyButton(void)
  {
@@ -242,7 +242,7 @@
  }
  
  /**
-@@ -2351,14 +2366,15 @@
+@@ -2698,14 +2713,15 @@ void TFTView_320x240::ui_event_currency(lv_event_t *e)
      showCurrencyList(0);
  }
  
@@ -261,7 +261,7 @@
  
      uint16_t *rgb = (uint16_t *)data;
      uint8_t *alpha = data + size * size * 2;
-@@ -2367,7 +2383,7 @@
+@@ -2714,7 +2730,7 @@ static const lv_image_dsc_t *unitsIcon(void)
              int inside = 0;
              for (int sy = 0; sy < 4; sy++) {
                  for (int sx = 0; sx < 4; sx++) {
@@ -270,7 +270,7 @@
                      // body with corners of radius 2, ticks every 4 px, every other one longer
                      float cx = std::min(std::max(px, 5.0f), 31.0f), cy = std::min(std::max(py, 13.0f), 24.0f);
                      bool body = px >= 3 && px < 33 && py >= 11 && py < 26 && (px - cx) * (px - cx) + (py - cy) * (py - cy) <= 4;
-@@ -2388,7 +2404,7 @@
+@@ -2735,7 +2751,7 @@ static const lv_image_dsc_t *unitsIcon(void)
      dsc.header.w = size;
      dsc.header.h = size;
      dsc.header.stride = size * 2;
@@ -279,7 +279,7 @@
      dsc.data = data;
      return &dsc;
  }
-@@ -2575,22 +2591,7 @@
+@@ -2922,22 +2938,7 @@ static void unitsFieldEvent(lv_event_t *e)
  
  void TFTView_320x240::createUnitButton(void)
  {
@@ -303,7 +303,7 @@
  }
  
  /**
-@@ -2735,14 +2736,15 @@
+@@ -3082,14 +3083,15 @@ void TFTView_320x240::ui_event_units(lv_event_t *e)
      }
  }
  
@@ -322,7 +322,7 @@
  
      uint16_t *rgb = (uint16_t *)data;
      uint8_t *alpha = data + size * size * 2;
-@@ -2751,7 +2753,7 @@
+@@ -3098,7 +3100,7 @@ static const lv_image_dsc_t *timerIcon(void)
              int inside = 0;
              for (int sy = 0; sy < 4; sy++) {
                  for (int sx = 0; sx < 4; sx++) {
@@ -331,7 +331,7 @@
                      float d2 = (px - 18) * (px - 18) + (py - 20) * (py - 20);
                      bool ring = d2 >= 10 * 10 && d2 <= 13 * 13;
                      bool hand = px >= 17 && px < 19 && py >= 12 && py < 21;
-@@ -2769,7 +2771,7 @@
+@@ -3116,7 +3118,7 @@ static const lv_image_dsc_t *timerIcon(void)
      dsc.header.w = size;
      dsc.header.h = size;
      dsc.header.stride = size * 2;
@@ -340,7 +340,7 @@
      dsc.data = data;
      return &dsc;
  }
-@@ -2803,7 +2805,7 @@
+@@ -3150,7 +3152,7 @@ static void updateCountdownLabel(void)
  {
      char buf[32];
      if (countdown.left)
@@ -349,7 +349,7 @@
                      (unsigned)(countdown.left % 60), countdown.running ? "" : _(" (paused)"));
      else
          lv_snprintf(buf, sizeof(buf), "%s", _("Timer"));
-@@ -2944,22 +2946,7 @@
+@@ -3291,22 +3293,7 @@ static void countdownKnobEvent(lv_event_t *e)
  
  void TFTView_320x240::createTimerButton(void)
  {
@@ -373,7 +373,7 @@
  }
  
  /**
-@@ -3083,14 +3070,16 @@
+@@ -3430,14 +3417,16 @@ void TFTView_320x240::ui_event_timer(lv_event_t *e)
      }
  }
  
@@ -393,7 +393,7 @@
  
      // distance from point p to the segment a-b
      auto segment = [](float px, float py, float ax, float ay, float bx, float by) {
-@@ -3103,19 +3092,24 @@
+@@ -3450,19 +3439,24 @@ static const lv_image_dsc_t *modExpIcon(void)
      uint8_t *alpha = data + size * size * 2;
      for (int y = 0; y < size; y++) {
          for (int x = 0; x < size; x++) {
@@ -422,7 +422,7 @@
              alpha[y * size + x] = inside * 255 / 16;
          }
      }
-@@ -3124,7 +3118,7 @@
+@@ -3471,7 +3465,7 @@ static const lv_image_dsc_t *modExpIcon(void)
      dsc.header.w = size;
      dsc.header.h = size;
      dsc.header.stride = size * 2;
@@ -431,7 +431,7 @@
      dsc.data = data;
      return &dsc;
  }
-@@ -3232,22 +3226,8 @@
+@@ -3579,22 +3573,8 @@ static void modExpFieldEvent(lv_event_t *e)
  
  void TFTView_320x240::createModExpButton(void)
  {
@@ -456,7 +456,7 @@
  }
  
  /**
-@@ -3352,14 +3332,15 @@
+@@ -3699,14 +3679,15 @@ void TFTView_320x240::ui_event_mod_exp(lv_event_t *e)
      }
  }
  
@@ -475,7 +475,7 @@
  
      uint16_t *rgb = (uint16_t *)data;
      uint8_t *alpha = data + size * size * 2;
-@@ -3368,7 +3349,7 @@
+@@ -3715,7 +3696,7 @@ static const lv_image_dsc_t *alarmIcon(void)
              int inside = 0;
              for (int sy = 0; sy < 4; sy++) {
                  for (int sx = 0; sx < 4; sx++) {
@@ -484,7 +484,7 @@
                      float d2 = (px - 18) * (px - 18) + (py - 20) * (py - 20);
                      bool ring = d2 >= 9.5f * 9.5f && d2 <= 12.5f * 12.5f;
                      bool hands = (px >= 17 && px < 19 && py >= 13 && py < 21) || (px >= 17 && px < 24 && py >= 19 && py < 21);
-@@ -3388,7 +3369,7 @@
+@@ -3735,7 +3716,7 @@ static const lv_image_dsc_t *alarmIcon(void)
      dsc.header.w = size;
      dsc.header.h = size;
      dsc.header.stride = size * 2;
@@ -493,7 +493,7 @@
      dsc.data = data;
      return &dsc;
  }
-@@ -3528,12 +3509,12 @@
+@@ -3875,12 +3856,12 @@ static void updateAlarmLabel(void)
          }
          if (next) {
              size_t len = strlen(buf);
@@ -508,7 +508,7 @@
      }
      lv_label_set_text(alarmClock.label, buf);
  }
-@@ -3877,21 +3858,7 @@
+@@ -4224,21 +4205,7 @@ static void deleteAlarm(void)
  
  void TFTView_320x240::createAlarmButton(void)
  {
@@ -531,7 +531,7 @@
  
      // the alarms ring also when their page was never opened
      loadAlarms();
-@@ -5731,13 +5698,6 @@
+@@ -6462,13 +6429,6 @@ void TFTView_320x240::updateTheme(void)
      Themes::recolorText(objects.home_mqtt_label, db.module_config.mqtt.enabled);
      Themes::recolorText(objects.home_sd_card_label, cardDetected);
      Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
@@ -544,4 +544,4 @@
 -    Themes::recolorButton(modExp.button, true);
  
      lv_opa_t opa = Themes::mainButtonImageRecolorOpa();
-     lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_bg_image_recolor_opa(objects.home_button, opa, LV_PART_MAIN);

@@ -1,19 +1,18 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -221,6 +221,10 @@
-     void enablePanel(lv_obj_t *panel);
-     void disablePanel(lv_obj_t *panel);
-     void setGroupFocus(lv_obj_t *panel);
-+    void focusActivePanel(void);
+@@ -299,6 +299,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void ui_set_active(lv_obj_t *b, lv_obj_t *p, lv_obj_t *tp);
+     void showActivePanel(lv_obj_t *b, lv_obj_t *p, lv_obj_t *tp);
+     void focusActivePanel(void);
 +    void showLockScreen(void);
 +    void leaveLockScreen(void);
 +    static void pinKeyPressed(char key);
-     void setInputGroup(void);
-     void setInputButtonLabel(void);
-     void updateGroupChannel(uint8_t chId);
+     void restoreActivePanelFocus(void);
+     void restoreGroupFocus(lv_group_t *group, lv_obj_t *obj);
+     lv_obj_t *activeSettingsPanel(void) const;
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -227,6 +227,7 @@
+@@ -483,6 +483,7 @@ bool TFTView_320x240::setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig)
      state = MeshtasticView::eSetupUIConfig;
  
      // now we have set language, continue creating all screens
@@ -21,7 +20,7 @@
      if (!screensInitialised)
          init_screens();
  
-@@ -259,6 +260,12 @@
+@@ -515,6 +516,12 @@ bool TFTView_320x240::setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig)
      lv_snprintf(buf, 40, _("Lock: %s/%s"), db.uiConfig.screen_lock ? _("on") : _("off"),
                  db.uiConfig.settings_lock ? _("on") : _("off"));
      lv_label_set_text(objects.basic_settings_screen_lock_label, buf);
@@ -34,40 +33,22 @@
  
      // set node filter options
      meshtastic_NodeFilter &filter = db.uiConfig.node_filter;
-@@ -1506,14 +1513,42 @@
+@@ -1838,6 +1845,31 @@ void TFTView_320x240::focusActivePanel(void)
+     setGroupFocus(activePanel);
+ }
  
-     activeButton = b;
-     activePanel = p;
-+    focusActivePanel();
-+
-+    lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
-+    lv_obj_add_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
-+}
-+
-+void TFTView_320x240::focusActivePanel(void)
-+{
-     if (activePanel == objects.messages_panel) {
-         lv_group_focus_obj(objects.message_input_area);
-     } else if (inputdriver->hasKeyboardDevice() || inputdriver->hasEncoderDevice()) {
-         setGroupFocus(activePanel);
-     }
-+}
- 
--    lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
--    lv_obj_add_flag(objects.msg_popup_panel, LV_OBJ_FLAG_HIDDEN);
 +static const char *pinDigits[7] = {"o o o o o o", "* o o o o o", "* * o o o o", "* * * o o o",
 +                                   "* * * * o o", "* * * * * o", "* * * * * *"};
 +
 +/**
-+ * @brief show the PIN screen with an empty PIN; the keypad takes the keyboard focus so that
-+ *        keys don't end up in the hidden main screen
++ * @brief show the PIN screen with an empty PIN; the keypad takes the keyboard focus (see
++ *        ui_event_screen_focus_policy) so that keys don't end up in the hidden main screen
 + */
 +void TFTView_320x240::showLockScreen(void)
 +{
 +    pinKeys = 0;
 +    lv_label_set_text(objects.lock_screen_digits_label, pinDigits[0]);
 +    lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-+    lv_group_focus_obj(objects.screen_lock_button_matrix);
 +}
 +
 +void TFTView_320x240::leaveLockScreen(void)
@@ -75,11 +56,16 @@
 +    pinKeys = 0;
 +    lv_label_set_text(objects.lock_screen_digits_label, pinDigits[0]);
 +    lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
-+    focusActivePanel();
- }
- 
- void TFTView_320x240::enterProgrammingMode(void)
-@@ -2189,7 +2224,7 @@
++    if (lv_screen_active() == objects.main_screen)
++        restoreActivePanelFocus();
++    else
++        pendingFocusRestoreOnMainLoad = true;
++}
++
+ lv_obj_t *TFTView_320x240::activeSettingsPanel(void) const
+ {
+     switch (activeSettings) {
+@@ -3316,7 +3348,7 @@ void TFTView_320x240::ui_event_SettingsButton(lv_event_t *e)
          if (THIS->db.uiConfig.settings_lock) {
              lv_obj_add_flag(objects.tab_page_basic_settings, LV_OBJ_FLAG_HIDDEN);
              THIS->ui_set_active(objects.settings_button, objects.controller_panel, objects.top_settings_panel);
@@ -88,19 +74,34 @@
          } else {
              THIS->ui_set_active(objects.settings_button, objects.controller_panel, objects.top_settings_panel);
          }
-@@ -3230,61 +3265,78 @@
+@@ -4511,90 +4543,25 @@ void TFTView_320x240::ui_event_calibration_screen_loaded(lv_event_t *e)
+ 
  void TFTView_320x240::ui_event_pin_screen_button(lv_event_t *e)
  {
+-    static const char *hidden[7] = {"o o o o o o", "* o o o o o", "* * o o o o", "* * * o o o",
+-                                    "* * * * o o", "* * * * * o", "* * * * * *"};
+-    static char pinEntered[7]{};
+-
+-    auto restoreAfterMainScreenLoad = []() {
+-        if (lv_screen_active() == objects.main_screen) {
+-            THIS->restoreActivePanelFocus();
+-        } else {
+-            THIS->pendingFocusRestoreOnMainLoad = true;
+-        }
+-    };
+-
+-    auto unlockScreen = [&restoreAfterMainScreenLoad]() {
+-        pinKeys = 0;
+-        screenLocked = false;
+-        lv_obj_remove_flag(objects.tab_page_basic_settings, LV_OBJ_FLAG_HIDDEN);
+-        lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
+-        lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-        restoreAfterMainScreenLoad();
+-    };
+-
      lv_event_code_t event_code = lv_event_get_code(e);
--    if (event_code == LV_EVENT_CLICKED && lv_scr_act() == objects.lock_screen) {
--        static const char *hidden[7] = {"o o o o o o", "* o o o o o", "* * o o o o", "* * * o o o",
--                                        "* * * * o o", "* * * * * o", "* * * * * *"};
--        static char pinEntered[7]{};
-+    if (lv_scr_act() != objects.lock_screen)
-+        return;
-+
-+    if (event_code == LV_EVENT_CLICKED) {
-         lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
+-    if (event_code == LV_EVENT_CLICKED && lv_screen_active() == objects.lock_screen) {
+-        lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
 -        uint32_t id = lv_buttonmatrix_get_selected_button(obj);
 -        const char *key = lv_buttonmatrix_get_button_text(obj, id);
 -        switch (*key) {
@@ -109,6 +110,7 @@
 -            lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
 -            if (!screenLocked) {
 -                lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
+-                restoreAfterMainScreenLoad();
 -            } else {
 -                // TODO: init screen saver
 -            }
@@ -127,21 +129,69 @@
 -            if (pinKeys < 6) {
 -                pinEntered[pinKeys++] = *key;
 -                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
++    if (lv_screen_active() != objects.lock_screen)
++        return;
+ 
+-                char buf[10];
+-                lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
+-                if (pinKeys == 6 && strcmp(pinEntered, buf) == 0) {
+-                    unlockScreen();
+-                }
+-            }
+-            break;
+-        }
+-        case 'D': {
+-            if (pinKeys > 0) {
+-                pinEntered[--pinKeys] = '\0';
+-                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-            }
+-            break;
+-        }
+-        default:
+-            break;
+-        }
++    if (event_code == LV_EVENT_CLICKED) {
++        lv_obj_t *obj = (lv_obj_t *)lv_event_get_target(e);
 +        const char *key = lv_buttonmatrix_get_button_text(obj, lv_buttonmatrix_get_selected_button(obj));
 +        if (key)
 +            pinKeyPressed(*key);
-+    } else if (event_code == LV_EVENT_KEY) {
+     } else if (event_code == LV_EVENT_KEY) {
 +        // hardware keyboard
-+        uint32_t key = lv_event_get_key(e);
+         uint32_t key = lv_event_get_key(e);
+-        if (key >= '0' && key <= '9') {
+-            if (pinKeys < 6) {
+-                pinEntered[pinKeys++] = (char)key;
+-                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
+-
+-                char buf[10];
+-                lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
+-                if (pinKeys == 6 && strcmp(pinEntered, buf) == 0) {
+-                    unlockScreen();
+-                }
+-            }
+-        } else if (key == LV_KEY_UP || key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
 +        if (key >= '0' && key <= '9')
 +            pinKeyPressed((char)key);
 +        else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL)
 +            pinKeyPressed('D');
 +        else if (key == LV_KEY_ESC)
 +            pinKeyPressed('X');
++        else if (key == LV_KEY_UP || key == LV_KEY_DOWN || key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
+             uint32_t cur = lv_buttonmatrix_get_selected_button(objects.screen_lock_button_matrix);
+             if (cur == LV_BUTTONMATRIX_BUTTON_NONE)
+                 cur = 0;
+@@ -4611,12 +4578,62 @@ void TFTView_320x240::ui_event_pin_screen_button(lv_event_t *e)
+                 lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, (uint32_t)target);
+             }
+             lv_event_stop_processing(e); // prevent LVGL's native prev/next handler
+-        } else if (key == LV_KEY_BACKSPACE) {
+-            if (pinKeys > 0) {
+-                pinEntered[--pinKeys] = '\0';
+-                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
++        }
 +    }
 +}
- 
++
 +void TFTView_320x240::pinKeyPressed(char key)
 +{
 +    static char pinEntered[7]{};
@@ -170,41 +220,26 @@
 +            pinEntered[pinKeys++] = key;
 +            lv_label_set_text(objects.lock_screen_digits_label, pinDigits[pinKeys]);
 +            if (pinKeys == 6) {
-                 char buf[10];
-                 lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
--                if (pinKeys == 6 && strcmp(pinEntered, buf) == 0) {
--                    // unlock screen
--                    pinKeys = 0;
++                char buf[10];
++                lv_snprintf(buf, 7, "%06d", THIS->db.uiConfig.pin_code);
 +                if (strcmp(pinEntered, buf) == 0) {
-                     screenLocked = false;
-                     lv_obj_clear_flag(objects.tab_page_basic_settings, LV_OBJ_FLAG_HIDDEN);
--                    lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_FADE_IN, 100, 0, false);
--                    lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
++                    screenLocked = false;
++                    lv_obj_clear_flag(objects.tab_page_basic_settings, LV_OBJ_FLAG_HIDDEN);
 +                    THIS->leaveLockScreen();
 +                } else {
 +                    // wrong PIN: start over instead of blocking further input
 +                    pinKeys = 0;
 +                    lv_label_set_text(objects.lock_screen_digits_label, pinDigits[pinKeys]);
-                 }
++                }
              }
--            break;
          }
--        case 'D': {
--            if (pinKeys > 0) {
--                pinEntered[--pinKeys] = '\0';
--                lv_label_set_text(objects.lock_screen_digits_label, hidden[pinKeys]);
--            }
--            break;
--        }
--        default:
--            break;
 +        break;
 +    }
 +    case 'D': {
 +        if (pinKeys > 0) {
 +            pinEntered[--pinKeys] = '\0';
 +            lv_label_set_text(objects.lock_screen_digits_label, pinDigits[pinKeys]);
-         }
++        }
 +        break;
 +    }
 +    default:
@@ -212,7 +247,7 @@
      }
  }
  
-@@ -6818,7 +6870,10 @@
+@@ -8258,7 +8275,10 @@ void TFTView_320x240::notifyResync(bool show)
      } else {
          messageAlert(_("Resync ..."), show);
          if (!show) {
@@ -223,26 +258,26 @@
 +                lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
          }
      }
- }
-@@ -6842,7 +6897,11 @@
-     if (enable)
-         lv_screen_load_anim(objects.blank_screen, LV_SCR_LOAD_ANIM_FADE_OUT, 1000, 0, false);
-     else {
--        if (objects.main_screen)
-+        if (objects.main_screen && db.uiConfig.screen_lock) {
+     syncNodeListPresentation(true);
+@@ -8288,8 +8308,10 @@ void TFTView_320x240::blankScreen(bool enable)
+     } else {
+         const bool returnToLockScreen = blankedFromLockScreen || (screenLocked && db.uiConfig.screen_lock);
+         blankedFromLockScreen = false;
+-        if (returnToLockScreen && objects.lock_screen) {
+-            lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
++        if (objects.main_screen && (returnToLockScreen || db.uiConfig.screen_lock)) {
 +            screenLocked = true;
 +            screenUnlockRequest = true; // keep the display on while the PIN screen is shown
 +            showLockScreen();
-+        } else if (objects.main_screen)
+         } else if (objects.main_screen) {
              lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-         else
-             lv_screen_load_anim(objects.boot_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-@@ -6858,9 +6917,13 @@
-         screenLocked = true;
-         screenUnlockRequest = false;
-     } else {
--        if (THIS->db.uiConfig.screen_lock) {
-+        if (objects.main_screen && THIS->db.uiConfig.screen_lock) {
+             restoreActivePanelFocus();
+@@ -8315,9 +8337,13 @@ void TFTView_320x240::screenSaving(bool enabled)
+ #ifdef DISPLAY_POWER_BUTTON_ONLY
+         screenUnlockRequest = true;
+ #endif
+-        if (db.uiConfig.screen_lock) {
++        if (objects.main_screen && db.uiConfig.screen_lock) {
              ILOG_DEBUG("showing lock screen");
 -            lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
 +            // stays locked until the PIN is entered, but the display must stay on meanwhile;
@@ -253,17 +288,15 @@
          } else if (objects.main_screen) {
              ILOG_DEBUG("showing main screen");
              lv_screen_load_anim(objects.main_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
-@@ -6868,7 +6931,13 @@
+@@ -8325,6 +8351,11 @@ void TFTView_320x240::screenSaving(bool enabled)
                  lv_event_t e = {.code = LV_EVENT_CLICKED};
                  ui_event_cancel(&e);
              }
-+            if (THIS->db.uiConfig.settings_lock &&
-+                (THIS->activePanel == objects.controller_panel || THIS->activePanel == ui_AdvancedSettingsPanel)) {
++            if (db.uiConfig.settings_lock &&
++                (activePanel == objects.controller_panel || activePanel == ui_AdvancedSettingsPanel)) {
 +                // re-lock settings that were unlocked before the screen went off
-+                THIS->ui_set_active(objects.home_button, objects.home_panel, objects.top_panel);
++                ui_set_active(objects.home_button, objects.home_panel, objects.top_panel);
 +            }
              screenLocked = false;
-+            focusActivePanel();
+             restoreActivePanelFocus();
          } else {
-             ILOG_DEBUG("showing boot screen");
-             lv_screen_load_anim(objects.boot_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);

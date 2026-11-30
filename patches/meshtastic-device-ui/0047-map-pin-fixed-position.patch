@@ -1,6 +1,6 @@
 --- a/include/graphics/map/MapPanel.h
 +++ b/include/graphics/map/MapPanel.h
-@@ -41,6 +41,8 @@
+@@ -41,6 +41,8 @@ class MapPanel
      // set new home position
      void setHomeLocation(float lat, float lon);
      void setScrolledPosition(float lat, float lon);
@@ -11,8 +11,8 @@
      void moveHome(bool zoomDefault = true);
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -479,6 +479,11 @@
-     static void ui_screen_event_cb(lv_event_t *e);
+@@ -632,6 +632,11 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     static void ui_event_mapDrag(lv_event_t *e);
      static void ui_event_arrow(lv_event_t *e);
      static void ui_event_navHome(lv_event_t *e);
 +    void createMapPin(void);
@@ -25,7 +25,7 @@
      static void ui_event_zoomOut(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -15682,7 +15682,10 @@
+@@ -17190,7 +17190,10 @@ void TFTView_320x240::ui_event_navHome(lv_event_t *e)
              if (position.gps_mode != meshtastic_Config_PositionConfig_GpsMode_NOT_PRESENT) {
                  // grey out text to indicate it's a fixed position vs. actual GPS position
                  Themes::recolorText(objects.home_location_label, false);
@@ -37,7 +37,7 @@
                                                                   .longitude_i = ilon,
                                                                   .time = uint32_t(VALID_TIME(THIS->actTime) ? THIS->actTime : 0),
                                                                   .location_source = meshtastic_Position_LocSource_LOC_MANUAL});
-@@ -15691,6 +15694,303 @@
+@@ -17199,6 +17202,303 @@ void TFTView_320x240::ui_event_navHome(lv_event_t *e)
      }
  }
  
@@ -341,15 +341,15 @@
  void TFTView_320x240::loadMap(void)
  {
      if (!map) {
-@@ -15713,6 +16013,7 @@
- #endif
+@@ -17215,6 +17515,7 @@ void TFTView_320x240::loadMap(void)
+         mapFilterPublicationValid = false;
          map->setHomeLocationImage(objects.home_location_image);
          lv_obj_add_event_cb(objects.raw_map_panel, ui_event_gps_overlay, LV_EVENT_DRAW_POST, NULL);
 +        createMapPin();
          lv_obj_add_flag(objects.home_location_image, LV_OBJ_FLAG_CLICKABLE);
          lv_obj_add_event_cb(objects.home_location_image, ui_event_mapNodeButton, LV_EVENT_CLICKED, (void *)ownNode);
  
-@@ -19242,6 +19543,7 @@
+@@ -20673,6 +20974,7 @@ void TFTView_320x240::updatePositionConfig(const meshtastic_Config_PositionConfi
          Themes::recolorText(objects.home_location_label, !cfg.fixed_position);
      }
      Themes::recolorButton(objects.home_location_button, cfg.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED);
@@ -359,7 +359,7 @@
  void TFTView_320x240::updatePowerConfig(const meshtastic_Config_PowerConfig &cfg)
 --- a/source/graphics/map/MapPanel.cpp
 +++ b/source/graphics/map/MapPanel.cpp
-@@ -263,6 +263,12 @@
+@@ -287,6 +287,12 @@ void MapPanel::setScrolledPosition(float lat, float lon)
      center();
  }
  

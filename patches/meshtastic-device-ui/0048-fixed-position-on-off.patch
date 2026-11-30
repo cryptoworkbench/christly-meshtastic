@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -484,6 +484,7 @@
+@@ -637,6 +637,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void updateMapPinLabel(void);
      void setMapPinMode(bool on);
      void setFixedPositionHere(void);
@@ -10,7 +10,7 @@
      static void ui_event_zoomOut(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -15694,13 +15694,13 @@
+@@ -17202,13 +17202,13 @@ void TFTView_320x240::ui_event_navHome(lv_event_t *e)
      }
  }
  
@@ -28,7 +28,7 @@
  } mapPin;
  
  // the pin, in a 24 x 24 design: a round head with a hole, on a point at the bottom middle
-@@ -15785,18 +15785,22 @@
+@@ -17293,18 +17293,22 @@ static void mapPinDraw(lv_event_t *e)
      lv_draw_rect(layer, &head, &hole);
  }
  
@@ -59,7 +59,7 @@
  }
  
  // the pin's place: the middle of the map
-@@ -15863,12 +15867,27 @@
+@@ -17371,12 +17375,27 @@ void TFTView_320x240::setFixedPositionHere(void)
                                                 .longitude_i = ilon,
                                                 .time = uint32_t(VALID_TIME(actTime) ? actTime : 0),
                                                 .location_source = meshtastic_Position_LocSource_LOC_MANUAL});
@@ -87,7 +87,7 @@
  /**
   * @brief the pin button, the pin drawn over the map, and the bar of pin mode: the pin's place, Set and
   *        Cancel; in pin mode the arrows or W A S D (and the trackball) move the map a bit, I and O zoom,
-@@ -15987,7 +16006,9 @@
+@@ -17495,7 +17514,9 @@ void TFTView_320x240::createMapPin(void)
          return b;
      };
      mapPin.set = button(_("Set"), 0, 0xff2e7d32, [](lv_event_t *e) { THIS->setFixedPositionHere(); });

@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -248,6 +248,10 @@
+@@ -325,6 +325,10 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void updatePhoneTimeSync(void);
      void showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef);
      void applyPhoneTime(void);
@@ -13,7 +13,7 @@
      static void ui_event_lock_cancel_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -13395,23 +13395,170 @@
+@@ -13742,23 +13742,170 @@ void TFTView_320x240::ui_event_date_time_button(lv_event_t *e)
          THIS->showDateTime();
  }
  
@@ -192,7 +192,7 @@
      bool canUpdate;   // the row is the "Update ..." button now (not the in sync text)
      uint32_t seenSeq; // the phone's last time that could ask with the pop-up
  } phoneSync;
-@@ -13440,47 +13587,16 @@
+@@ -13787,47 +13934,16 @@ static void formatTimeInZone(uint32_t utc, const char *tzdef, char *buf, size_t
      }
  }
  
@@ -244,7 +244,7 @@
      updatePhoneTimeSync();
  }
  
-@@ -13498,25 +13614,19 @@
+@@ -13845,25 +13961,19 @@ void TFTView_320x240::updatePhoneTimeSync(void)
      bool inSync = state == 2 && VALID_TIME(now) && std::abs((int64_t)now - (int64_t)phoneUtc) <= phoneTimeTolerance &&
                    (!*tzdef || strcmp(tzdef, db.config.device.tzdef) == 0);
      phoneSync.canUpdate = state == 2 && !inSync;
@@ -278,7 +278,7 @@
          }
      } else if (state == 2 && seq != phoneSync.seenSeq && !screenLocked) {
          phoneSync.seenSeq = seq;
-@@ -13530,86 +13640,15 @@
+@@ -13877,86 +13987,15 @@ void TFTView_320x240::updatePhoneTimeSync(void)
   */
  void TFTView_320x240::showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef)
  {
@@ -372,7 +372,7 @@
  }
  
  /**
-@@ -13635,6 +13674,132 @@
+@@ -13982,6 +14021,132 @@ void TFTView_320x240::applyPhoneTime(void)
      updateTime();
  }
  
@@ -505,7 +505,7 @@
  static void createTimeoutSwitch(void);
  
  /**
-@@ -13681,6 +13846,7 @@
+@@ -14028,6 +14193,7 @@ void TFTView_320x240::init_screens(void)
      createTimeoutSwitch();
      createDateTimeSetting();
      createPhoneTimeSync();
@@ -513,9 +513,9 @@
  
      activeMsgContainer = objects.messages_container;
      // setup the two channel label panels with arrays that allow indexing
-@@ -22222,6 +22388,7 @@
-             actTime++;
+@@ -24080,6 +24246,7 @@ void TFTView_320x240::task_handler(void)
              updateTime();
+             updateTransferStatus();
              updatePhoneTimeSync();
 +            updatePhoneLocationSync();
  

@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -242,6 +242,8 @@
+@@ -319,6 +319,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createPinKeypads(void);
      void createControlRowSetting(void);
      static void ui_event_control_row_button(lv_event_t *e);
@@ -11,7 +11,7 @@
      static void ui_event_lock_cancel_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -499,6 +499,151 @@
+@@ -846,6 +846,151 @@ void TFTView_320x240::ui_event_control_row_button(lv_event_t *e)
      updateControlRowLabel();
  }
  
@@ -163,7 +163,7 @@
  static bool customColorsSaved = false; // true if a custom palette exists on flash
  static const char *customColorsFile = "/prefs/uicolors.dat";
  static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
-@@ -12533,6 +12678,7 @@
+@@ -12880,6 +13025,7 @@ void TFTView_320x240::init_screens(void)
      createHomeTabs();
      createPinKeypads();
      createControlRowSetting();
@@ -171,7 +171,7 @@
      createTimeoutSwitch();
      createDateTimeSetting();
  
-@@ -20838,6 +20984,7 @@
+@@ -22650,6 +22796,7 @@ void TFTView_320x240::updateTime(void)
  #else
      curr_time = actTime;
  #endif

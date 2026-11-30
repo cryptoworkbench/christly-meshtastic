@@ -1,6 +1,6 @@
 --- a/source/graphics/common/ViewController.cpp
 +++ b/source/graphics/common/ViewController.cpp
-@@ -943,6 +943,16 @@
+@@ -1002,6 +1002,16 @@ bool ViewController::packetReceived(const meshtastic_MeshPacket &p)
              ILOG_WARN("ignoring message with invalid channel %d", (int)p.channel);
              break;
          }
@@ -15,5 +15,5 @@
 +            break;
 +        }
          view->newMessage(p.from, p.to, p.channel, (const char *)p.decoded.payload.bytes, time);
-         log.write(LogMessageEnv(p.from, p.to, p.channel, time, LogMessage::eDefault, false, p.decoded.payload.size,
-                                 (const uint8_t *)p.decoded.payload.bytes));
+         if (!messageLog.append(std::make_unique<LogMessageEnv>(p.from, p.to, p.channel, time, LogMessage::eDefault, false,
+                                                                p.decoded.payload.size, p.decoded.payload.bytes)))

@@ -1,6 +1,16 @@
 --- a/src/libs/lodepng/lodepng.c
 +++ b/src/libs/lodepng/lodepng.c
-@@ -5790,7 +5790,12 @@
+@@ -4668,8 +4668,7 @@
+     if(info->filter_method != 0) CERROR_RETURN_ERROR(state->error, 33);
+     /*error: only interlace methods 0 and 1 exist in the specification*/
+     if(info->interlace_method > 1) CERROR_RETURN_ERROR(state->error, 34);
+-    /*error: bitdepths > 8 bits per channel are not supported*/
+-    if(info->color.bitdepth > 8) CERROR_RETURN_ERROR(state->error, 116);
++    /*16 bit per channel images are converted to 8 bit (see the raw buffer size in decodeGeneric)*/
+ 
+     if(!state->decoder.ignore_crc) {
+         unsigned CRC = lodepng_read32bitInt(&in[29]);
+@@ -5797,7 +5796,12 @@
      lodepng_free(idat);
  
      if(!state->error) {

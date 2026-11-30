@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -13905,6 +13905,32 @@
+@@ -14663,6 +14663,32 @@ void TFTView_320x240::ui_events_init(void)
      lv_obj_add_event_cb(objects.home_lora_button, this->ui_event_LoRaButton, LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(objects.home_bell_button, this->ui_event_BellButton, LV_EVENT_ALL, NULL);
      lv_obj_add_event_cb(objects.home_location_button, this->ui_event_LocationButton, LV_EVENT_LONG_PRESSED, NULL);
@@ -32,8 +32,8 @@
 +        LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(objects.home_wlan_button, this->ui_event_WLANButton, LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(objects.home_mqtt_button, this->ui_event_MQTTButton, LV_EVENT_ALL, NULL);
-     lv_obj_add_event_cb(objects.home_sd_card_button, this->ui_event_SDCardButton, LV_EVENT_CLICKED, NULL);
-@@ -18784,6 +18810,9 @@
+     lv_obj_add_event_cb(objects.home_transfer_button, this->ui_event_home_transfer_button, LV_EVENT_LONG_PRESSED, NULL);
+@@ -20300,6 +20326,9 @@ void TFTView_320x240::updateConnectionStatus(const meshtastic_DeviceConnectionSt
      }
  
      if (status.has_bluetooth) {
@@ -43,26 +43,25 @@
          if (db.config.bluetooth.enabled) {
              if (status.bluetooth.is_connected) {
                  char buf[20];
-@@ -18796,12 +18825,18 @@
-                 lv_obj_set_style_bg_img_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image,
-                                             LV_PART_MAIN | LV_STATE_DEFAULT);
+@@ -20311,11 +20340,17 @@ void TFTView_320x240::updateConnectionStatus(const meshtastic_DeviceConnectionSt
+                 lv_obj_set_style_bg_opa(objects.home_bluetooth_button, 0, LV_PART_MAIN);
+                 lv_obj_set_style_bg_image_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image, LV_PART_MAIN);
              } else {
 +                // waiting for the app: the PIN to pair with
 +                if (db.config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN)
 +                    lv_label_set_text_fmt(objects.home_bluetooth_label, "PIN %06u", (unsigned)db.config.bluetooth.fixed_pin);
 +                else
 +                    lv_label_set_text(objects.home_bluetooth_label, _("Bluetooth on"));
-                 lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN | LV_STATE_DEFAULT);
-                 lv_obj_set_style_bg_img_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image,
-                                             LV_PART_MAIN | LV_STATE_DEFAULT);
-                 lv_obj_set_style_bg_img_recolor_opa(objects.home_bluetooth_button, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
+                 lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN);
+                 lv_obj_set_style_bg_image_src(objects.home_bluetooth_button, &img_home_bluetooth_on_button_image, LV_PART_MAIN);
+                 lv_obj_set_style_bg_image_recolor_opa(objects.home_bluetooth_button, 255, LV_PART_MAIN);
              }
          } else {
 +            lv_label_set_text(objects.home_bluetooth_label, _("Bluetooth off"));
-             lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN | LV_STATE_DEFAULT);
-             lv_obj_set_style_bg_img_src(objects.home_bluetooth_button, &img_home_bluetooth_off_button_image,
-                                         LV_PART_MAIN | LV_STATE_DEFAULT);
-@@ -21014,7 +21049,8 @@
+             lv_obj_set_style_text_color(objects.home_bluetooth_label, colorMidGray, LV_PART_MAIN);
+             lv_obj_set_style_bg_image_src(objects.home_bluetooth_button, &img_home_bluetooth_off_button_image, LV_PART_MAIN);
+             lv_obj_set_style_bg_image_recolor_opa(objects.home_bluetooth_button, 255, LV_PART_MAIN);
+@@ -22871,7 +22906,8 @@ void TFTView_320x240::task_handler(void)
                  lastrun10 = curtime;
                  updateFreeMem();
  

@@ -1,6 +1,17 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -11264,6 +11264,8 @@ void TFTView_320x240::init_screens(void)
+     createConnect4Button();
+     createEcdhButton();
+     createDhButton();
++    // the home tab's frame is gone (see apply_style_home_container_style), its shadow too
++    lv_obj_set_style_shadow_width(objects.home_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+     createPinKeypads();
+     createControlRowSetting();
+     createTimeoutSwitch();
 --- a/source/graphics/TFT/Themes.cpp
 +++ b/source/graphics/TFT/Themes.cpp
-@@ -233,17 +233,16 @@
+@@ -233,17 +233,16 @@ void apply_style_panel_style_MAIN_PRESSED(void)
      lv_style_t *style = get_style_panel_style_MAIN_PRESSED();
      lv_style_set_bg_color(style, lv_color_hex(THEME(ePanelPressedBg)));
  };
@@ -24,14 +35,3 @@
  };
  void apply_style_settings_panel_style(void)
  {
---- a/source/graphics/TFT/TFTView_320x240.cpp
-+++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -10917,6 +10917,8 @@
-     createConnect4Button();
-     createEcdhButton();
-     createDhButton();
-+    // the home tab's frame is gone (see apply_style_home_container_style), its shadow too
-+    lv_obj_set_style_shadow_width(objects.home_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-     createPinKeypads();
-     createControlRowSetting();
-     createTimeoutSwitch();

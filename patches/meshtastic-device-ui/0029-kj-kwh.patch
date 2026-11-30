@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -2423,6 +2423,7 @@
+@@ -2770,6 +2770,7 @@ static const struct {
       [](double v) { return v * 9 / 5 + 32; }},
      {"cm", "in", [](double v) { return v / 2.54; }, [](double v) { return v * 2.54; }},
      {"kcal", "kJ", [](double v) { return v * 4.184; }, [](double v) { return v / 4.184; }},
@@ -8,7 +8,7 @@
  };
  constexpr uint32_t unitPairCount = sizeof(unitPairs) / sizeof(unitPairs[0]);
  static const char *unitNumberChars = "0123456789.-";
-@@ -2480,16 +2481,23 @@
+@@ -2827,16 +2828,23 @@ static void saveUnitSettings(void)
  }
  
  // the pair selector names follow the order of each pair, e.g. "km-mi" once swapped
@@ -35,7 +35,7 @@
      lv_buttonmatrix_set_map(units.pairs, map); // resets the button controls
      lv_buttonmatrix_set_button_ctrl_all(units.pairs,
                                          (lv_buttonmatrix_ctrl_t)(LV_BUTTONMATRIX_CTRL_CHECKABLE | LV_BUTTONMATRIX_CTRL_CLICK_TRIG));
-@@ -2619,7 +2627,9 @@
+@@ -2966,7 +2974,9 @@ void TFTView_320x240::createUnits(void)
      lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
      lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
  
@@ -46,7 +46,7 @@
      lv_obj_t *close = lv_btn_create(panel);
      lv_obj_set_pos(close, w - gap - 40, gap);
      lv_obj_set_size(close, 40, rowH);
-@@ -2636,7 +2646,7 @@
+@@ -2983,7 +2993,7 @@ void TFTView_320x240::createUnits(void)
      lv_obj_t *pairs = units.pairs = lv_buttonmatrix_create(panel);
      lv_buttonmatrix_set_one_checked(pairs, true);
      lv_obj_set_pos(pairs, gap, gap);

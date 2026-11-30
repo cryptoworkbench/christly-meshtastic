@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -10397,15 +10397,26 @@
+@@ -10744,15 +10744,26 @@ static void dhListEvent(lv_event_t *e)
      }
  }
  

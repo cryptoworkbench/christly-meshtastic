@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -408,6 +408,7 @@
+@@ -556,6 +556,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createDhButton(void);
      void createDh(void);
      static void ui_event_dh(lv_event_t *e);
@@ -10,7 +10,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -1105,11 +1105,30 @@
+@@ -1452,11 +1452,30 @@ constexpr float iconScale = 36.0f / appIconSize;
   *        row's button color (so it follows the theme) and the name in small below it, which is
   *        returned in label if given
   */
@@ -42,7 +42,7 @@
          lv_obj_remove_style_all(grid);
          lv_obj_set_size(grid, LV_PCT(100), LV_SIZE_CONTENT);
          lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
-@@ -1126,6 +1145,8 @@
+@@ -1473,6 +1492,8 @@ static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_
      lv_obj_remove_flag(cell, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
  
      lv_obj_t *btn = lv_btn_create(cell);
@@ -51,7 +51,7 @@
      lv_obj_set_size(btn, appTileSize, appTileSize);
      lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
      add_style_main_button_style(btn);
-@@ -10418,6 +10439,57 @@
+@@ -10765,6 +10786,57 @@ static const lv_image_dsc_t *dhIcon(void)
      return &dsc;
  }
  
@@ -109,7 +109,7 @@
  void TFTView_320x240::createDhButton(void)
  {
      dh.button = createAppTile(dhIcon(), _("DH"), ui_event_dh);
-@@ -10919,6 +10991,7 @@
+@@ -11266,6 +11338,7 @@ void TFTView_320x240::init_screens(void)
      createDhButton();
      // the home tab's frame is gone (see apply_style_home_container_style), its shadow too
      lv_obj_set_style_shadow_width(objects.home_container, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
@@ -117,12 +117,12 @@
      createPinKeypads();
      createControlRowSetting();
      createTimeoutSwitch();
-@@ -18631,7 +18704,7 @@
+@@ -20142,7 +20215,7 @@ void TFTView_320x240::disablePanel(lv_obj_t *panel)
  void TFTView_320x240::setGroupFocus(lv_obj_t *panel)
  {
      if (panel == objects.home_panel) {
 -        lv_group_focus_obj(objects.home_mail_button);
 +        lv_group_focus_obj(appsTabShown ? firstAppTile : objects.home_mail_button);
      } else if (panel == objects.nodes_panel) {
-         lv_group_focus_obj(objects.node_button);
-     } else if (panel == objects.groups_panel) {
+         reconcileVirtualNodeListInputGroup(true);
+         if (virtualNodeList) {

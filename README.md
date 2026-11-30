@@ -8,8 +8,8 @@ This fork is based on:
 
 | Component                                                             | Version                                                                                                                                                      |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [meshtastic/firmware](https://github.com/meshtastic/firmware)         | **v2.7.26** (`v2.7.26.54e0d8d`), commit [`54e0d8d`](https://github.com/meshtastic/firmware/commit/54e0d8d0a) (2026-06-23)                                    |
-| [meshtastic/device-ui](https://github.com/meshtastic/device-ui) (MUI) | commit [`1c45ebc`](https://github.com/meshtastic/device-ui/commit/1c45ebc7433acb8ba3fe96a6f7deca9c43fa54cf) (2026-06-19), as pinned by that firmware version |
+| [meshtastic/firmware](https://github.com/meshtastic/firmware)         | **v2.8.3 alpha** (`v2.8.3.65961e2`), commit [`65961e2`](https://github.com/meshtastic/firmware/commit/65961e2) (2026-11-29)                                |
+| [meshtastic/device-ui](https://github.com/meshtastic/device-ui) (MUI) | commit [`fb3c069`](https://github.com/meshtastic/device-ui/commit/fb3c069926505c1d59a9ab7b547edfda9f82e70e) (2026-11-19), as pinned by that firmware version |
 
 The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps. All changes are in the on-device user interface (and two fixes in the LVGL graphics library it uses), apart from the small firmware hooks it needs: the timer and alarm sound, setting the clock, and reading the GPS position and setting the GPS update interval for the GPS logger.
 

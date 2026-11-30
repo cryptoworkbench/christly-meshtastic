@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -5062,6 +5062,20 @@
+@@ -5409,6 +5409,20 @@ static lv_obj_t *gpsSwitch(lv_obj_t *parent, bool on, lv_event_cb_t cb, uintptr_
  }
  
  // a scrolling list of rows, each a button with a title and a line below it, and optionally a switch
@@ -21,7 +21,7 @@
  static lv_obj_t *gpsListRow(lv_obj_t *list, const char *title, const char *detail, lv_event_cb_t cb, uintptr_t data,
                              lv_obj_t **sw = nullptr, bool on = false, lv_event_cb_t swCb = nullptr)
  {
-@@ -5201,9 +5215,9 @@
+@@ -5548,9 +5562,9 @@ static void showTrackList(uint32_t focus)
              target = btn;
      }
      if (!gpsView->hasSdCard())
@@ -33,7 +33,7 @@
      lv_group_focus_obj(target ? target : gpsLog.tab[1]);
  }
  
-@@ -5345,9 +5359,9 @@
+@@ -5692,9 +5706,9 @@ static void showPointList(uint32_t focus)
              target = btn;
      }
      if (!gpsView->hasSdCard())
@@ -45,7 +45,7 @@
      lv_group_focus_obj(target ? target : gpsLog.tab[2]);
  }
  
-@@ -5356,7 +5370,7 @@
+@@ -5703,7 +5717,7 @@ static void saveCurrentPoint(void)
      int32_t lat, lon, alt;
      uint32_t time, sats;
      if (!getGpsFix || !getGpsFix(&lat, &lon, &alt, &time, &sats)) {
@@ -54,7 +54,7 @@
          return;
      }
      uint32_t number = 1;
-@@ -5375,7 +5389,7 @@
+@@ -5722,7 +5736,7 @@ static void saveCurrentPoint(void)
      gpsLog.savedPoints.push_back({time, lat, lon, alt, name});
      if (!savePoints()) {
          gpsLog.savedPoints.pop_back();

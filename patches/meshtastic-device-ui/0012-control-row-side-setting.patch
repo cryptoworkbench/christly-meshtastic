@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -232,6 +232,8 @@
+@@ -309,6 +309,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      static void ui_event_lock_text(lv_event_t *e);
      void updateLockLabel(void);
      void createPinKeypads(void);
@@ -11,7 +11,7 @@
      static void ui_event_lock_cancel_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -360,44 +360,141 @@
+@@ -707,44 +707,141 @@ static int32_t mirror_coord(int32_t x)
      return LV_COORD_IS_PCT(x) ? lv_pct(-LV_COORD_GET_PCT(x)) : -x;
  }
  
@@ -53,9 +53,7 @@
 +    }
 +}
 +
- /**
-- * @brief SHTF customizations: move the button panel from the left to the right side
-- *        (shifting all other main screen objects accordingly) and rename the home title
++/**
 + * @brief record a main screen object (positioned for the control row on the left) and place it
 + *        for the current control row side
 + */
@@ -96,7 +94,9 @@
 +    file.close();
 +}
 +
-+/**
+ /**
+- * @brief SHTF customizations: move the button panel from the left to the right side
+- *        (shifting all other main screen objects accordingly) and rename the home title
 + * @brief SHTF customizations: put the control row on the saved side (right by default, shifting all
 + *        other main screen objects accordingly) and rename the home title
   */
@@ -182,7 +182,7 @@
  static bool customColorsSaved = false; // true if a custom palette exists on flash
  static const char *customColorsFile = "/prefs/uicolors.dat";
  static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
-@@ -647,7 +744,8 @@
+@@ -994,7 +1091,8 @@ void TFTView_320x240::createColorEditor(void)
      colorEditor.panel = panel;
      lv_obj_set_size(panel, 250, 212);
      lv_obj_set_align(panel, LV_ALIGN_TOP_MID);
@@ -192,7 +192,7 @@
      lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
      lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
      add_style_settings_panel_style(panel);
-@@ -1366,6 +1464,7 @@
+@@ -1713,6 +1811,7 @@ void TFTView_320x240::init_screens(void)
      apply_custom_layout();
      createLovedOnesButton();
      createPinKeypads();
@@ -200,7 +200,7 @@
  
      activeMsgContainer = objects.messages_container;
      // setup the two channel label panels with arrays that allow indexing
-@@ -5963,7 +6062,7 @@
+@@ -7579,7 +7678,7 @@ void TFTView_320x240::ui_anim_radar_cb(void *var, int32_t r)
  void TFTView_320x240::showUserWidget(UserWidgetFunc createWidget)
  {
      lv_obj_t *obj = lv_obj_create(objects.main_screen);
@@ -208,4 +208,4 @@
 +    lv_obj_set_pos(obj, controlRowRight ? 0 : 39, 25);
      lv_obj_set_size(obj, LV_PCT(88), LV_PCT(90));
      lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+     lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);

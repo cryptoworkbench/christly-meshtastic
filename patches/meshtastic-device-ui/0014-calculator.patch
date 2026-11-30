@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -358,6 +358,9 @@
+@@ -506,6 +506,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void showLovedOnesPhoto(int idx, const char *message);
      void closeLovedOnes(void);
      static void ui_event_loved_ones(lv_event_t *e);
@@ -12,7 +12,7 @@
      static void ui_event_screen_lock_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -1451,6 +1451,315 @@
+@@ -1798,6 +1798,315 @@ void TFTView_320x240::ui_event_loved_ones(lv_event_t *e)
      }
  }
  
@@ -328,7 +328,7 @@
  /**
   * @brief Initialize all screens and apply customizations
   *
-@@ -1463,6 +1772,7 @@
+@@ -1810,6 +2119,7 @@ void TFTView_320x240::init_screens(void)
      apply_hotfix();
      apply_custom_layout();
      createLovedOnesButton();
@@ -336,11 +336,11 @@
      createPinKeypads();
      createControlRowSetting();
  
-@@ -2268,6 +2578,7 @@
+@@ -2997,6 +3307,7 @@ void TFTView_320x240::updateTheme(void)
      Themes::recolorText(objects.home_sd_card_label, cardDetected);
      Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
      Themes::recolorButton(lovedOnes.button, true);
 +    Themes::recolorButton(calculator.button, true);
  
      lv_opa_t opa = Themes::mainButtonImageRecolorOpa();
-     lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_bg_image_recolor_opa(objects.home_button, opa, LV_PART_MAIN);

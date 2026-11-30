@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -323,6 +323,12 @@
+@@ -472,6 +472,12 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      // custom theme color editor
      void loadCustomColors(void);
      void saveCustomColors(void);
@@ -15,7 +15,7 @@
      void closeColorEditor(bool save);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -238,7 +238,8 @@
+@@ -494,7 +494,8 @@ bool TFTView_320x240::setupUIConfig(const meshtastic_DeviceUIConfig &uiconfig)
  
      // set theme
      loadCustomColors();
@@ -25,7 +25,7 @@
  
      // grey out bell until we got the ringtone (0 = silent)
      Themes::recolorButton(objects.home_bell_button, false);
-@@ -390,14 +391,40 @@
+@@ -737,14 +738,40 @@ static void apply_custom_layout(void)
      }
  
      lv_label_set_text(objects.meshtastic_label, "SHTF");
@@ -69,7 +69,7 @@
  
  static struct {
      lv_obj_t *panel;
-@@ -406,14 +433,18 @@
+@@ -753,14 +780,18 @@ static struct {
      lv_obj_t *value[3];
      lv_obj_t *swatch;
      lv_obj_t *hex;
@@ -92,7 +92,7 @@
  } colorEditor;
  
  /**
-@@ -439,6 +470,84 @@
+@@ -786,6 +817,84 @@ void TFTView_320x240::loadCustomColors(void)
          ILOG_WARN("ignoring incompatible %s", customColorsFile);
      }
      file.close();
@@ -177,7 +177,7 @@
  }
  
  void TFTView_320x240::saveCustomColors(void)
-@@ -457,11 +566,12 @@
+@@ -804,11 +913,12 @@ void TFTView_320x240::saveCustomColors(void)
      }
      file.close();
      customColorsSaved = true;
@@ -191,7 +191,7 @@
   */
  void TFTView_320x240::createColorEditor(void)
  {
-@@ -520,7 +630,7 @@
+@@ -867,7 +977,7 @@ void TFTView_320x240::createColorEditor(void)
      colorEditor.swatch = swatch;
      lv_obj_remove_style_all(swatch);
      lv_obj_set_pos(swatch, 0, 112);
@@ -200,7 +200,7 @@
      lv_obj_set_style_bg_opa(swatch, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
      lv_obj_set_style_border_width(swatch, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
      lv_obj_set_style_border_color(swatch, lv_color_hex(0xff808080), LV_PART_MAIN | LV_STATE_DEFAULT);
-@@ -528,34 +638,62 @@
+@@ -875,34 +985,62 @@ void TFTView_320x240::createColorEditor(void)
  
      lv_obj_t *hexLabel = lv_label_create(panel);
      lv_label_set_text(hexLabel, "#");
@@ -275,7 +275,7 @@
  
      // apply edited colors to the whole UI shortly after the last change
      colorEditor.applyTimer = lv_timer_create(
-@@ -573,11 +711,10 @@
+@@ -920,11 +1058,10 @@ void TFTView_320x240::showColorEditor(void)
      if (!colorEditor.panel)
          createColorEditor();
  
@@ -288,7 +288,7 @@
      lv_obj_clear_flag(colorEditor.panel, LV_OBJ_FLAG_HIDDEN);
      lv_obj_move_foreground(colorEditor.panel);
      lv_group_focus_obj(colorEditor.slot);
-@@ -586,16 +723,60 @@
+@@ -933,16 +1070,60 @@ void TFTView_320x240::showColorEditor(void)
      activeSettings = eTheme;
  }
  
@@ -355,7 +355,7 @@
      lv_obj_report_style_change(NULL);
  
      lv_obj_add_flag(colorEditor.panel, LV_OBJ_FLAG_HIDDEN);
-@@ -641,6 +822,19 @@
+@@ -988,6 +1169,19 @@ void TFTView_320x240::ui_event_color_editor(lv_event_t *e)
          THIS->closeColorEditor(target == colorEditor.ok);
          return;
      }
@@ -375,16 +375,16 @@
  
      uint32_t color;
      if (target == colorEditor.reset) {
-@@ -2595,7 +2789,7 @@
+@@ -3869,7 +4063,7 @@ void TFTView_320x240::ui_event_theme_button(lv_event_t *e)
  {
      lv_event_code_t event_code = lv_event_get_code(e);
      if (event_code == LV_EVENT_CLICKED && THIS->activeSettings == eNone) {
 -        lv_dropdown_set_selected(objects.settings_theme_dropdown, THIS->db.uiConfig.theme);
 +        lv_dropdown_set_selected(objects.settings_theme_dropdown, THIS->themeIndex());
-         lv_obj_clear_flag(objects.settings_theme_panel, LV_OBJ_FLAG_HIDDEN);
+         lv_obj_remove_flag(objects.settings_theme_panel, LV_OBJ_FLAG_HIDDEN);
          lv_group_focus_obj(objects.settings_theme_dropdown);
          THIS->disablePanel(objects.controller_panel);
-@@ -4465,7 +4659,7 @@
+@@ -6110,7 +6304,7 @@ void TFTView_320x240::setTheme(uint32_t value)
      lv_label_set_text(objects.basic_settings_theme_label, buf2);
  
      // change theme and redraw UI
@@ -393,7 +393,7 @@
      updateTheme();
  }
  
-@@ -4802,18 +4996,34 @@
+@@ -6440,18 +6634,34 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
          }
          case eTheme: {
              uint32_t value = lv_dropdown_get_selected(objects.settings_theme_dropdown);
@@ -431,6 +431,6 @@
 +                    THIS->db.uiConfig.theme = theme;
 +                    THIS->controller->storeUIConfig(THIS->db.uiConfig);
 +                }
-                 lv_obj_set_style_bg_img_recolor(objects.settings_button, colorMesh, LV_PART_MAIN | LV_STATE_DEFAULT);
+                 lv_obj_set_style_bg_image_recolor(objects.settings_button, colorMesh, LV_PART_MAIN);
              }
  

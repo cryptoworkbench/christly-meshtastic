@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -398,6 +398,10 @@
+@@ -546,6 +546,10 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createSnakeButton(void);
      void createSnake(void);
      static void ui_event_snake(lv_event_t *e);
@@ -13,7 +13,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -8471,6 +8471,593 @@
+@@ -8818,6 +8818,593 @@ void TFTView_320x240::ui_event_snake(lv_event_t *e)
      lv_group_focus_obj(sn.board);
  }
  
@@ -607,7 +607,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -8840,6 +9427,7 @@
+@@ -9187,6 +9774,7 @@ void TFTView_320x240::init_screens(void)
      createTicTacToeButton();
      createMinesweeperButton();
      createSnakeButton();

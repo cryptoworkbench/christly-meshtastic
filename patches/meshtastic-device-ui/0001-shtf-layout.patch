@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -346,6 +346,49 @@
+@@ -693,6 +693,49 @@ void TFTView_320x240::updateBootMessage(const char *msg)
          lv_label_set_text(objects.firmware_label, msg);
  }
  
@@ -50,7 +50,7 @@
  /**
   * @brief Initialize all screens and apply customizations
   *
-@@ -356,6 +399,7 @@
+@@ -703,6 +746,7 @@ void TFTView_320x240::init_screens(void)
      state = MeshtasticView::eInitScreens;
      ui_init();
      apply_hotfix();
@@ -58,7 +58,7 @@
  
      activeMsgContainer = objects.messages_container;
      // setup the two channel label panels with arrays that allow indexing
-@@ -4438,7 +4482,7 @@
+@@ -6081,7 +6125,7 @@ void TFTView_320x240::ui_anim_radar_cb(void *var, int32_t r)
  void TFTView_320x240::showUserWidget(UserWidgetFunc createWidget)
  {
      lv_obj_t *obj = lv_obj_create(objects.main_screen);
@@ -66,4 +66,4 @@
 +    lv_obj_set_pos(obj, 0, 25);
      lv_obj_set_size(obj, LV_PCT(88), LV_PCT(90));
      lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
-     lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+     lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);

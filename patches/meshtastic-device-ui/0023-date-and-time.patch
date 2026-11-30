@@ -1,16 +1,16 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -106,7 +106,8 @@
-         eReset,
+@@ -147,7 +147,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
          eReboot,
          eDisplayMode,
--        eModifyChannel
-+        eModifyChannel,
+         eModifyChannel,
+-        eFtpPassword
++        eFtpPassword,
 +        eDateTime
      };
  
-   protected:
-@@ -377,6 +378,11 @@
+     enum class Language {
+@@ -525,6 +526,11 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      static void ui_event_mod_exp(lv_event_t *e);
      static void ui_event_calibration_button(lv_event_t *e);
      static void ui_event_timeout_button(lv_event_t *e);
@@ -24,7 +24,7 @@
      static void ui_event_alert_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -3352,6 +3352,350 @@
+@@ -3699,6 +3699,350 @@ void TFTView_320x240::ui_event_mod_exp(lv_event_t *e)
      }
  }
  
@@ -375,7 +375,7 @@
  static void createTimeoutSwitch(void);
  
  /**
-@@ -3374,6 +3718,7 @@
+@@ -3721,6 +4065,7 @@ void TFTView_320x240::init_screens(void)
      createPinKeypads();
      createControlRowSetting();
      createTimeoutSwitch();
@@ -383,7 +383,7 @@
  
      activeMsgContainer = objects.messages_container;
      // setup the two channel label panels with arrays that allow indexing
-@@ -4746,6 +5091,7 @@
+@@ -5504,6 +5849,7 @@ void TFTView_320x240::ui_events_init(void)
      lv_obj_add_event_cb(objects.home_mail_button, this->ui_event_EnvelopeButton, LV_EVENT_CLICKED, NULL);
      lv_obj_add_event_cb(objects.home_nodes_button, this->ui_event_OnlineNodesButton, LV_EVENT_ALL, NULL);
      lv_obj_add_event_cb(objects.home_time_button, this->ui_event_TimeButton, LV_EVENT_CLICKED, NULL);
@@ -391,7 +391,7 @@
      lv_obj_add_event_cb(objects.home_lora_button, this->ui_event_LoRaButton, LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(objects.home_bell_button, this->ui_event_BellButton, LV_EVENT_ALL, NULL);
      lv_obj_add_event_cb(objects.home_location_button, this->ui_event_LocationButton, LV_EVENT_LONG_PRESSED, NULL);
-@@ -5367,8 +5713,17 @@
+@@ -6501,8 +6847,17 @@ void TFTView_320x240::ui_event_OnlineNodesButton(lv_event_t *e)
  
  void TFTView_320x240::ui_event_TimeButton(lv_event_t *e)
  {
@@ -408,10 +408,10 @@
 +        ignoreClicked = false;
 +    } else if (event_code == LV_EVENT_CLICKED) {
          // toggle date/time <-> uptime display
-         uint32_t toggle = (unsigned long)objects.home_time_button->user_data;
+         uint32_t toggle = (uintptr_t)objects.home_time_button->user_data;
          objects.home_time_button->user_data = (void *)(1 - toggle);
-@@ -8277,6 +8632,13 @@
-             }
+@@ -9892,6 +10247,13 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+             THIS->toggleFtpServer();
              return;
          }
 +        case eDateTime: {
@@ -424,8 +424,8 @@
          default:
              ILOG_ERROR("Unhandled ok event");
              break;
-@@ -8397,6 +8759,11 @@
-             THIS->activeSettings = eChannel;
+@@ -10021,6 +10383,11 @@ void TFTView_320x240::ui_event_cancel(lv_event_t *e)
+             THIS->activeSettings = eNone;
              return;
          }
 +        case TFTView_320x240::eDateTime: {

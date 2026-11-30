@@ -1,139 +1,3 @@
---- a/include/graphics/view/TFT/TFTView_320x240.h
-+++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -244,6 +244,8 @@
-     static void ui_event_control_row_button(lv_event_t *e);
-     void createClockSetting(void);
-     static void ui_event_clock_button(lv_event_t *e);
-+    void createLogoSetting(void);
-+    static void ui_event_logo_button(lv_event_t *e);
-     void createPhoneTimeSync(void);
-     void updatePhoneTimeSync(void);
-     void showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef);
---- a/source/graphics/TFT/TFTView_320x240.cpp
-+++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -225,6 +225,9 @@
-  * Note: We'll wait until we got our persistent data and then initialize
-  *       the remaining screens.
-  */
-+static void loadLogos(void);
-+static void applyLogos(void);
-+
- void TFTView_320x240::init(IClientBase *client)
- {
-     ILOG_DEBUG("TFTView_320x240 init...");
-@@ -244,6 +247,8 @@
-     FileLoader::init(&fileSystem);
-     if (!FileLoader::loadBootImage(objects.boot_logo))
-         lv_image_set_src(objects.boot_logo, &img_meshtastic_boot_logo_image);
-+    loadLogos();
-+    applyLogos();
-     // if boot logo is too big remove the label and center the image
-     lv_obj_update_layout(objects.boot_logo);
-     if (lv_obj_get_height(objects.boot_logo) > lv_display_get_vertical_resolution(displaydriver->getDisplay()) / 2) {
-@@ -709,6 +714,95 @@
-     THIS->updateTime();
- }
- 
-+// "Logo": the Christian cross (as built) or the original Meshtastic logos, on the boot screen, in the
-+// top bar of the home tab and on the slider knobs
-+extern "C" {
-+extern const lv_image_dsc_t img_original_meshtastic_boot_logo_image;
-+extern const lv_image_dsc_t img_original_meshtastic_logo_image;
-+extern const lv_image_dsc_t img_original_knob_logo_image;
-+}
-+static bool meshtasticLogos = false;
-+static const char *logosFile = "/prefs/uilogos.dat";
-+static lv_obj_t *logosLabel = nullptr;
-+
-+static void loadLogos(void)
-+{
-+    File file = fileSystem.open(logosFile, "r");
-+    if (file) {
-+        char on = '0';
-+        file.read((uint8_t *)&on, 1);
-+        file.close();
-+        meshtasticLogos = on == '1';
-+    }
-+}
-+
-+static void saveLogos(void)
-+{
-+    fileSystem.mkdir("/prefs");
-+    File file = fileSystem.open(logosFile, "w");
-+    if (!file) {
-+        ILOG_ERROR("cannot write %s", logosFile);
-+        return;
-+    }
-+    file.write((const uint8_t *)(meshtasticLogos ? "1\n" : "0\n"), 2);
-+    file.close();
-+}
-+
-+/**
-+ * @brief puts the chosen logos everywhere that exists by now (the boot screen comes first, the rest later)
-+ */
-+static void applyLogos(void)
-+{
-+    // the boot logo only when it's one of these two, not a boot image of its own from the file system
-+    const void *boot = lv_image_get_src(objects.boot_logo);
-+    if (boot == &img_meshtastic_boot_logo_image || boot == &img_original_meshtastic_boot_logo_image)
-+        lv_image_set_src(objects.boot_logo,
-+                         meshtasticLogos ? &img_original_meshtastic_boot_logo_image : &img_meshtastic_boot_logo_image);
-+    if (objects.meshtastic_image)
-+        lv_image_set_src(objects.meshtastic_image,
-+                         meshtasticLogos ? &img_original_meshtastic_logo_image : &img_meshtastic_logo_image);
-+    for (lv_obj_t *slider : {objects.frequency_slot_slider, objects.brightness_slider})
-+        if (slider)
-+            lv_obj_set_style_bg_image_src(slider, meshtasticLogos ? &img_original_knob_logo_image : &img_knob_logo_image,
-+                                          LV_PART_KNOB | LV_STATE_DEFAULT);
-+    if (logosLabel)
-+        lv_label_set_text(logosLabel, meshtasticLogos ? _("Logo: Meshtastic") : _("Logo: Christian cross"));
-+}
-+
-+/**
-+ * @brief "Logo: Christian cross / Meshtastic" entry below "Clock in UI" in the settings
-+ */
-+void TFTView_320x240::createLogoSetting(void)
-+{
-+    lv_obj_t *clockButton = lv_obj_get_parent(clockInUiLabel);
-+    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(clockButton));
-+    lv_obj_set_size(btn, LV_PCT(95), 30);
-+    add_style_settings_button_style(btn);
-+    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
-+    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
-+    lv_obj_move_to_index(btn, lv_obj_get_index(clockButton) + 1);
-+
-+    logosLabel = lv_label_create(btn);
-+    lv_obj_set_size(logosLabel, LV_PCT(100), LV_SIZE_CONTENT);
-+    lv_label_set_long_mode(logosLabel, LV_LABEL_LONG_DOT);
-+    lv_obj_set_style_text_color(logosLabel, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
-+    lv_obj_set_style_align(logosLabel, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_text_align(logosLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_add_event_cb(btn, ui_event_logo_button, LV_EVENT_CLICKED, NULL);
-+    applyLogos();
-+}
-+
-+void TFTView_320x240::ui_event_logo_button(lv_event_t *e)
-+{
-+    if (THIS->activeSettings != eNone)
-+        return;
-+    meshtasticLogos = !meshtasticLogos;
-+    saveLogos();
-+    applyLogos();
-+}
-+
- static bool customColorsSaved = false; // true if a custom palette exists on flash
- static const char *customColorsFile = "/prefs/uicolors.dat";
- static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
-@@ -13843,6 +13937,7 @@
-     createPinKeypads();
-     createControlRowSetting();
-     createClockSetting();
-+    createLogoSetting();
-     createTimeoutSwitch();
-     createDateTimeSetting();
-     createPhoneTimeSync();
 --- /dev/null
 +++ b/generated/ui_320x240/ui_image_original_logos.c
 @@ -0,0 +1,212 @@
@@ -349,3 +213,139 @@
 +  .data_size = sizeof(img_original_knob_logo_image_map),
 +  .data = img_original_knob_logo_image_map,
 +};
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -321,6 +321,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     static void ui_event_control_row_button(lv_event_t *e);
+     void createClockSetting(void);
+     static void ui_event_clock_button(lv_event_t *e);
++    void createLogoSetting(void);
++    static void ui_event_logo_button(lv_event_t *e);
+     void createPhoneTimeSync(void);
+     void updatePhoneTimeSync(void);
+     void showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -465,6 +465,9 @@ TFTView_320x240::TFTView_320x240(const DisplayDriverConfig *cfg, DisplayDriver *
+  * Note: We'll wait until we got our persistent data and then initialize
+  *       the remaining screens.
+  */
++static void loadLogos(void);
++static void applyLogos(void);
++
+ void TFTView_320x240::init(IClientBase *client)
+ {
+     ILOG_DEBUG("TFTView_320x240 init...");
+@@ -484,6 +487,8 @@ void TFTView_320x240::init(IClientBase *client)
+     FileLoader::init(&fileSystem);
+     if (!FileLoader::loadBootImage(objects.boot_logo))
+         lv_image_set_src(objects.boot_logo, &img_meshtastic_boot_logo_image);
++    loadLogos();
++    applyLogos();
+     // if boot logo is too big remove the label and center the image
+     lv_obj_update_layout(objects.boot_logo);
+     if (lv_obj_get_height(objects.boot_logo) > lv_display_get_vertical_resolution(displaydriver->getDisplay()) / 2) {
+@@ -1056,6 +1061,95 @@ void TFTView_320x240::ui_event_clock_button(lv_event_t *e)
+     THIS->updateTime();
+ }
+ 
++// "Logo": the Christian cross (as built) or the original Meshtastic logos, on the boot screen, in the
++// top bar of the home tab and on the slider knobs
++extern "C" {
++extern const lv_image_dsc_t img_original_meshtastic_boot_logo_image;
++extern const lv_image_dsc_t img_original_meshtastic_logo_image;
++extern const lv_image_dsc_t img_original_knob_logo_image;
++}
++static bool meshtasticLogos = false;
++static const char *logosFile = "/prefs/uilogos.dat";
++static lv_obj_t *logosLabel = nullptr;
++
++static void loadLogos(void)
++{
++    File file = fileSystem.open(logosFile, "r");
++    if (file) {
++        char on = '0';
++        file.read((uint8_t *)&on, 1);
++        file.close();
++        meshtasticLogos = on == '1';
++    }
++}
++
++static void saveLogos(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(logosFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", logosFile);
++        return;
++    }
++    file.write((const uint8_t *)(meshtasticLogos ? "1\n" : "0\n"), 2);
++    file.close();
++}
++
++/**
++ * @brief puts the chosen logos everywhere that exists by now (the boot screen comes first, the rest later)
++ */
++static void applyLogos(void)
++{
++    // the boot logo only when it's one of these two, not a boot image of its own from the file system
++    const void *boot = lv_image_get_src(objects.boot_logo);
++    if (boot == &img_meshtastic_boot_logo_image || boot == &img_original_meshtastic_boot_logo_image)
++        lv_image_set_src(objects.boot_logo,
++                         meshtasticLogos ? &img_original_meshtastic_boot_logo_image : &img_meshtastic_boot_logo_image);
++    if (objects.meshtastic_image)
++        lv_image_set_src(objects.meshtastic_image,
++                         meshtasticLogos ? &img_original_meshtastic_logo_image : &img_meshtastic_logo_image);
++    for (lv_obj_t *slider : {objects.frequency_slot_slider, objects.brightness_slider})
++        if (slider)
++            lv_obj_set_style_bg_image_src(slider, meshtasticLogos ? &img_original_knob_logo_image : &img_knob_logo_image,
++                                          LV_PART_KNOB | LV_STATE_DEFAULT);
++    if (logosLabel)
++        lv_label_set_text(logosLabel, meshtasticLogos ? _("Logo: Meshtastic") : _("Logo: Christian cross"));
++}
++
++/**
++ * @brief "Logo: Christian cross / Meshtastic" entry below "Clock in UI" in the settings
++ */
++void TFTView_320x240::createLogoSetting(void)
++{
++    lv_obj_t *clockButton = lv_obj_get_parent(clockInUiLabel);
++    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(clockButton));
++    lv_obj_set_size(btn, LV_PCT(95), 30);
++    add_style_settings_button_style(btn);
++    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_move_to_index(btn, lv_obj_get_index(clockButton) + 1);
++
++    logosLabel = lv_label_create(btn);
++    lv_obj_set_size(logosLabel, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(logosLabel, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_color(logosLabel, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(logosLabel, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(logosLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(btn, ui_event_logo_button, LV_EVENT_CLICKED, NULL);
++    applyLogos();
++}
++
++void TFTView_320x240::ui_event_logo_button(lv_event_t *e)
++{
++    if (THIS->activeSettings != eNone)
++        return;
++    meshtasticLogos = !meshtasticLogos;
++    saveLogos();
++    applyLogos();
++}
++
+ static bool customColorsSaved = false; // true if a custom palette exists on flash
+ static const char *customColorsFile = "/prefs/uicolors.dat";
+ static const uint32_t customColorsMagic = 0x32544853; // "SHT2"
+@@ -14190,6 +14284,7 @@ void TFTView_320x240::init_screens(void)
+     createPinKeypads();
+     createControlRowSetting();
+     createClockSetting();
++    createLogoSetting();
+     createTimeoutSwitch();
+     createDateTimeSetting();
+     createPhoneTimeSync();

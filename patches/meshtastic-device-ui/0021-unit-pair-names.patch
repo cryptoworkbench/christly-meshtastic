@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -2395,15 +2395,15 @@
+@@ -2742,15 +2742,15 @@ static const lv_image_dsc_t *unitsIcon(void)
  
  // unit pairs, converted both ways
  static const struct {
@@ -21,7 +21,7 @@
  };
  constexpr uint32_t unitPairCount = sizeof(unitPairs) / sizeof(unitPairs[0]);
  static const char *unitNumberChars = "0123456789.-";
-@@ -2460,6 +2460,23 @@
+@@ -2807,6 +2807,23 @@ static void saveUnitSettings(void)
      file.close();
  }
  
@@ -45,7 +45,7 @@
  static void updateUnitLabels(void)
  {
      lv_label_set_text(units.unit[0], units.swapped ? unitPairs[units.pair].right : unitPairs[units.pair].left);
-@@ -2483,7 +2500,7 @@
+@@ -2830,7 +2847,7 @@ static void selectUnitPair(uint32_t pair)
  {
      units.pair = pair;
      units.swapped = unitSwapped[pair];
@@ -54,7 +54,7 @@
      updateUnitLabels();
      units.updating = true;
      lv_textarea_set_text(units.field[0], "");
-@@ -2611,14 +2628,8 @@
+@@ -2958,14 +2975,8 @@ void TFTView_320x240::createUnits(void)
      lv_obj_center(closeLabel);
      lv_obj_add_event_cb(close, ui_event_units, LV_EVENT_CLICKED, (void *)1);
  
@@ -70,7 +70,7 @@
      lv_buttonmatrix_set_one_checked(pairs, true);
      lv_obj_set_pos(pairs, gap, gap);
      lv_obj_set_size(pairs, w - 3 * gap - 40, rowH);
-@@ -2710,6 +2721,7 @@
+@@ -3057,6 +3068,7 @@ void TFTView_320x240::ui_event_units(lv_event_t *e)
          lv_snprintf(left, sizeof(left), "%s", lv_textarea_get_text(units.field[0]));
          units.swapped = unitSwapped[units.pair] = !units.swapped;
          saveUnitSettings();

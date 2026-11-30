@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -411,6 +411,9 @@
+@@ -559,6 +559,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createRsaButton(void);
      void createRsa(void);
      static void ui_event_rsa(lv_event_t *e);
@@ -12,7 +12,7 @@
      void createModExpButton(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -11240,6 +11240,201 @@
+@@ -11587,6 +11587,201 @@ void TFTView_320x240::ui_event_rsa(lv_event_t *e)
      lv_group_focus_obj(rsa.field[eRsaP]);
  }
  
@@ -214,7 +214,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -11614,6 +11809,7 @@
+@@ -11961,6 +12156,7 @@ void TFTView_320x240::init_screens(void)
      createConnect4Button();
      beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
      createModExpButton();

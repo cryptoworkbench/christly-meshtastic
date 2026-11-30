@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -361,6 +361,9 @@
+@@ -509,6 +509,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createCalculatorButton(void);
      void createCalculator(void);
      static void ui_event_calculator(lv_event_t *e);
@@ -12,7 +12,7 @@
      static void ui_event_screen_lock_button(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -1760,6 +1760,597 @@
+@@ -2107,6 +2107,597 @@ void TFTView_320x240::ui_event_calculator(lv_event_t *e)
      calculatorKey(key);
  }
  
@@ -610,7 +610,7 @@
  /**
   * @brief Initialize all screens and apply customizations
   *
-@@ -1773,6 +2364,7 @@
+@@ -2120,6 +2711,7 @@ void TFTView_320x240::init_screens(void)
      apply_custom_layout();
      createLovedOnesButton();
      createCalculatorButton();
@@ -618,11 +618,11 @@
      createPinKeypads();
      createControlRowSetting();
  
-@@ -2579,6 +3171,7 @@
+@@ -3308,6 +3900,7 @@ void TFTView_320x240::updateTheme(void)
      Themes::recolorText(objects.home_memory_label, (bool)objects.home_memory_button->user_data);
      Themes::recolorButton(lovedOnes.button, true);
      Themes::recolorButton(calculator.button, true);
 +    Themes::recolorButton(currency.button, true);
  
      lv_opa_t opa = Themes::mainButtonImageRecolorOpa();
-     lv_obj_set_style_bg_img_recolor_opa(objects.home_button, opa, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_bg_image_recolor_opa(objects.home_button, opa, LV_PART_MAIN);

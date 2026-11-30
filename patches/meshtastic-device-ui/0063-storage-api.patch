@@ -1,0 +1,382 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -56,6 +56,8 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     void task_handler(void) override;
+     // for the GPS logger
+     bool hasSdCard(void) const { return cardDetected; }
++    // the SD card (or the sim's folder) for the apps, nullptr while there's none
++    static IStorage *sdStorage(void);
+     const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
+     void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
+     void enableGps(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1683,11 +1683,32 @@ void TFTView_320x240::ui_event_color_editor(lv_event_t *e)
+ // lodepng.h of lvgl can't be included from C++; lvgl's version returns an RGBA lv_draw_buf_t in out
+ extern "C" unsigned lodepng_decode32(unsigned char **out, unsigned *w, unsigned *h, const unsigned char *in, size_t insize);
+ static const char *lovedOnesDir = "/LOVED ONES";
+-#if defined(ARCH_PORTDUINO) || defined(HAS_SD_MMC)
+-using SdFileT = fs::File;
+-#elif defined(HAS_SDCARD)
+-using SdFileT = FsFile;
+-#endif
++using SdFileT = std::unique_ptr<IFile>;
++
++IStorage *TFTView_320x240::sdStorage(void)
++{
++    return THIS->cardDetected ? THIS->storage : nullptr;
++}
++
++static IStorage *sdCard(void)
++{
++    return TFTView_320x240::sdStorage();
++}
++
++static bool sdMkdir(const char *path)
++{
++    return sdCard() && sdCard()->mkdir(path);
++}
++
++static bool sdRemove(const char *path)
++{
++    return sdCard() && sdCard()->remove(path);
++}
++
++static bool sdExists(const char *path)
++{
++    return sdCard() && sdCard()->exists(path);
++}
+ constexpr int32_t lovedOnesBarHeight = 48;
+ constexpr size_t lovedOnesMaxPngFile = 2 * 1024 * 1024;
+ constexpr uint32_t lovedOnesMaxPngPixels = 1024 * 1024;
+@@ -1717,31 +1738,15 @@ static std::string lowercaseExtension(const std::string &name)
+ static std::vector<std::string> listLovedOnes(void)
+ {
+     std::vector<std::string> files;
+-#if defined(HAS_SDCARD) || defined(ARCH_PORTDUINO)
+-    SdFileT dir = SDFs.open(lovedOnesDir);
+-    if (!dir)
++    IStorage *sd = sdCard();
++    if (!sd)
+         return files;
+-    while (true) {
+-        SdFileT entry = dir.openNextFile();
+-        if (!entry)
+-            break;
+-#if defined(ARCH_PORTDUINO) || defined(HAS_SD_MMC)
+-        std::string name = entry.name();
+-        name = name.substr(name.find_last_of('/') + 1);
+-#else
+-        char buf[128];
+-        entry.getName(buf, sizeof(buf));
+-        std::string name = buf;
+-#endif
+-        bool isDir = entry.isDirectory();
+-        entry.close();
++    sd->list(lovedOnesDir, [&files](const char *name, bool isDir) {
+         std::string ext = lowercaseExtension(name);
+         if (!isDir && name[0] != '.' && (ext == "jpg" || ext == "jpeg" || ext == "png"))
+             files.push_back(name);
+-    }
+-    dir.close();
++    });
+     std::sort(files.begin(), files.end());
+-#endif
+     return files;
+ }
+ 
+@@ -2039,9 +2044,11 @@ struct LovedOnesScaler {
+ static size_t lovedOnesJpegInput(JDEC *jd, uint8_t *buf, size_t len)
+ {
+     LovedOnesScaler *s = (LovedOnesScaler *)jd->device;
+-    SdFileT *file = (SdFileT *)s->file;
+-    if (buf)
+-        return file->read(buf, len);
++    IFile *file = (IFile *)s->file;
++    if (buf) {
++        int32_t n = file->read(buf, len);
++        return n > 0 ? n : 0;
++    }
+     uint8_t skip[64];
+     size_t done = 0;
+     while (done < len) {
+@@ -2095,7 +2102,7 @@ static uint16_t *lovedOnesDecode(const std::string &name, uint32_t boxW, uint32_
+ {
+ #if defined(HAS_SDCARD) || defined(ARCH_PORTDUINO)
+     std::string path = std::string(lovedOnesDir) + "/" + name;
+-    SdFileT file = SDFs.open(path.c_str());
++    SdFileT file = sdCard() ? sdCard()->open(path.c_str(), OpenMode::Read) : nullptr;
+     if (!file) {
+         error = "cannot open file";
+         return nullptr;
+@@ -2103,13 +2110,13 @@ static uint16_t *lovedOnesDecode(const std::string &name, uint32_t boxW, uint32_
+ 
+     uint16_t *pixels = nullptr;
+     if (lowercaseExtension(name) == "png") {
+-        size_t size = file.size();
++        size_t size = file->size();
+         unsigned char *data = size <= lovedOnesMaxPngFile ? (unsigned char *)lv_malloc(size) : nullptr;
+         lv_draw_buf_t *decoded = nullptr;
+         unsigned pngW = 0, pngH = 0;
+         if (!data) {
+             error = "PNG too large";
+-        } else if (file.read(data, size) != (int)size || size < 24) {
++        } else if (file->read(data, size) != (int)size || size < 24) {
+             error = "cannot read file";
+         } else {
+             pngW = (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19];
+@@ -2144,7 +2151,7 @@ static uint16_t *lovedOnesDecode(const std::string &name, uint32_t boxW, uint32_
+     } else {
+         constexpr size_t poolSize = 8192;
+         void *pool = lv_malloc(poolSize);
+-        LovedOnesScaler scaler{&file, nullptr, 0, 0, 0, 0};
++        LovedOnesScaler scaler{file.get(), nullptr, 0, 0, 0, 0};
+         JDEC jd;
+         if (!pool) {
+             error = "out of memory";
+@@ -2176,7 +2183,7 @@ static uint16_t *lovedOnesDecode(const std::string &name, uint32_t boxW, uint32_
+         if (pool)
+             lv_free(pool);
+     }
+-    file.close();
++    file.reset();
+     return pixels;
+ #else
+     error = "no SD card support";
+@@ -5153,13 +5160,10 @@ enum GpsFileMode { eGpsRead, eGpsWrite, eGpsAppend };
+ 
+ static SdFileT gpsOpen(const char *path, GpsFileMode mode)
+ {
+-#if defined(ARCH_PORTDUINO) || defined(HAS_SD_MMC)
+-    return SDFs.open(path, mode == eGpsRead ? FILE_READ : mode == eGpsWrite ? FILE_WRITE : FILE_APPEND);
+-#else
+-    return SDFs.open(path, mode == eGpsRead    ? O_RDONLY
+-                           : mode == eGpsWrite ? (O_WRONLY | O_CREAT | O_TRUNC)
+-                                               : (O_WRONLY | O_CREAT | O_APPEND));
+-#endif
++    IStorage *sd = sdCard();
++    if (!sd)
++        return nullptr;
++    return sd->open(path, mode == eGpsRead ? OpenMode::Read : mode == eGpsWrite ? OpenMode::Write : OpenMode::Append);
+ }
+ 
+ // calls fn with each line of the file (without the line end) until it returns false
+@@ -5172,7 +5176,7 @@ static bool gpsForEachLine(const char *path, const std::function<bool(char *)> &
+     size_t len = 0;
+     bool more = true;
+     int n;
+-    while (more && (n = file.read((uint8_t *)chunk, sizeof(chunk))) > 0) {
++    while (more && (n = file->read((uint8_t *)chunk, sizeof(chunk))) > 0) {
+         for (int i = 0; more && i < n; i++) {
+             if (chunk[i] == '\n') {
+                 line[len] = '\0';
+@@ -5187,14 +5191,14 @@ static bool gpsForEachLine(const char *path, const std::function<bool(char *)> &
+         line[len] = '\0';
+         fn(line);
+     }
+-    file.close();
++    file.reset();
+     return true;
+ }
+ 
+ static bool gpsWriteLine(SdFileT &file, const char *line)
+ {
+     size_t len = strlen(line);
+-    return file.write((const uint8_t *)line, len) == len;
++    return file->write((const uint8_t *)line, len) == (int32_t)len;
+ }
+ 
+ // track point line: "time,lat,lon,alt,interval" (lat/lon in 1e-7 degrees, interval in seconds)
+@@ -5290,30 +5294,17 @@ static void listTracks(void)
+         if (t.shown)
+             shown.push_back(t.name);
+     gpsLog.tracks.clear();
+-    SdFileT dir = SDFs.open(gpsTrackDir);
+-    if (!dir)
++    IStorage *sd = sdCard();
++    if (!sd)
+         return;
+-    while (true) {
+-        SdFileT entry = dir.openNextFile();
+-        if (!entry)
+-            break;
+-#if defined(ARCH_PORTDUINO) || defined(HAS_SD_MMC)
+-        std::string name = entry.name();
+-        name = name.substr(name.find_last_of('/') + 1);
+-#else
+-        char buf[128];
+-        entry.getName(buf, sizeof(buf));
+-        std::string name = buf;
+-#endif
+-        bool isDir = entry.isDirectory();
+-        entry.close();
++    sd->list(gpsTrackDir, [](const char *entry, bool isDir) {
++        std::string name = entry;
+         if (!isDir && name[0] != '.' && lowercaseExtension(name) == "csv") {
+             GpsTrack track{};
+             track.name = name.substr(0, name.size() - 4);
+             gpsLog.tracks.push_back(track);
+         }
+-    }
+-    dir.close();
++    });
+     // newest first (the names start with the date)
+     std::sort(gpsLog.tracks.begin(), gpsLog.tracks.end(), [](const GpsTrack &a, const GpsTrack &b) { return a.name > b.name; });
+     for (auto &t : gpsLog.tracks) {
+@@ -5348,7 +5339,7 @@ static void loadPoints(void)
+ 
+ static bool savePoints(void)
+ {
+-    SDFs.mkdir(gpsDir);
++    sdMkdir(gpsDir);
+     SdFileT file = gpsOpen(gpsPointsFile, eGpsWrite);
+     if (!file)
+         return false;
+@@ -5358,7 +5349,7 @@ static bool savePoints(void)
+                     p.name.c_str());
+         gpsWriteLine(file, line);
+     }
+-    file.close();
++    file.reset();
+     return true;
+ }
+ 
+@@ -5468,7 +5459,7 @@ static void logGpsPoint(int32_t lat, int32_t lon, int32_t alt, uint32_t time)
+         return;
+     }
+     gpsWriteLine(file, line);
+-    file.close();
++    file.reset();
+     if (gpsLog.points)
+         gpsLog.meters += gpsDistance(gpsLog.lastLat, gpsLog.lastLon, lat, lon);
+     gpsLog.points++;
+@@ -5489,7 +5480,7 @@ static void gpsLoggerTick(lv_timer_t *timer)
+     // a track that was being logged before a restart waits to be saved, discarded or continued
+     if (!gpsLog.recoverChecked && gpsView->hasSdCard()) {
+         gpsLog.recoverChecked = true;
+-        if (!gpsLog.logging && SDFs.exists(gpsCurrentFile))
++        if (!gpsLog.logging && sdExists(gpsCurrentFile))
+             recoverTrack();
+     }
+     if (gpsLog.logging && !gpsLog.asking && getGpsFix) {
+@@ -5512,8 +5503,8 @@ static void gpsLoggerTick(lv_timer_t *timer)
+ static void startLogging(bool resume)
+ {
+     if (!resume) {
+-        SDFs.mkdir(gpsDir);
+-        SDFs.remove(gpsCurrentFile);
++        sdMkdir(gpsDir);
++        sdRemove(gpsCurrentFile);
+         gpsLog.points = 0;
+         gpsLog.meters = 0;
+         gpsLog.elapsedMs = 0;
+@@ -5556,7 +5547,7 @@ static std::string newTrackName(uint32_t start)
+         lv_snprintf(buf, sizeof(buf), "Track %u", (unsigned)gpsLog.tracks.size() + 1);
+     }
+     std::string name = buf;
+-    for (int i = 2; SDFs.exists(trackPath(name).c_str()); i++)
++    for (int i = 2; sdExists(trackPath(name).c_str()); i++)
+         name = std::string(buf) + " (" + std::to_string(i) + ")";
+     return name;
+ }
+@@ -5574,7 +5565,7 @@ static bool saveTrack(void)
+     });
+     if (!points)
+         return true; // nothing to keep
+-    SDFs.mkdir(gpsTrackDir);
++    sdMkdir(gpsTrackDir);
+     std::string name = newTrackName(first);
+     SdFileT file = gpsOpen(trackPath(name).c_str(), eGpsWrite);
+     if (!file)
+@@ -5589,9 +5580,9 @@ static bool saveTrack(void)
+         }
+         return true;
+     });
+-    file.close();
++    file.reset();
+     if (ok) {
+-        SDFs.remove(gpsCurrentFile);
++        sdRemove(gpsCurrentFile);
+         if (gpsLog.loaded)
+             listTracks();
+     }
+@@ -6136,7 +6127,7 @@ static void answerGpsQuestion(bool save)
+         return;
+     }
+     if (!save)
+-        SDFs.remove(gpsCurrentFile);
++        sdRemove(gpsCurrentFile);
+     endLogging();
+     lv_obj_add_flag(gpsLog.question, LV_OBJ_FLAG_HIDDEN);
+     gpsLog.chain = gpsChainBeforeQuestion;
+@@ -6368,7 +6359,7 @@ void TFTView_320x240::createGpsLogger(void)
+                 setGpsRemoveArmed(gpsLog.trackRemove, true);
+                 return;
+             }
+-            SDFs.remove(trackPath(gpsLog.tracks[gpsLog.trackEntry].name).c_str());
++            sdRemove(trackPath(gpsLog.tracks[gpsLog.trackEntry].name).c_str());
+             gpsLog.tracks.erase(gpsLog.tracks.begin() + gpsLog.trackEntry);
+             invalidateGpsMap();
+             showTrackList(gpsLog.tracks.empty() ? UINT32_MAX : std::min<uint32_t>(gpsLog.trackEntry, gpsLog.tracks.size() - 1));
+@@ -15374,6 +15365,24 @@ bool TFTView_320x240::tryUnlock(const char *entered)
+     return true;
+ }
+ 
++/**
++ * @brief keyboard focus on the password field or the pattern of the lock screen, in the main buttons group the
++ *        lock screen uses (see ui_event_screen_focus_policy, which focuses the PIN keypad)
++ */
++static void focusLockInput(void)
++{
++    lv_obj_t *focus = lockType == eLockText ? lockTextArea : lockType == eLockSwipe ? lockSwipePattern : nullptr;
++    if (!focus || !groups.mainButtons)
++        return;
++    if (lv_obj_get_group(focus) != groups.mainButtons) {
++        lv_group_remove_obj(focus);
++        lv_group_add_obj(groups.mainButtons, focus);
++    }
++    lv_group_focus_obj(focus);
++    input_policy::InputContextState::instance().setFocusSemantic(lockType == eLockText ? input_policy::FocusSemantic::TextEdit
++                                                                                       : input_policy::FocusSemantic::ButtonMatrix);
++}
++
+ static void resetLockScreen(void)
+ {
+     showPinDigits(0);
+@@ -15423,13 +15432,7 @@ void TFTView_320x240::showLockScreen(void)
+         lv_obj_remove_flag(lockCancelButton, LV_OBJ_FLAG_HIDDEN);
+     }
+     lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+-    lv_obj_t *focus = lockType == eLockText ? lockTextArea : lockType == eLockSwipe ? lockSwipePattern : nullptr;
+-    if (focus && groups.mainButtons) {
+-        // the lock screen uses the main buttons group (see ui_event_screen_focus_policy)
+-        lv_group_remove_obj(focus);
+-        lv_group_add_obj(groups.mainButtons, focus);
+-        lv_group_focus_obj(focus);
+-    }
++    focusLockInput();
+ }
+ 
+ void TFTView_320x240::leaveLockScreen(void)
+@@ -16670,12 +16673,17 @@ void TFTView_320x240::ui_event_screen_focus_policy(lv_event_t *e)
+     };
+ 
+     applyButtonPolicy(objects.blank_screen_button, screen == objects.blank_screen);
+-    applyButtonPolicy(objects.screen_lock_button_matrix, screen == objects.lock_screen);
++    // the PIN keypad only for a PIN (the password field and the pattern are on the lock screen too)
++    applyButtonPolicy(objects.screen_lock_button_matrix, screen == objects.lock_screen && lockType == eLockPin);
+     if (screen == objects.lock_screen) {
+         THIS->setInputGroup(groups.mainButtons);
+-        lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, 0);
+-        lv_group_focus_obj(objects.screen_lock_button_matrix);
+-        input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::ButtonMatrix);
++        if (lockType == eLockPin) {
++            lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, 0);
++            lv_group_focus_obj(objects.screen_lock_button_matrix);
++            input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::ButtonMatrix);
++        } else {
++            focusLockInput();
++        }
+     }
+ }
+ 

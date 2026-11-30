@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -10789,20 +10789,25 @@
+@@ -11136,20 +11136,25 @@ void TFTView_320x240::ui_event_dh(lv_event_t *e)
      lv_group_focus_obj(dh.list);
  }
  
@@ -32,7 +32,7 @@
  
  // the inverse of e mod m, or 0 when there is none
  static uint64_t rsaInverse(uint64_t e, uint64_t m)
-@@ -10828,69 +10833,104 @@
+@@ -11175,69 +11180,104 @@ static uint64_t rsaGcd(uint64_t a, uint64_t b)
      return a;
  }
  
@@ -137,12 +137,6 @@
 -        lv_label_set_text(rsa.cipher, _("m must be below n"));
 -        lv_label_set_text(rsa.decrypted, "");
 -        return;
--    }
--    uint64_t c = powerMod(m, e, n), back = powerMod(c, d, n);
--    lv_snprintf(buf, sizeof(buf), "c = m^e = %lu", (unsigned long)c);
--    lv_label_set_text(rsa.cipher, buf);
--    lv_snprintf(buf, sizeof(buf), "c^d = %lu", (unsigned long)back);
--    lv_label_set_text(rsa.decrypted, buf);
 +    rsa.pairs = 0;
 +    if (!problem) {
 +        auto add = [phi](uint64_t e) {
@@ -167,7 +161,12 @@
 +        lv_snprintf(buf, sizeof(buf), "%lu, %lu", (unsigned long)rsa.e[i], (unsigned long)rsa.d[i]);
 +        lv_label_set_text(lv_obj_get_child(rsa.pairItem[i], 0), buf);
 +        lv_obj_remove_flag(rsa.pairItem[i], LV_OBJ_FLAG_HIDDEN);
-+    }
+     }
+-    uint64_t c = powerMod(m, e, n), back = powerMod(c, d, n);
+-    lv_snprintf(buf, sizeof(buf), "c = m^e = %lu", (unsigned long)c);
+-    lv_label_set_text(rsa.cipher, buf);
+-    lv_snprintf(buf, sizeof(buf), "c^d = %lu", (unsigned long)back);
+-    lv_label_set_text(rsa.decrypted, buf);
 +    lv_label_set_text(rsa.caption, problem ? "" : rsa.pairs ? _("(e, d): public key (e, n), private (d, n)") : _("no e fits this φ(n)"));
 +    lv_obj_update_layout(rsa.pairList);
 +    lv_obj_scroll_to_y(rsa.pairList, 0, LV_ANIM_OFF);
@@ -184,7 +183,7 @@
  }
  
  // a random prime from 1024 to 65535 other than avoid
-@@ -10903,25 +10943,20 @@
+@@ -11250,25 +11290,20 @@ static uint32_t rsaRandomPrime(uint32_t avoid)
      return p;
  }
  
@@ -219,7 +218,7 @@
  {
      File file = fileSystem.open(rsaFile, "r");
      if (!file)
-@@ -10931,8 +10966,10 @@
+@@ -11278,8 +11313,10 @@ static void loadRsa(void)
      char values[4][12];
      if (sscanf(line.c_str(), "%11s %11s %11s %11s", values[0], values[1], values[2], values[3]) != 4)
          return;
@@ -232,7 +231,7 @@
  }
  
  static void saveRsa(void)
-@@ -10943,12 +10980,12 @@
+@@ -11290,12 +11327,12 @@ static void saveRsa(void)
          ILOG_ERROR("cannot write %s", rsaFile);
          return;
      }
@@ -251,7 +250,7 @@
      file.write((const uint8_t *)line.c_str(), line.length());
      file.close();
  }
-@@ -10979,15 +11016,18 @@
+@@ -11326,15 +11363,18 @@ static void moveRsaFocus(lv_obj_t *obj, int32_t step)
  }
  
  /**
@@ -273,7 +272,7 @@
          break;
      case LV_EVENT_CLICKED:
          if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
-@@ -11061,6 +11101,28 @@
+@@ -11408,6 +11448,28 @@ static void rsaButtonKey(lv_event_t *e)
      lv_event_stop_processing(e);
  }
  
@@ -302,7 +301,7 @@
  // the icon: a padlock, in a 36 x 36 design
  static bool rsaIconShape(float x, float y)
  {
-@@ -11135,8 +11197,8 @@
+@@ -11482,8 +11544,8 @@ static lv_obj_t *rsaButton(lv_obj_t *parent, const char *text, int32_t x, int32_
  }
  
  /**
@@ -313,7 +312,7 @@
   */
  void TFTView_320x240::createRsa(void)
  {
-@@ -11170,40 +11232,74 @@
+@@ -11517,40 +11579,74 @@ void TFTView_320x240::createRsa(void)
          return f;
      };
  
@@ -410,7 +409,7 @@
      ecLabel(panel, "m", gap, row4 + 7);
      rsa.field[eRsaM] = field(gap + labelW + 2, row4, 96, 10);
      int32_t rx = gap + labelW + 2 + 96 + 8;
-@@ -11212,7 +11308,7 @@
+@@ -11559,7 +11655,7 @@ void TFTView_320x240::createRsa(void)
      rsa.random = rsaButton(panel, _("Random"), w - gap - 84, h - gap - 28, 84, [](lv_event_t *e) { rsaRandomKeys(); });
  
      rsa.keyboard = lv_keyboard_create(panel);
@@ -419,7 +418,7 @@
      lv_obj_align(rsa.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
      lv_keyboard_set_popovers(rsa.keyboard, false);
      copyKeyboardStyle(rsa.keyboard);
-@@ -11221,14 +11317,15 @@
+@@ -11568,14 +11664,15 @@ void TFTView_320x240::createRsa(void)
      // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
      lv_group_remove_obj(rsa.keyboard);
  

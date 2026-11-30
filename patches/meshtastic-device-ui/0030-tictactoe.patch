@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -388,6 +388,10 @@
+@@ -536,6 +536,10 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createChess(void);
      static void ui_event_chess(lv_event_t *e);
      static void ui_event_chess_2p(lv_event_t *e);
@@ -13,7 +13,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -6892,6 +6892,559 @@
+@@ -7239,6 +7239,559 @@ void TFTView_320x240::ui_event_chess_2p(lv_event_t *e)
      showChess(1);
  }
  
@@ -573,7 +573,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -7258,6 +7811,7 @@
+@@ -7605,6 +8158,7 @@ void TFTView_320x240::init_screens(void)
      createAlarmButton();
      createGpsLoggerButton();
      createChessButton();

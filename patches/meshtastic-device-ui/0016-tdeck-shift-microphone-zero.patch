@@ -1,7 +1,7 @@
 --- a/source/input/I2CKeyboardInputDriver.cpp
 +++ b/source/input/I2CKeyboardInputDriver.cpp
-@@ -84,8 +84,12 @@
-     uint8_t bytes = Wire.requestFrom(address, 1);
+@@ -198,8 +198,12 @@ void BBQ10KeyboardInputDriver::readKeyboard(uint8_t address, lv_indev_t *indev,
+     uint8_t bytes = Wire.requestFrom(address, (uint8_t)1);
      if (Wire.available() > 0 && bytes > 0) {
          keyValue = Wire.read();
 -        // ignore empty reads and keycode 224(E0, shift-0 on T-Deck) which causes internal issues

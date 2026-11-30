@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -2351,6 +2351,8 @@
+@@ -2698,6 +2698,8 @@ void TFTView_320x240::ui_event_currency(lv_event_t *e)
      showCurrencyList(0);
  }
  
@@ -9,7 +9,7 @@
  /**
   * @brief Initialize all screens and apply customizations
   *
-@@ -2367,6 +2369,7 @@
+@@ -2714,6 +2716,7 @@ void TFTView_320x240::init_screens(void)
      createCurrencyButton();
      createPinKeypads();
      createControlRowSetting();
@@ -17,7 +17,7 @@
  
      activeMsgContainer = objects.messages_container;
      // setup the two channel label panels with arrays that allow indexing
-@@ -2830,6 +2833,9 @@
+@@ -3147,6 +3150,9 @@ static void applyLockType(LockType type)
      lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
  }
  
@@ -27,7 +27,7 @@
  static void styleLockSwitch(lv_obj_t *obj)
  {
      lv_obj_set_style_bg_color(obj, lv_color_hex(0xffb4b4b4), LV_PART_MAIN | LV_STATE_DEFAULT);
-@@ -4891,15 +4897,10 @@
+@@ -6172,15 +6178,10 @@ void TFTView_320x240::ui_event_timeout_button(lv_event_t *e)
      lv_event_code_t event_code = lv_event_get_code(e);
      if (event_code == LV_EVENT_CLICKED && THIS->activeSettings == eNone) {
          uint32_t timeout = THIS->db.uiConfig.screen_timeout;
@@ -39,14 +39,14 @@
 -        lv_label_set_text(objects.settings_screen_timeout_label, buf);
 +        lv_slider_set_value(objects.screen_timeout_slider, timeout ? timeout : 30, LV_ANIM_OFF);
 +        setTimeoutSwitch(timeout != 0);
-         lv_obj_clear_flag(objects.settings_screen_timeout_panel, LV_OBJ_FLAG_HIDDEN);
+         lv_obj_remove_flag(objects.settings_screen_timeout_panel, LV_OBJ_FLAG_HIDDEN);
 -        lv_slider_set_value(objects.screen_timeout_slider, timeout, LV_ANIM_OFF);
 -        lv_group_focus_obj(objects.screen_timeout_slider);
 +        lv_group_focus_obj(timeout ? objects.screen_timeout_slider : timeoutSwitch);
          THIS->disablePanel(objects.controller_panel);
          THIS->disablePanel(objects.tab_page_basic_settings);
          THIS->activeSettings = eScreenTimeout;
-@@ -7036,6 +7037,8 @@
+@@ -8649,6 +8650,8 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
              uint32_t value = lv_slider_get_value(objects.screen_timeout_slider);
              if (value > 5)
                  value -= value % 5;
@@ -55,7 +55,7 @@
              if (value != THIS->db.uiConfig.screen_timeout) {
                  THIS->setTimeout(value);
                  THIS->db.uiConfig.screen_timeout = value;
-@@ -7400,6 +7403,47 @@
+@@ -9024,6 +9027,47 @@ void TFTView_320x240::ui_event_cancel(lv_event_t *e)
  
  // end button event handlers
  

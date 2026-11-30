@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -395,6 +395,9 @@
+@@ -543,6 +543,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createMinesweeperButton(void);
      void createMinesweeper(void);
      static void ui_event_minesweeper(lv_event_t *e);
@@ -12,15 +12,15 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -23,6 +23,7 @@
- #include <algorithm>
- #include <cmath>
+@@ -44,6 +44,7 @@
+ #include <cstdint>
  #include <cstdio>
+ #include <cstring>
 +#include <deque>
  #include <functional>
  #include <iomanip>
  #include <list>
-@@ -8046,6 +8047,430 @@
+@@ -8393,6 +8394,430 @@ void TFTView_320x240::ui_event_minesweeper(lv_event_t *e)
      lv_group_focus_obj(ms.board);
  }
  
@@ -451,7 +451,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -8414,6 +8839,7 @@
+@@ -8761,6 +9186,7 @@ void TFTView_320x240::init_screens(void)
      createChessButton();
      createTicTacToeButton();
      createMinesweeperButton();

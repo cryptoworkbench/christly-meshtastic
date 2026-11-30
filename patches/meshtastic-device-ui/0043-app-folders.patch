@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -1100,11 +1100,6 @@
+@@ -1447,11 +1447,6 @@ constexpr int appIconSize = 44;
  constexpr int appTileSize = 60;
  constexpr float iconScale = 36.0f / appIconSize;
  
@@ -12,7 +12,7 @@
  // the home panel's two tabs, chosen with a tab bar at its top: the apps (the app tiles, in a container
  // beside the home container) and the home rows; the first tile, and which tab is shown
  static lv_obj_t *appsContainer = nullptr;
-@@ -1113,6 +1108,19 @@
+@@ -1460,6 +1455,19 @@ static lv_obj_t *homeTab[2] = {}; // the tab bar's buttons: apps, home
  static bool appsTabShown = true;
  constexpr int32_t homeTabBarH = 30;
  
@@ -32,7 +32,7 @@
  static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_event_cb_t cb, lv_obj_t **label = nullptr)
  {
      static lv_obj_t *grid = nullptr;
-@@ -1136,7 +1144,7 @@
+@@ -1483,7 +1491,7 @@ static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_
          lv_obj_set_style_pad_row(grid, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
          lv_obj_remove_flag(grid, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
      }
@@ -41,7 +41,7 @@
      lv_obj_remove_style_all(cell);
      lv_obj_set_size(cell, LV_PCT(33), LV_SIZE_CONTENT);
      lv_obj_set_flex_flow(cell, LV_FLEX_FLOW_COLUMN);
-@@ -1159,6 +1167,16 @@
+@@ -1506,6 +1514,16 @@ static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_
      lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
      lv_obj_set_style_outline_pad(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
@@ -58,7 +58,7 @@
  
      lv_obj_t *text = lv_label_create(cell);
      lv_obj_set_width(text, LV_PCT(100));
-@@ -1172,6 +1190,149 @@
+@@ -1519,6 +1537,149 @@ static lv_obj_t *createAppTile(const lv_image_dsc_t *icon, const char *name, lv_
      return btn;
  }
  
@@ -208,7 +208,7 @@
  // RGB565A8 heart icon, drawn once with 4x4 supersampling
  static const lv_image_dsc_t *heartIcon(void)
  {
-@@ -11440,18 +11601,23 @@
+@@ -11787,18 +11948,23 @@ void TFTView_320x240::init_screens(void)
      createCalculatorButton();
      createCurrencyButton();
      createUnitButton();

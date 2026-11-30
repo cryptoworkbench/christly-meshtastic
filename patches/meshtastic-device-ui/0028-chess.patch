@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -384,6 +384,10 @@
+@@ -532,6 +532,10 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createGpsLoggerButton(void);
      void createGpsLogger(void);
      static void ui_event_gps_logger(lv_event_t *e);
@@ -13,7 +13,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -31,6 +31,9 @@
+@@ -52,6 +52,9 @@
  #include <sstream>
  #include <time.h>
  #include <vector>
@@ -22,8 +22,8 @@
 +#endif
  #include "src/libs/tjpgd/tjpgd.h"
  
- #if defined(ARCH_PORTDUINO)
-@@ -5688,6 +5691,1197 @@
+ #if defined(_WIN32)
+@@ -6035,6 +6038,1197 @@ void TFTView_320x240::ui_event_gps_overlay(lv_event_t *e)
      }
  }
  
@@ -1221,7 +1221,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -6053,6 +7247,7 @@
+@@ -6400,6 +7594,7 @@ void TFTView_320x240::init_screens(void)
      createTimerButton();
      createAlarmButton();
      createGpsLoggerButton();

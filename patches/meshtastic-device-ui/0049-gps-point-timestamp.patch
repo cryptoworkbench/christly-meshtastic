@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -5331,8 +5331,14 @@
+@@ -5678,8 +5678,14 @@ static void showPointList(uint32_t focus)
      lv_obj_t *target = nullptr;
      for (int32_t i = gpsLog.savedPoints.size() - 1; i >= 0; i--) {
          GpsPoint &p = gpsLog.savedPoints[i];
@@ -17,7 +17,7 @@
          lv_obj_t *btn = gpsListRow(gpsLog.pointList, p.name.c_str(), detail,
                                     [](lv_event_t *e) { showPointDetail((uintptr_t)lv_event_get_user_data(e)); }, i);
          if ((uint32_t)i == focus)
-@@ -5359,14 +5365,13 @@
+@@ -5706,14 +5712,13 @@ static void saveCurrentPoint(void)
          if (sscanf(p.name.c_str(), "Point %u", &n) == 1)
              number = std::max<uint32_t>(number, n + 1);
      }

@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -12783,6 +12783,9 @@
+@@ -13128,6 +13128,9 @@ static const uint32_t maxPinLength = 16;
  static const uint32_t maxTextLength = 32;
  static const char *lockConfigFile = "/prefs/uilock.dat";
  static char lockPin[maxTextLength + 1]; // PIN or text password
@@ -10,7 +10,7 @@
  // lock type, stored as this letter in the lock config file
  enum LockType : char { eLockPin = 'P', eLockText = 'T', eLockSwipe = 'S' };
  static LockType lockType = eLockPin;       // type of the saved password
-@@ -13120,6 +13123,7 @@
+@@ -13437,6 +13440,7 @@ static void updatePatternButton(void)
  static void applyLockType(LockType type)
  {
      lockTypeChoice = type;
@@ -18,7 +18,7 @@
      moveLockTypeKnob(type);
      bool textMode = type == eLockText, swipe = type == eLockSwipe;
      lv_obj_t *ta = objects.settings_screen_lock_password_textarea;
-@@ -13374,6 +13378,17 @@
+@@ -13691,6 +13695,17 @@ void TFTView_320x240::createPinKeypads(void)
      lv_obj_add_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
      lv_obj_add_event_cb(pinKeyboard, ui_event_pin_keyboard, LV_EVENT_READY, NULL);
  
@@ -36,7 +36,7 @@
      createSwipeLock();
      applyLockType(eLockPin);
  }
-@@ -15599,10 +15614,12 @@
+@@ -16888,10 +16903,12 @@ void TFTView_320x240::ui_event_pin_screen_button(lv_event_t *e)
          if (key)
              pinKeyPressed(*key);
      } else if (event_code == LV_EVENT_KEY) {
@@ -52,7 +52,7 @@
              lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, lockKeypadOkButton);
          } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL)
              pinKeyPressed('D');
-@@ -17723,7 +17740,34 @@
+@@ -19336,7 +19353,34 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
              LockType type = lockTypeChoice;
              if ((screenLock || settingsLock || lockMessages) && strlen(pin) == 0)
                  return; // a lock needs a PIN, password or pattern

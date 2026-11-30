@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -402,6 +402,9 @@
+@@ -550,6 +550,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createConnect4(void);
      static void ui_event_connect4(lv_event_t *e);
      static void ui_event_connect4_2p(lv_event_t *e);
@@ -12,7 +12,7 @@
      static void ui_event_ecdh(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -9376,6 +9376,603 @@
+@@ -9723,6 +9723,603 @@ void TFTView_320x240::ui_event_connect4_2p(lv_event_t *e)
      showC4(1);
  }
  
@@ -616,7 +616,7 @@
  // "ECDH": the points of an elliptic curve y² = x³ + ax + b over the integers mod a prime p, and k times
  // one of them, the step at the heart of elliptic curve Diffie-Hellman; the points are listed by x, then
  // y, and a search jumps to a point
-@@ -11904,6 +12501,7 @@
+@@ -12251,6 +12848,7 @@ void TFTView_320x240::init_screens(void)
      createMinesweeperButton();
      createSnakeButton();
      createConnect4Button();

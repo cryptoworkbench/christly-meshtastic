@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -9208,6 +9208,9 @@
+@@ -9555,6 +9555,9 @@ struct EcPoint {
  static struct {
      uint32_t p, a, b;              // the curve, while it is valid (p = 0: none)
      std::vector<uint32_t> points;  // x << 16 | y, sorted
@@ -10,7 +10,7 @@
      int cursor, top;               // the selected point (P) and the first row shown
      int32_t dragged;               // how far the finger moved the list in this touch
      lv_obj_t *button;              // the app tile
-@@ -9282,6 +9285,85 @@
+@@ -9629,6 +9632,85 @@ static uint32_t ecOrder(EcPoint P)
      return total;
  }
  
@@ -96,7 +96,7 @@
  static uint32_t ecFieldValue(int i)
  {
      return strtoul(lv_textarea_get_text(ec.field[i]), nullptr, 10);
-@@ -9301,7 +9383,7 @@
+@@ -9648,7 +9730,7 @@ static void updateEcResult(void)
      lv_snprintf(buf, sizeof(buf), "P = (%d, %d)", (int)P.x, (int)P.y);
      lv_label_set_text(ec.pLabel, buf);
      uint32_t n = ecOrder(P);
@@ -105,7 +105,7 @@
      lv_label_set_text(ec.orderLabel, buf);
      const char *k = lv_textarea_get_text(ec.kField);
      if (!*k) {
-@@ -9339,6 +9421,7 @@
+@@ -9686,6 +9768,7 @@ static void updateEcCurve(void)
      uint32_t p = ecFieldValue(2), a = p ? ecFieldValue(0) % p : 0, b = p ? ecFieldValue(1) % p : 0;
      ec.p = 0;
      ec.points.clear();
@@ -113,7 +113,7 @@
      char buf[64];
      if (!*texts[0] || !*texts[1] || !*texts[2])
          lv_snprintf(buf, sizeof(buf), "%s", _("y² = x³ + ax + b mod p"));
-@@ -9364,7 +9447,13 @@
+@@ -9711,7 +9794,13 @@ static void updateEcCurve(void)
                  ec.points.push_back(x << 16 | (p - y));
          }
          std::sort(ec.points.begin(), ec.points.end());
@@ -128,7 +128,7 @@
      }
      lv_label_set_text(ec.status, buf);
      ec.top = 0;
-@@ -9529,8 +9618,8 @@
+@@ -9876,8 +9965,8 @@ static void ecFieldKey(lv_event_t *e)
  }
  
  /**
@@ -139,7 +139,7 @@
   */
  static void ecDrawList(lv_event_t *e)
  {
-@@ -9571,7 +9660,9 @@
+@@ -9918,7 +10007,9 @@ static void ecDrawList(lv_event_t *e)
          lv_draw_label(layer, &label, &t);
          lv_snprintf(buf, sizeof(buf), "(%d, %d)", (int)P.x, (int)P.y);
          label.text = buf;

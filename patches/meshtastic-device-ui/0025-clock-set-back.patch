@@ -1,17 +1,6 @@
---- a/source/graphics/common/MeshtasticView.cpp
-+++ b/source/graphics/common/MeshtasticView.cpp
-@@ -25,6 +25,8 @@
-     controller->runOnce();
- 
-     time(&curtime);
-+    if (curtime < lastrun20) // the clock was set back
-+        lastrun20 = curtime;
-     if (curtime - lastrun20 >= 20) {
-         lastrun20 = curtime;
-         // send heartbeat to server every 20s
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -12533,6 +12533,12 @@
+@@ -14390,6 +14390,12 @@ void TFTView_320x240::task_handler(void)
          if (map && activePanel == objects.map_panel)
              map->task_handler();
  
@@ -24,3 +13,14 @@
          if (curtime - lastrun1 >= 1) { // call every 1s
              if (map) {
                  updateLocationMap(THIS->map->getObjectsOnMap());
+--- a/source/graphics/common/MeshtasticView.cpp
++++ b/source/graphics/common/MeshtasticView.cpp
+@@ -26,6 +26,8 @@ void MeshtasticView::task_handler(void)
+     controller->runOnce();
+ 
+     time(&curtime);
++    if (curtime < lastrun20) // the clock was set back
++        lastrun20 = curtime;
+     if (curtime - lastrun20 >= 20) {
+         lastrun20 = curtime;
+         // send heartbeat to server every 20s

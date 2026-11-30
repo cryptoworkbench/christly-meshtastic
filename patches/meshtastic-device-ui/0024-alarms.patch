@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -373,6 +373,9 @@
+@@ -521,6 +521,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createTimerButton(void);
      void createTimer(void);
      static void ui_event_timer(lv_event_t *e);
@@ -12,7 +12,7 @@
      static void ui_event_mod_exp(lv_event_t *e);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -3352,6 +3352,695 @@
+@@ -3699,6 +3699,695 @@ void TFTView_320x240::ui_event_mod_exp(lv_event_t *e)
      }
  }
  
@@ -708,7 +708,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -3715,6 +4404,7 @@
+@@ -4062,6 +4751,7 @@ void TFTView_320x240::init_screens(void)
      createUnitButton();
      createModExpButton();
      createTimerButton();
@@ -716,7 +716,7 @@
      createPinKeypads();
      createControlRowSetting();
      createTimeoutSwitch();
-@@ -5046,6 +5736,7 @@
+@@ -5777,6 +6467,7 @@ void TFTView_320x240::updateTheme(void)
      Themes::recolorButton(currency.button, true);
      Themes::recolorButton(units.button, true);
      Themes::recolorButton(countdown.button, true);

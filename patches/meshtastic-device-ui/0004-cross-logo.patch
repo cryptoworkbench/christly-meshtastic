@@ -1,6 +1,6 @@
 --- a/generated/ui_320x240/ui_image_knob_logo_image.c
 +++ b/generated/ui_320x240/ui_image_knob_logo_image.c
-@@ -26,19 +26,22 @@
+@@ -27,19 +27,22 @@
  static const
  LV_ATTRIBUTE_MEM_ALIGN LV_ATTRIBUTE_LARGE_CONST LV_ATTRIBUTE_IMG_KNOB_LOGO_IMAGE
  uint8_t img_knob_logo_image_map[] = {
@@ -32,7 +32,7 @@
  
 --- a/generated/ui_320x240/ui_image_meshtastic_boot_logo_image.c
 +++ b/generated/ui_320x240/ui_image_meshtastic_boot_logo_image.c
-@@ -26,85 +26,110 @@
+@@ -27,85 +27,110 @@
  static const
  LV_ATTRIBUTE_MEM_ALIGN LV_ATTRIBUTE_LARGE_CONST LV_ATTRIBUTE_IMG_MESHTASTIC_BOOT_LOGO_IMAGE
  uint8_t img_meshtastic_boot_logo_image_map[] = {
@@ -224,7 +224,7 @@
  
 --- a/generated/ui_320x240/ui_image_meshtastic_logo_image.c
 +++ b/generated/ui_320x240/ui_image_meshtastic_logo_image.c
-@@ -26,33 +26,40 @@
+@@ -27,33 +27,40 @@
  static const
  LV_ATTRIBUTE_MEM_ALIGN LV_ATTRIBUTE_LARGE_CONST LV_ATTRIBUTE_IMG_MESHTASTIC_LOGO_IMAGE
  uint8_t img_meshtastic_logo_image_map[] = {

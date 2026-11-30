@@ -1,6 +1,6 @@
 --- a/include/graphics/view/TFT/TFTView_320x240.h
 +++ b/include/graphics/view/TFT/TFTView_320x240.h
-@@ -392,6 +392,9 @@
+@@ -540,6 +540,9 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
      void createTicTacToe(void);
      static void ui_event_tictactoe(lv_event_t *e);
      static void ui_event_tictactoe_2p(lv_event_t *e);
@@ -12,7 +12,7 @@
      void createModExp(void);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -7445,6 +7445,607 @@
+@@ -7792,6 +7792,607 @@ void TFTView_320x240::ui_event_tictactoe_2p(lv_event_t *e)
      showTtt(1);
  }
  
@@ -620,7 +620,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -7812,6 +8413,7 @@
+@@ -8159,6 +8760,7 @@ void TFTView_320x240::init_screens(void)
      createGpsLoggerButton();
      createChessButton();
      createTicTacToeButton();
