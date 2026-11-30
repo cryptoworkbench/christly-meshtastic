@@ -1,0 +1,626 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -402,6 +402,9 @@
+     void createConnect4(void);
+     static void ui_event_connect4(lv_event_t *e);
+     static void ui_event_connect4_2p(lv_event_t *e);
++    void createSudokuButton(void);
++    void createSudoku(void);
++    static void ui_event_sudoku(lv_event_t *e);
+     void createEcdhButton(void);
+     void createEcdh(void);
+     static void ui_event_ecdh(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -9376,6 +9376,603 @@
+     showC4(1);
+ }
+ 
++// "Sudoku": fill the 9 x 9 grid so that every row, column and 3 x 3 box holds 1 to 9 once; a new puzzle
++// is made at random, with a single solution, and fewer numbers given the harder the level
++
++static const char *sdFile = "/prefs/uisudoku.dat";
++static const char *sdLevelNames[] = {"Easy", "Normal", "Hard"};
++static const uint8_t sdLevelClues[] = {40, 32, 25}; // the numbers given, at most (hard gets as few as it can)
++
++static struct {
++    uint8_t given[81];    // the numbers given, 0 none; from the top left, row by row
++    uint8_t entry[81];    // the numbers filled in, 0 none
++    uint8_t solution[81];
++    uint8_t level;
++    uint8_t phase;        // 0 no puzzle yet, 1 playing, 2 solved
++    uint32_t seconds;     // playing time
++    uint32_t best[3];     // best time of each level, 0 none yet
++    int cursor;           // the selected cell
++    bool active;          // the selected cell takes a number: the arrows up and down change it
++    uint8_t before;       // its number when it was activated, back with Esc
++    lv_obj_t *button;     // the app tile
++    lv_obj_t *panel, *board, *status, *newGame, *close, *newPage;
++    std::vector<lv_obj_t *> chain;
++    int32_t cellSize;
++} sd;
++
++static int sdValue(int i)
++{
++    return sd.given[i] ? sd.given[i] : sd.entry[i];
++}
++
++// the numbers 1 to 9 (bits 1 to 9) still free for cell i of g
++static uint16_t sdFree(const uint8_t *g, int i)
++{
++    int row = i / 9, col = i % 9, box = row / 3 * 27 + col / 3 * 3;
++    uint16_t used = 0;
++    for (int k = 0; k < 9; k++)
++        used |= 1 << g[row * 9 + k] | 1 << g[k * 9 + col] | 1 << g[box + k / 3 * 9 + k % 3];
++    return ~used & 0x3fe;
++}
++
++/**
++ * @brief counts the solutions of g, up to limit, trying the cell with the fewest choices first (in a
++ *        random order if random); when the limit is reached g is left filled with the last one
++ */
++static int sdSolve(uint8_t *g, int limit, bool random)
++{
++    int cell = -1, fewest = 10;
++    uint16_t choices = 0;
++    for (int i = 0; i < 81; i++) {
++        if (g[i])
++            continue;
++        uint16_t f = sdFree(g, i);
++        int n = __builtin_popcount(f);
++        if (!n)
++            return 0;
++        if (n < fewest) {
++            cell = i;
++            fewest = n;
++            choices = f;
++        }
++    }
++    if (cell < 0)
++        return 1;
++    uint8_t digits[9];
++    int n = 0;
++    for (int d = 1; d <= 9; d++)
++        if (choices & 1 << d)
++            digits[n++] = d;
++    if (random)
++        for (int k = n - 1; k > 0; k--)
++            std::swap(digits[k], digits[lv_rand(0, k)]);
++    int count = 0;
++    for (int k = 0; k < n; k++) {
++        g[cell] = digits[k];
++        count += sdSolve(g, limit - count, random);
++        if (count >= limit)
++            return count;
++    }
++    g[cell] = 0;
++    return count;
++}
++
++/**
++ * @brief a new puzzle: a random full grid, then its numbers taken away in a random order as long as
++ *        the solution stays the only one, until the level's number of clues is left
++ */
++static void sdGenerate(void)
++{
++    // lv_rand starts the same at every boot, so the moment of the new game stirs it
++    lv_rand_set_seed((lv_tick_get() * 2654435761u) ^ lv_rand(0, 0xfffffffe) | 1);
++    uint8_t g[81] = {0};
++    sdSolve(g, 1, true);
++    memcpy(sd.solution, g, sizeof(g));
++    uint8_t order[81];
++    for (int i = 0; i < 81; i++)
++        order[i] = i;
++    for (int k = 80; k > 0; k--)
++        std::swap(order[k], order[lv_rand(0, k)]);
++    int clues = 81;
++    for (int k = 0; k < 81 && clues > sdLevelClues[sd.level]; k++) {
++        int i = order[k];
++        uint8_t keep = g[i], test[81];
++        g[i] = 0;
++        memcpy(test, g, sizeof(g));
++        if (sdSolve(test, 2, false) == 1)
++            clues--;
++        else
++            g[i] = keep;
++    }
++    memcpy(sd.given, g, sizeof(g));
++    memset(sd.entry, 0, sizeof(sd.entry));
++}
++
++// "<level> <phase> <seconds> <best easy> <best normal> <best hard>\n<81 cells>\n<81 solution>\n",
++// cells: 1 to 9 given, a to i filled in, . empty
++static void loadSd(void)
++{
++    memset(sd.given, 0, sizeof(sd.given));
++    memset(sd.entry, 0, sizeof(sd.entry));
++    sd.level = 0;
++    sd.phase = 0;
++    sd.seconds = 0;
++    memset(sd.best, 0, sizeof(sd.best));
++    File file = fileSystem.open(sdFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        String cells = file.readStringUntil('\n');
++        String solution = file.readStringUntil('\n');
++        file.close();
++        unsigned level, phase, seconds, b[3];
++        if (sscanf(head.c_str(), "%u %u %u %u %u %u", &level, &phase, &seconds, &b[0], &b[1], &b[2]) == 6) {
++            sd.level = std::min(level, 2u);
++            for (int i = 0; i < 3; i++)
++                sd.best[i] = b[i];
++            bool ok = (phase == 1 || phase == 2) && cells.length() >= 81 && solution.length() >= 81;
++            for (int i = 0; ok && i < 81; i++) {
++                char ch = cells[i], s = solution[i];
++                ok = s >= '1' && s <= '9' && (ch == '.' || (ch >= '1' && ch <= '9' && ch == s) || (ch >= 'a' && ch <= 'i'));
++                if (ok) {
++                    sd.solution[i] = s - '0';
++                    sd.given[i] = ch >= '1' && ch <= '9' ? ch - '0' : 0;
++                    sd.entry[i] = ch >= 'a' && ch <= 'i' ? ch - 'a' + 1 : 0;
++                }
++            }
++            if (ok) {
++                sd.phase = phase;
++                sd.seconds = seconds;
++            } else {
++                memset(sd.given, 0, sizeof(sd.given));
++                memset(sd.entry, 0, sizeof(sd.entry));
++            }
++        }
++    }
++    sd.cursor = 40;
++    sd.active = false;
++}
++
++static void saveSd(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(sdFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", sdFile);
++        return;
++    }
++    char buf[64 + 2 * 82];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u %u %u %u %u\n", (unsigned)sd.level, (unsigned)sd.phase,
++                             (unsigned)sd.seconds, (unsigned)sd.best[0], (unsigned)sd.best[1], (unsigned)sd.best[2]);
++    for (int i = 0; i < 81; i++)
++        buf[len++] = sd.given[i] ? '0' + sd.given[i] : sd.entry[i] ? 'a' + sd.entry[i] - 1 : '.';
++    buf[len++] = '\n';
++    for (int i = 0; i < 81; i++)
++        buf[len++] = '0' + sd.solution[i];
++    buf[len++] = '\n';
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++static void updateSdStatus(void)
++{
++    if (!sd.panel)
++        return;
++    char buf[64];
++    if (sd.phase == 2)
++        lv_snprintf(buf, sizeof(buf), _("Solved! %u s\nBest %u s"), (unsigned)sd.seconds, (unsigned)sd.best[sd.level]);
++    else
++        lv_snprintf(buf, sizeof(buf), _("%s\nTime %u"), _(sdLevelNames[sd.level]), (unsigned)sd.seconds);
++    lv_label_set_text(sd.status, buf);
++    lv_obj_invalidate(sd.board);
++}
++
++// puts number d (0 clears) in the selected cell, unless it's given; a full grid that is right wins
++static void sdPut(int d)
++{
++    sd.active = false;
++    int i = sd.cursor;
++    if (sd.phase != 1 || sd.given[i]) {
++        lv_obj_invalidate(sd.board);
++        return;
++    }
++    sd.entry[i] = d;
++    bool solved = true;
++    for (int j = 0; j < 81; j++)
++        solved = solved && sdValue(j) == sd.solution[j];
++    if (solved) {
++        sd.phase = 2;
++        if (!sd.best[sd.level] || sd.seconds < sd.best[sd.level])
++            sd.best[sd.level] = sd.seconds;
++    }
++    saveSd();
++    updateSdStatus();
++}
++
++// Space or the trackball press: activates the selected cell, or confirms its number
++static void sdActivate(void)
++{
++    if (sd.active) {
++        sdPut(sd.entry[sd.cursor]);
++    } else if (sd.phase == 1 && !sd.given[sd.cursor]) {
++        sd.active = true;
++        sd.before = sd.entry[sd.cursor];
++        lv_obj_invalidate(sd.board);
++    }
++}
++
++// the playing time, while the game is open
++static void sdTick(lv_timer_t *timer)
++{
++    if (!sd.panel || lv_obj_has_flag(sd.panel, LV_OBJ_FLAG_HIDDEN) || sd.phase != 1)
++        return;
++    sd.seconds = std::min(sd.seconds + 1, (uint32_t)99999);
++    updateSdStatus();
++}
++
++static void closeSd(void)
++{
++    if (sd.active)
++        sd.entry[sd.cursor] = sd.before;
++    sd.active = false;
++    saveSd();
++    lv_obj_add_flag(sd.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(sd.button);
++}
++
++static void newSdGame(int level)
++{
++    sd.level = level;
++    sdGenerate();
++    sd.phase = 1;
++    sd.seconds = 0;
++    sd.active = false;
++    saveSd();
++    lv_obj_add_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(sd.board);
++    updateSdStatus();
++}
++
++// where column (or row) c of the cells starts on the board: a line of 1 between cells, 2 between boxes
++// and around the board
++static int32_t sdCellPos(int c)
++{
++    return 2 + c * (sd.cellSize + 1) + c / 3;
++}
++
++static int32_t sdBoardSize(void)
++{
++    return sdCellPos(9) + 1;
++}
++
++/**
++ * @brief draws the grid: the given numbers in black, the filled in ones in blue (red when they clash
++ *        with another in their row, column or box), the cells with the selected number tinted, the
++ *        active cell in yellow and the selector
++ */
++static void sdDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(sd.board, &area);
++    int32_t sz = sd.cellSize;
++
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff303840);
++    lv_draw_rect(layer, &rect, &area);
++    lv_draw_label_dsc_t label;
++    lv_draw_label_dsc_init(&label);
++    label.font = sz >= 20 ? &ui_font_montserrat_16 : &ui_font_montserrat_14;
++    label.align = LV_TEXT_ALIGN_CENTER;
++    label.text_local = 1;
++    int32_t lh = lv_font_get_line_height(label.font);
++    int selected = sdValue(sd.cursor);
++
++    for (int i = 0; i < 81; i++) {
++        int row = i / 9, col = i % 9, v = sdValue(i);
++        lv_area_t a = {area.x1 + sdCellPos(col), area.y1 + sdCellPos(row), area.x1 + sdCellPos(col) + sz - 1,
++                       area.y1 + sdCellPos(row) + sz - 1};
++        bool active = sd.active && i == sd.cursor;
++        rect.bg_color = lv_color_hex(active ? 0xffffe08a : v && v == selected ? 0xffc8daf0 : sd.given[i] ? 0xffd8d3c8 : 0xfff2efe8);
++        lv_draw_rect(layer, &rect, &a);
++        if (v) {
++            bool clash = false;
++            if (!sd.given[i])
++                for (int j = 0; j < 81 && !clash; j++)
++                    clash = j != i && sdValue(j) == v &&
++                            (j / 9 == row || j % 9 == col || (j / 27 == i / 27 && j % 9 / 3 == col / 3));
++            char buf[2] = {(char)('0' + v), 0};
++            label.text = buf;
++            label.color = lv_color_hex(sd.given[i] ? 0xff202020 : clash ? 0xffd32f2f : 0xff1565c0);
++            int32_t cy = (a.y1 + a.y2) / 2;
++            lv_area_t t = {a.x1, cy - lh / 2, a.x2, cy - lh / 2 + lh - 1};
++            lv_draw_label(layer, &label, &t);
++        }
++        if (i == sd.cursor && sd.phase == 1) { // the selector
++            lv_draw_rect_dsc_t cursor;
++            lv_draw_rect_dsc_init(&cursor);
++            cursor.bg_opa = LV_OPA_TRANSP;
++            cursor.border_width = 2;
++            cursor.border_color = lv_color_hex(0xff1040c0);
++            lv_area_t c = {a.x1 - 1, a.y1 - 1, a.x2 + 1, a.y2 + 1};
++            lv_draw_rect(layer, &cursor, &c);
++        }
++    }
++}
++
++static void moveSdFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(sd.chain.begin(), sd.chain.end(), obj);
++    if (it == sd.chain.end())
++        return;
++    int32_t i = it - sd.chain.begin();
++    do
++        i += step;
++    while (i >= 0 && i < (int32_t)sd.chain.size() &&
++           (lv_obj_has_flag(sd.chain[i], LV_OBJ_FLAG_HIDDEN) || lv_obj_has_flag(lv_obj_get_parent(sd.chain[i]), LV_OBJ_FLAG_HIDDEN)));
++    if (i >= 0 && i < (int32_t)sd.chain.size())
++        lv_group_focus_obj(sd.chain[i]);
++}
++
++// the number a key puts in a cell: 1 to 9, 0 clears (0, Backspace, Delete), -1 none; with letters also
++// the T-Deck keys with 1 to 9 printed on them, so no Alt is needed
++static int sdDigitKey(uint32_t k, bool letters)
++{
++    if (k >= '1' && k <= '9')
++        return k - '0';
++    if (k == '0' || k == LV_KEY_BACKSPACE || k == LV_KEY_DEL)
++        return 0;
++    const char *p = letters && k ? strchr("wersdfzxc", (int)k) : nullptr;
++    return p ? p - "wersdfzxc" + 1 : -1;
++}
++
++/**
++ * @brief keys: on the grid the arrows or W A S D move the selector, a number key puts that number,
++ *        Space (or the trackball press) activates the cell; in an active cell a number key (or the
++ *        letter it's on) puts it, up and down change it, Space or the trackball press confirms, Esc
++ *        undoes; Esc closes; on the buttons the arrows go along them, Esc goes back
++ */
++static void sdKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    // W A S D, Space and the numbers act on the grid also when one of the buttons has the focus
++    if (obj != sd.board && ((k && strchr("wasd ", (int)k)) || sdDigitKey(k, false) >= 0) &&
++        lv_obj_has_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN)) {
++        obj = sd.board;
++        lv_group_focus_obj(sd.board);
++    }
++    if (obj == sd.board) {
++        int col = sd.cursor % 9, row = sd.cursor / 9;
++        bool left = k == LV_KEY_LEFT, right = k == LV_KEY_RIGHT, up = k == LV_KEY_UP, down = k == LV_KEY_DOWN;
++        int d = sdDigitKey(k, sd.active);
++        if (d >= 0) {
++            sdPut(d);
++        } else if (sd.active && (up || down)) {
++            sd.entry[sd.cursor] = (sd.entry[sd.cursor] + (up ? 1 : 9)) % 10; // 0 (empty) to 9 and round
++            lv_obj_invalidate(sd.board);
++        } else if (sd.active && key == LV_KEY_ESC) {
++            sd.entry[sd.cursor] = sd.before;
++            sd.active = false;
++            lv_obj_invalidate(sd.board);
++        } else if (k == ' ') {
++            sdActivate();
++        } else if (left || right || up || down || (!sd.active && k && strchr("wasd", (int)k))) {
++            left = left || k == 'a', right = right || k == 'd', up = up || k == 'w', down = down || k == 's';
++            if (sd.active)
++                sdPut(sd.entry[sd.cursor]);
++            col = std::max(0, std::min(8, col + right - left));
++            row = std::max(0, std::min(8, row + down - up));
++            sd.cursor = row * 9 + col;
++            lv_obj_invalidate(sd.board);
++        } else if (key == LV_KEY_ESC) {
++            closeSd();
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        if (!lv_obj_has_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN))
++            lv_obj_add_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(sd.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveSdFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++// a touch selects the cell under the finger; returns whether the event came from the touchscreen
++static bool sdTouchSelect(void)
++{
++    lv_indev_t *indev = lv_indev_active();
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++        return false;
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    lv_area_t a;
++    lv_obj_get_coords(sd.board, &a);
++    int col = -1, row = -1;
++    for (int c = 0; c < 9; c++) {
++        if (pt.x - a.x1 >= sdCellPos(c) - 1)
++            col = c;
++        if (pt.y - a.y1 >= sdCellPos(c) - 1)
++            row = c;
++    }
++    if (col >= 0 && row >= 0 && row * 9 + col != sd.cursor) {
++        if (sd.active)
++            sdPut(sd.entry[sd.cursor]);
++        sd.cursor = row * 9 + col;
++        lv_obj_invalidate(sd.board);
++    }
++    return true;
++}
++
++static lv_obj_t *sdButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
++                          uintptr_t data = 0)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
++    lv_obj_add_event_cb(btn, sdKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    return btn;
++}
++
++// the icon: a sudoku grid, its frame and the lines of the 3 x 3 boxes thick, those of the cells thin
++static bool sdIconShape(float x, float y)
++{
++    float u = x - 4, v = y - 4;
++    if (u < -1 || u > 29 || v < -1 || v > 29)
++        return false;
++    for (int k = 0; k <= 9; k++) {
++        float w = k % 3 ? 0.5f : 1.3f, l = k * 28 / 9.0f;
++        if (std::fabs(u - l) < w || std::fabs(v - l) < w)
++            return true;
++    }
++    return false;
++}
++
++void TFTView_320x240::createSudokuButton(void)
++{
++    static lv_image_dsc_t icon;
++    sd.button = createAppTile(shapeIcon(icon, sdIconShape), _("Sudoku"), ui_event_sudoku);
++    loadSd();
++    lv_timer_create(sdTick, 1000, NULL);
++}
++
++/**
++ * @brief sudoku over the whole home panel: the grid on the left; on the right new game and close, the
++ *        status and the numbers to tap; the new game page over it
++ */
++void TFTView_320x240::createSudoku(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    sd.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, sideMin = 96;
++    sd.cellSize = std::min((h - 2 * gap - 14) / 9, (w - 3 * gap - sideMin - 14) / 9);
++    int32_t size = sdBoardSize();
++    lv_obj_t *board = sd.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, (h - size) / 2);
++    lv_obj_set_size(board, size, size);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(board, sdDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    // a touch selects a cell; Enter activates the selected one, or confirms its number; holding Enter
++    // clears it
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { sdTouchSelect(); }, LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            if (!sdTouchSelect())
++                sdActivate();
++        },
++        LV_EVENT_SHORT_CLICKED, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            if (!sdTouchSelect())
++                sdPut(0);
++        },
++        LV_EVENT_LONG_PRESSED, NULL);
++    lv_obj_add_event_cb(board, sdKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(sd.board); }, LV_EVENT_FOCUSED, NULL);
++    lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(sd.board); }, LV_EVENT_DEFOCUSED, NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // right of the grid: new game and close, the status, and the numbers 1 to 9 and clear
++    int32_t x = gap + size + gap, sw = w - x - gap, bh = 26;
++    sd.newGame = sdButton(panel, _("New"), x, gap, (sw - gap) * 2 / 3, bh, [](lv_event_t *e) {
++        lv_obj_remove_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(sd.newPage);
++        lv_group_focus_obj(lv_obj_get_child(sd.newPage, 1 + sd.level));
++    });
++    sd.close = sdButton(panel, "X", x + (sw - gap) * 2 / 3 + gap, gap, sw - (sw - gap) * 2 / 3 - gap, bh,
++                        [](lv_event_t *e) { closeSd(); });
++    sd.status = lv_label_create(panel);
++    lv_obj_set_width(sd.status, sw);
++    lv_label_set_long_mode(sd.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(sd.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(sd.status, x, gap + bh + 4);
++    int32_t padTop = gap + bh + 4 + 2 * lv_font_get_line_height(&ui_font_montserrat_12) + 4;
++    int32_t pw = (sw - 2 * gap) / 3, ph = (h - gap - padTop - 3 * gap) / 4;
++    lv_obj_t *pad[10];
++    for (int d = 1; d <= 9; d++) {
++        char text[2] = {(char)('0' + d), 0};
++        pad[d] = sdButton(panel, text, x + (d - 1) % 3 * (pw + gap), padTop + (d - 1) / 3 * (ph + gap), pw, ph,
++                          [](lv_event_t *e) { sdPut((uintptr_t)lv_event_get_user_data(e)); }, d);
++    }
++    pad[0] = sdButton(panel, _("Clear"), x, padTop + 3 * (ph + gap), sw, ph, [](lv_event_t *e) { sdPut(0); });
++
++    // new game: the level, or cancel
++    lv_obj_t *page = sd.newPage = lv_obj_create(panel);
++    add_style_panel_style(page);
++    lv_obj_set_size(page, w - 4 * gap, h - 4 * gap);
++    lv_obj_center(page);
++    lv_obj_set_style_pad_all(page, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(page, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(page, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(page, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_t *title = lv_label_create(page);
++    lv_label_set_text(title, _("New game"));
++    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 8);
++    int32_t bw = w - 4 * gap - 4 - 2 * 12;
++    bh = 28;
++    static const char *levelTexts[] = {"Easy", "Normal", "Hard"};
++    lv_obj_t *levels[3];
++    for (int i = 0; i < 3; i++)
++        levels[i] = sdButton(page, _(levelTexts[i]), 12, 34 + i * (bh + 8), bw, bh,
++                             [](lv_event_t *e) { newSdGame((uintptr_t)lv_event_get_user_data(e)); }, i);
++    lv_obj_t *cancel = sdButton(page, _("Cancel"), 12, 34 + 3 * (bh + 8) + 6, bw, bh, [](lv_event_t *e) {
++        lv_obj_add_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(sd.board);
++    });
++
++    // the focus order: grid, buttons, numbers, the new game page
++    sd.chain = {board, sd.newGame, sd.close};
++    sd.chain.insert(sd.chain.end(), pad + 1, pad + 10);
++    sd.chain.insert(sd.chain.end(), {pad[0], levels[0], levels[1], levels[2], cancel});
++}
++
++void TFTView_320x240::ui_event_sudoku(lv_event_t *e)
++{
++    if (!sd.panel)
++        THIS->createSudoku();
++    lv_obj_add_flag(sd.newPage, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(sd.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(sd.panel);
++    if (sd.phase == 0)
++        newSdGame(sd.level);
++    updateSdStatus();
++    lv_group_focus_obj(sd.board);
++}
++
+ // "ECDH": the points of an elliptic curve y² = x³ + ax + b over the integers mod a prime p, and k times
+ // one of them, the step at the heart of elliptic curve Diffie-Hellman; the points are listed by x, then
+ // y, and a search jumps to a point
+@@ -11904,6 +12501,7 @@
+     createMinesweeperButton();
+     createSnakeButton();
+     createConnect4Button();
++    createSudokuButton();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
+     createModExpButton();
+     createModInvButton();
