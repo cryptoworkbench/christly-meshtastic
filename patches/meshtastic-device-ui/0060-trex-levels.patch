@@ -1,0 +1,171 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -10243,13 +10243,19 @@
+ }
+ 
+ // "T-Rex": the dinosaur runs through the desert by itself; jump over the cacti and the low birds, duck
+-// under the middle ones; it runs faster and faster, and the score is the distance
++// under the middle ones; it runs faster and faster, and the score is the distance; three levels
+ 
+ static const char *trFile = "/prefs/uitrex.dat";
+ constexpr int32_t trPx = 2;      // screen pixels per pixel of the pictures
+ constexpr int32_t trDinoX = 14;  // the dinosaur's left side on the field
+ constexpr float trGravity = 1700, trJumpSpeed = 500; // px/s², px/s
+-constexpr float trStartSpeed = 150, trMaxSpeed = 400, trSpeedUp = 0.01f; // px/s, and px/s more per px run
++// the levels: Easy runs slower, speeds up less, leaves wider gaps and brings the birds later
++static const char *trLevelNames[] = {"Easy", "Normal", "Hard"};
++static const struct {
++    float startSpeed, maxSpeed, speedUp; // px/s, and px/s more per px run
++    float gap;                           // the least gap after an obstacle, in seconds of running
++    int birdsFrom;                       // the score from which birds come too
++} trLevels[3] = {{100, 230, 0.005f, 0.95f, 600}, {120, 310, 0.0075f, 0.75f, 400}, {150, 400, 0.01f, 0.6f, 250}};
+ 
+ // the pictures, # is a pixel: the dinosaur standing (its body and its legs: still, two running steps),
+ // ducking (its body and two steps) and the bird (wings up and down)
+@@ -10356,11 +10362,12 @@
+     uint8_t phase;   // 0 ready, 1 playing, 2 paused, 3 over
+     uint32_t last;   // lv_tick_get() of the last step
+     uint32_t overAt; // and when the game ended
+-    uint32_t best;
++    uint8_t level;
++    uint32_t best[3]; // best score of each level
+     int shown;       // the score on the status
+     lv_timer_t *timer;
+     lv_obj_t *button; // the app tile
+-    lv_obj_t *panel, *board, *status, *startButton, *close;
++    lv_obj_t *panel, *board, *status, *levelButton, *startButton, *close;
+     std::vector<lv_obj_t *> chain;
+     int32_t fieldW, fieldH, groundY;
+     lv_area_t area; // the board's coordinates while it is drawn
+@@ -10373,20 +10380,29 @@
+ 
+ static float trSpeed(void)
+ {
+-    return std::min(trMaxSpeed, trStartSpeed + tr.distance * trSpeedUp);
++    auto &level = trLevels[tr.level];
++    return std::min(level.maxSpeed, level.startSpeed + tr.distance * level.speedUp);
+ }
+ 
+-// "<best>\n"
++// "<level> <best easy> <best normal> <best hard>\n"; before the levels it was "<best>\n", what is Hard now
+ static void loadTr(void)
+ {
+-    tr.best = 0;
++    tr.level = 1;
++    memset(tr.best, 0, sizeof(tr.best));
+     File file = fileSystem.open(trFile, "r");
+     if (file) {
+         String head = file.readStringUntil('\n');
+         file.close();
+-        unsigned best;
+-        if (sscanf(head.c_str(), "%u", &best) == 1)
+-            tr.best = best;
++        unsigned level, b[3];
++        int n = sscanf(head.c_str(), "%u %u %u %u", &level, &b[0], &b[1], &b[2]);
++        if (n == 4) {
++            tr.level = std::min(level, 2u);
++            for (int i = 0; i < 3; i++)
++                tr.best[i] = b[i];
++        } else if (n == 1) {
++            tr.level = 2;
++            tr.best[2] = level;
++        }
+     }
+ }
+ 
+@@ -10398,8 +10414,9 @@
+         ILOG_ERROR("cannot write %s", trFile);
+         return;
+     }
+-    char buf[16];
+-    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)tr.best);
++    char buf[48];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u %u %u %u\n", (unsigned)tr.level, (unsigned)tr.best[0], (unsigned)tr.best[1],
++                             (unsigned)tr.best[2]);
+     file.write((const uint8_t *)buf, len);
+     file.close();
+ }
+@@ -10483,13 +10500,13 @@
+     return false;
+ }
+ 
+-// a new obstacle at the right: cacti, and from 250 on also birds; the gap after it grows with the speed
++// a new obstacle at the right: cacti, and later also birds; the gap after it grows with the speed
+ static void trSpawn(void)
+ {
+     float speed = trSpeed();
+     TrObstacle ob = {(float)tr.fieldW, 0, 1};
+     uint32_t r = lv_rand(0, 99);
+-    if (trScore() >= 250 && r < 25) {
++    if (trScore() >= trLevels[tr.level].birdsFrom && r < 25) {
+         ob.kind = 2;
+         ob.count = lv_rand(0, 2);
+     } else if (r < 65) {
+@@ -10499,7 +10516,7 @@
+         ob.count = lv_rand(1, speed > 260 ? 3 : speed > 190 ? 2 : 1);
+     }
+     tr.obstacles.push_back(ob);
+-    tr.toNext = trObstacleW(ob) + 40 + speed * (0.6f + lv_rand(0, 70) / 100.0f);
++    tr.toNext = trObstacleW(ob) + 40 + speed * (trLevels[tr.level].gap + lv_rand(0, 70) / 100.0f);
+ }
+ 
+ static void showTrScore(void)
+@@ -10507,7 +10524,7 @@
+     static const char *phaseNames[] = {"Ready", "", "Paused", "Game over"};
+     char buf[80];
+     tr.shown = trScore();
+-    lv_snprintf(buf, sizeof(buf), _("Score %d\nBest %u\n%s"), tr.shown, (unsigned)tr.best, _(phaseNames[tr.phase]));
++    lv_snprintf(buf, sizeof(buf), _("Score %d\nBest %u\n%s"), tr.shown, (unsigned)tr.best[tr.level], _(phaseNames[tr.phase]));
+     lv_label_set_text(tr.status, buf);
+ }
+ 
+@@ -10516,6 +10533,7 @@
+     if (!tr.panel)
+         return;
+     showTrScore();
++    lv_label_set_text(lv_obj_get_child(tr.levelButton, 0), _(trLevelNames[tr.level]));
+     lv_label_set_text(lv_obj_get_child(tr.startButton, 0), tr.phase == 1 ? _("Pause") : tr.phase == 3 ? _("Again") : _("Start"));
+     lv_obj_invalidate(tr.board);
+ }
+@@ -10589,8 +10607,8 @@
+     if (trHits()) {
+         tr.phase = 3;
+         tr.overAt = lv_tick_get();
+-        if ((uint32_t)trScore() > tr.best) {
+-            tr.best = trScore();
++        if ((uint32_t)trScore() > tr.best[tr.level]) {
++            tr.best[tr.level] = trScore();
+             saveTr();
+         }
+         updateTrStatus();
+@@ -10839,7 +10857,7 @@
+     lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
+     lv_group_add_obj(lv_group_get_default(), board);
+ 
+-    // right of the field: close, the score and start / pause
++    // right of the field: close, the score, the level and start / pause
+     int32_t x = gap + tr.fieldW + gap, sw = w - x - gap, bh = 28;
+     tr.close = trButton(panel, "X", x, gap, sw, bh, [](lv_event_t *e) { closeTr(); });
+     tr.status = lv_label_create(panel);
+@@ -10847,12 +10865,20 @@
+     lv_label_set_long_mode(tr.status, LV_LABEL_LONG_WRAP);
+     lv_obj_set_style_text_font(tr.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_pos(tr.status, x, gap + bh + 6);
++    // another level starts a new game
++    tr.levelButton = trButton(panel, "", x, h - gap - 2 * bh - 6, sw, bh, [](lv_event_t *e) {
++        tr.level = (tr.level + 1) % 3;
++        saveTr();
++        resetTr();
++        updateTrStatus();
++    });
++    lv_obj_set_style_text_font(tr.levelButton, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
+     tr.startButton = trButton(panel, "", x, h - gap - bh, sw, bh, [](lv_event_t *e) {
+         trStartPause();
+         lv_group_focus_obj(tr.board);
+     });
+ 
+-    tr.chain = {board, tr.close, tr.startButton};
++    tr.chain = {board, tr.close, tr.levelButton, tr.startButton};
+     resetTr();
+ }
+ 
