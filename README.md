@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation, a timer, alarms, a GPS logger, setting the date and time on the device, and games: chess, tic-tac-toe, minesweeper, snake and connect 4. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, a timer, a stopwatch, alarms, a GPS logger, cryptography tools (modular exponentiation and inverse, ECDH, DH, RSA and Shamir's secret sharing), setting the date and time on the device, and games: chess, tic-tac-toe, minesweeper, snake and connect 4. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -62,7 +62,7 @@ The password, its type and the messages lock are stored in `/prefs/uilock.dat` o
 
 ### Apps on the home tab
 
-Below the standard home tab entries, the eight additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Mod exp**, **Timer**, **Alarm** and **GPS logger**, always in this order. A running timer and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again. The games are in a **Games** folder among the tiles (see [Games](#games)).
+Below the standard home tab entries, the additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Timer**, **Stopwatch**, **Alarm** and **GPS logger**, always in this order. A running timer or stopwatch and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again. The games are in a **Games** folder among the tiles (see [Games](#games)), and the cryptography tools in a **Crypto** folder: **Mod exp**, **Mod inverse**, **ECDH**, **DH**, **RSA** and **Shamir**.
 
 ### Loved ones
 
@@ -96,9 +96,22 @@ The **Units** app converts both ways between miles and kilometres, °F and °C, 
 
 The **Mod exp** app (a yellow xⁿ over a blue ≡, the congruence sign of Finite Groups) computes `b ^ e % m` while you type, with the left-to-right square-and-multiply algorithm. Base and exponent take up to 10 digits; the modulus can be up to 4294967295 (32 bits, so every product fits in 64 bits). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, Enter goes to the next field and Esc closes.
 
+### Shamir's secret sharing
+
+The **Shamir** app in the Crypto folder splits a secret into shares, so that it can be kept by several people or in several places: any chosen number of the shares give the secret back, and fewer tell nothing about it. It first asks what to do:
+
+- **Split secret**: choose how many shares to make (2–9) and how many are needed to get the secret back (2 up to that number), enter the secret (up to 32 characters) and press Split. The shares are listed to write down, each like `3-1-632f 5dc4 2795 …`: the number of shares needed, the share's number and the share itself in hex. Done (or Esc) forgets the secret and the shares.
+- **Assemble secret**: choose how many shares you have, type them in (Enter goes to the next one) and press Assemble to get the secret back. The app says when there are fewer shares than needed, when a share is typed in twice or is from another split, and, through a check that is split along with the secret, when a share is mistyped.
+
+It is the standard scheme over GF(256): each byte of the secret is the constant term of a random polynomial of degree one less than the number of shares needed, and share *i* holds the polynomials' values at *i*. The random numbers come from the ESP32's hardware random number generator, which is truly random while Bluetooth or Wi-Fi is on (with both off it is weaker). The secret and the shares are only kept on the screen, never stored, and are cleared when the app is closed.
+
 ### Timer
 
 The **Timer** app opens a countdown timer with two knobs that spin like the reels of a slot machine, minutes and seconds. The seconds knob carries over into the minutes: turned forward past 59 the minutes go one up, turned back past 0 one down. Start, Pause / Resume and Reset are below the knobs; while it runs the knobs roll down with the time left and the home tab entry shows it. At 0 the timer page shows "Time's up!" and the message ringtone plays. On the T-Deck keyboard, Up / Down turn the selected knob, Left / Right pick a knob and Esc closes.
+
+### Stopwatch
+
+The **Stopwatch** app shows the time in big digits (minutes, seconds and hundredths; from an hour on hours, minutes, seconds and tenths) with **Start / Stop** and **Lap / Reset** below it, as on a phone: while it runs the second button takes a lap, once stopped it resets. The laps are listed under the time, newest first, each with its own time and the total, up to 99. It keeps running when the page is closed, and the home tab entry shows the time (with "(stopped)" when stopped). Esc closes.
 
 ### Alarms
 
