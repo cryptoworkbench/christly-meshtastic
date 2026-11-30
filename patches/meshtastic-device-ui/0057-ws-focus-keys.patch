@@ -8,7 +8,7 @@
  #include <random>
  #include <sstream>
  #include <time.h>
-@@ -118,6 +119,65 @@
+@@ -118,6 +119,70 @@
  
  extern const char *firmware_version;
  
@@ -18,8 +18,9 @@
 +
 +/**
 + * @brief keyboards: W and S move the focus to the previous and next item, as rolling the trackball up and
-+ *        down does (in a widget being edited they send left and right, as the trackball does); not in
-+ *        text fields or objects with LV_OBJ_FLAG_LETTER_KEYS, there they stay letters
++ *        down does (in a widget being edited they send left and right, as the trackball does), and on a
++ *        slider A and D move it left and right; not in text fields or objects with
++ *        LV_OBJ_FLAG_LETTER_KEYS, there they stay letters
 + */
 +struct KeypadHook {
 +    lv_indev_read_cb_t read; // the keyboard driver's own read function
@@ -30,12 +31,16 @@
 +
 +static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
 +{
-+    if (key != 'w' && key != 'W' && key != 's' && key != 'S')
++    bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
++    if (!slide && key != 'w' && key != 'W' && key != 's' && key != 'S')
 +        return key;
 +    lv_group_t *group = lv_indev_get_group(indev);
 +    lv_obj_t *obj = group ? lv_group_get_focused(group) : nullptr;
 +    if (!obj || lv_obj_has_class(obj, &lv_textarea_class) || lv_obj_has_flag(obj, LV_OBJ_FLAG_LETTER_KEYS))
 +        return key;
++    // A and D move a slider left and right, as the trackball does
++    if (slide)
++        return !lv_obj_has_class(obj, &lv_slider_class) ? key : key == 'a' || key == 'A' ? LV_KEY_LEFT : LV_KEY_RIGHT;
 +    bool up = key == 'w' || key == 'W';
 +    if (lv_group_get_editing(group))
 +        return up ? LV_KEY_LEFT : LV_KEY_RIGHT;
@@ -74,7 +79,7 @@
  TFTView_320x240 *TFTView_320x240::gui = nullptr;
  lv_obj_t *TFTView_320x240::currentPanel = nullptr;
  lv_obj_t *TFTView_320x240::spinnerButton = nullptr;
-@@ -8367,6 +8427,7 @@
+@@ -8367,6 +8432,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
      lv_obj_add_event_cb(btn, msKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -82,7 +87,7 @@
      return btn;
  }
  
-@@ -8469,6 +8530,7 @@
+@@ -8469,6 +8535,7 @@
          },
          LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(board, msKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -90,7 +95,7 @@
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ms.board); }, LV_EVENT_FOCUSED, NULL);
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(ms.board); }, LV_EVENT_DEFOCUSED, NULL);
      lv_group_add_obj(lv_group_get_default(), board);
-@@ -8802,6 +8864,7 @@
+@@ -8802,6 +8869,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
      lv_obj_add_event_cb(btn, snKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -98,7 +103,7 @@
      return btn;
  }
  
-@@ -8916,6 +8979,7 @@
+@@ -8916,6 +8984,7 @@
          },
          LV_EVENT_CLICKED, NULL);
      lv_obj_add_event_cb(board, snKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -106,7 +111,7 @@
      lv_group_add_obj(lv_group_get_default(), board);
  
      // right of the field: close, the score, the speed and start / pause
-@@ -9349,6 +9413,7 @@
+@@ -9349,6 +9418,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
      lv_obj_add_event_cb(btn, c4KeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -114,7 +119,7 @@
      return btn;
  }
  
-@@ -9457,6 +9522,7 @@
+@@ -9457,6 +9527,7 @@
          },
          LV_EVENT_CLICKED, NULL);
      lv_obj_add_event_cb(board, c4KeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -122,7 +127,7 @@
      lv_group_add_obj(lv_group_get_default(), board);
  
      // right of the board: close, the status, the level and new game
-@@ -9992,6 +10058,7 @@
+@@ -9992,6 +10063,7 @@
      lv_obj_center(label);
      lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, (void *)data);
      lv_obj_add_event_cb(btn, sdKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -130,7 +135,7 @@
      return btn;
  }
  
-@@ -10066,6 +10133,7 @@
+@@ -10066,6 +10138,7 @@
          },
          LV_EVENT_LONG_PRESSED, NULL);
      lv_obj_add_event_cb(board, sdKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -138,7 +143,7 @@
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(sd.board); }, LV_EVENT_FOCUSED, NULL);
      lv_obj_add_event_cb(board, [](lv_event_t *e) { lv_obj_invalidate(sd.board); }, LV_EVENT_DEFOCUSED, NULL);
      lv_group_add_obj(lv_group_get_default(), board);
-@@ -10851,6 +10919,7 @@
+@@ -10851,6 +10924,7 @@
      lv_obj_add_flag(ec.list, LV_OBJ_FLAG_CLICKABLE);
      lv_obj_add_event_cb(ec.list, ecDrawList, LV_EVENT_DRAW_MAIN_END, NULL);
      lv_obj_add_event_cb(ec.list, ecListEvent, LV_EVENT_ALL, NULL);
@@ -146,7 +151,7 @@
      lv_group_add_obj(lv_group_get_default(), ec.list);
  
      // on the right: the search, P, its order, k and kP
-@@ -11510,6 +11579,7 @@
+@@ -11510,6 +11584,7 @@
      lv_obj_add_flag(dh.list, LV_OBJ_FLAG_CLICKABLE);
      lv_obj_add_event_cb(dh.list, dhDrawList, LV_EVENT_DRAW_MAIN_END, NULL);
      lv_obj_add_event_cb(dh.list, dhListEvent, LV_EVENT_ALL, NULL);
@@ -154,7 +159,7 @@
      lv_group_add_obj(lv_group_get_default(), dh.list);
  
      // on the right: the search, g, its order, k and g^k
-@@ -13574,6 +13644,7 @@
+@@ -13574,6 +13649,7 @@
      lv_obj_set_user_data(obj, state);
      state->finger.x = -1;
      lv_obj_add_event_cb(obj, swipePatternEvent, LV_EVENT_ALL, NULL);
@@ -162,7 +167,7 @@
      if (lv_group_get_default())
          lv_group_add_obj(lv_group_get_default(), obj);
      return obj;
-@@ -14228,6 +14299,7 @@
+@@ -14228,6 +14304,7 @@
      // screen
      lv_obj_add_event_cb(objects.calibration_screen, ui_event_calibration_screen_loaded, LV_EVENT_SCREEN_LOADED, (void *)7);
      lv_obj_add_event_cb(objects.screen_lock_button_matrix, ui_event_pin_screen_button, LV_EVENT_ALL, 0);
@@ -170,7 +175,7 @@
  
      lv_obj_add_event_cb(objects.settings_backup_checkbox, ui_event_backup_restore_radio_button, LV_EVENT_ALL, NULL);
      lv_obj_add_event_cb(objects.settings_restore_checkbox, ui_event_backup_restore_radio_button, LV_EVENT_ALL, NULL);
-@@ -16210,6 +16282,7 @@
+@@ -16210,6 +16287,7 @@
          lv_obj_center(l);
          lv_obj_add_event_cb(b, cb, LV_EVENT_CLICKED, NULL);
          lv_obj_add_event_cb(b, keys, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
@@ -178,7 +183,7 @@
          lv_group_add_obj(lv_group_get_default(), b);
          return b;
      };
-@@ -21198,6 +21271,7 @@
+@@ -21198,6 +21276,7 @@
  void TFTView_320x240::task_handler(void)
  {
      MeshtasticView::task_handler();
