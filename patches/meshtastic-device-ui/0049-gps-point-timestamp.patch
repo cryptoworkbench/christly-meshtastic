@@ -1,0 +1,41 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -5331,8 +5331,14 @@
+     lv_obj_t *target = nullptr;
+     for (int32_t i = gpsLog.savedPoints.size() - 1; i >= 0; i--) {
+         GpsPoint &p = gpsLog.savedPoints[i];
+-        char detail[48];
+-        snprintf(detail, sizeof(detail), "%.5f %.5f", p.lat * 1e-7, p.lon * 1e-7);
++        char detail[64], when[24] = "";
++        time_t t = p.time;
++        if (VALID_TIME(t)) {
++            std::tm tm{};
++            localtime_r(&t, &tm);
++            strftime(when, sizeof(when), "%d-%m-%Y %H:%M  ", &tm);
++        }
++        snprintf(detail, sizeof(detail), "%s%.5f %.5f", when, p.lat * 1e-7, p.lon * 1e-7);
+         lv_obj_t *btn = gpsListRow(gpsLog.pointList, p.name.c_str(), detail,
+                                    [](lv_event_t *e) { showPointDetail((uintptr_t)lv_event_get_user_data(e)); }, i);
+         if ((uint32_t)i == focus)
+@@ -5359,14 +5365,13 @@
+         if (sscanf(p.name.c_str(), "Point %u", &n) == 1)
+             number = std::max<uint32_t>(number, n + 1);
+     }
+-    char name[40];
+-    time_t t = time;
+-    size_t len = lv_snprintf(name, sizeof(name), "Point %u", (unsigned)number);
+-    if (VALID_TIME(t)) {
+-        std::tm tm{};
+-        localtime_r(&t, &tm);
+-        strftime(name + len, sizeof(name) - len, ", %d-%m %H:%M", &tm);
+-    }
++    // the point keeps when it was saved: the fix's time, or the clock's when the fix has none; it's
++    // shown apart from the name, so a new name doesn't lose it
++    time_t now = ::time(nullptr);
++    if (!VALID_TIME((time_t)time))
++        time = VALID_TIME(now) ? (uint32_t)now : 0;
++    char name[24];
++    lv_snprintf(name, sizeof(name), "Point %u", (unsigned)number);
+     gpsLog.savedPoints.push_back({time, lat, lon, alt, name});
+     if (!savePoints()) {
+         gpsLog.savedPoints.pop_back();
