@@ -1,0 +1,152 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -9208,6 +9208,9 @@
+ static struct {
+     uint32_t p, a, b;              // the curve, while it is valid (p = 0: none)
+     std::vector<uint32_t> points;  // x << 16 | y, sorted
++    std::vector<uint8_t> generator; // for each point: whether it generates the whole group
++    uint32_t generators;           // how many points do
++    bool cyclic;
+     int cursor, top;               // the selected point (P) and the first row shown
+     int32_t dragged;               // how far the finger moved the list in this touch
+     lv_obj_t *button;              // the app tile
+@@ -9282,6 +9285,85 @@
+     return total;
+ }
+ 
++static uint32_t ecGcd(uint32_t a, uint32_t b)
++{
++    while (b) {
++        uint32_t t = a % b;
++        a = b;
++        b = t;
++    }
++    return a;
++}
++
++// the distinct prime factors of n
++static std::vector<uint32_t> ecPrimeFactors(uint32_t n)
++{
++    std::vector<uint32_t> factors;
++    for (uint32_t d = 2; d * d <= n; d++) {
++        if (n % d == 0)
++            factors.push_back(d);
++        while (n % d == 0)
++            n /= d;
++    }
++    if (n > 1)
++        factors.push_back(n);
++    return factors;
++}
++
++// the index of a point in the sorted list
++static int ecIndexOf(EcPoint P)
++{
++    uint32_t key = (uint32_t)P.x << 16 | (uint32_t)P.y;
++    return std::lower_bound(ec.points.begin(), ec.points.end(), key) - ec.points.begin();
++}
++
++/**
++ * @brief marks the generators: when the group is cyclic, one generator G is found and the others are
++ *        exactly kG with k coprime to N = |E|, reached by adding G again and again (N - 1 additions)
++ *
++ * The group is Z/n1 x Z/n2 with n1 dividing n2 and p - 1, so it can only fail to be cyclic for a prime q
++ * with q² dividing N and q dividing p - 1, and then exactly when all q² points with qP = O are there.
++ * A point P generates the group when (N / q) P is not O for every prime q dividing N.
++ */
++static void ecFindGenerators(void)
++{
++    uint32_t N = ec.points.size() + 1;
++    ec.generator.assign(ec.points.size(), 0);
++    ec.generators = 0;
++    std::vector<uint32_t> primes = ecPrimeFactors(N);
++    ec.cyclic = true;
++    for (uint32_t q : primes) {
++        if (N % (q * q) || (ec.p - 1) % q)
++            continue;
++        uint32_t torsion = 1; // O
++        for (size_t i = 0; i < ec.points.size(); i++)
++            torsion += ecMultiply(q, ecPointAt(i)).x < 0;
++        if (torsion == q * q)
++            ec.cyclic = false;
++    }
++    if (!ec.cyclic || ec.points.empty())
++        return;
++    EcPoint G = {-1, -1};
++    for (size_t i = 0; i < ec.points.size() && G.x < 0; i++) {
++        EcPoint P = ecPointAt(i);
++        bool generates = true;
++        for (uint32_t q : primes)
++            generates = generates && ecMultiply(N / q, P).x >= 0;
++        if (generates)
++            G = P;
++    }
++    if (G.x < 0)
++        return; // can't be: a cyclic group has generators
++    EcPoint Q = G;
++    for (uint32_t k = 1; k < N; k++) {
++        if (ecGcd(k, N) == 1) {
++            ec.generator[ecIndexOf(Q)] = 1;
++            ec.generators++;
++        }
++        Q = ecAdd(Q, G);
++    }
++}
++
+ static uint32_t ecFieldValue(int i)
+ {
+     return strtoul(lv_textarea_get_text(ec.field[i]), nullptr, 10);
+@@ -9301,7 +9383,7 @@
+     lv_snprintf(buf, sizeof(buf), "P = (%d, %d)", (int)P.x, (int)P.y);
+     lv_label_set_text(ec.pLabel, buf);
+     uint32_t n = ecOrder(P);
+-    lv_snprintf(buf, sizeof(buf), _("order %u"), (unsigned)n);
++    lv_snprintf(buf, sizeof(buf), ec.generator[ec.cursor] ? _("order %u: generator") : _("order %u"), (unsigned)n);
+     lv_label_set_text(ec.orderLabel, buf);
+     const char *k = lv_textarea_get_text(ec.kField);
+     if (!*k) {
+@@ -9339,6 +9421,7 @@
+     uint32_t p = ecFieldValue(2), a = p ? ecFieldValue(0) % p : 0, b = p ? ecFieldValue(1) % p : 0;
+     ec.p = 0;
+     ec.points.clear();
++    ec.generator.clear();
+     char buf[64];
+     if (!*texts[0] || !*texts[1] || !*texts[2])
+         lv_snprintf(buf, sizeof(buf), "%s", _("y² = x³ + ax + b mod p"));
+@@ -9364,7 +9447,13 @@
+                 ec.points.push_back(x << 16 | (p - y));
+         }
+         std::sort(ec.points.begin(), ec.points.end());
+-        lv_snprintf(buf, sizeof(buf), _("%u points and O: |E| = %u"), (unsigned)ec.points.size(), (unsigned)ec.points.size() + 1);
++        ecFindGenerators();
++        if (ec.cyclic)
++            lv_snprintf(buf, sizeof(buf), _("|E| = %u (%u + O), %u generators"), (unsigned)ec.points.size() + 1,
++                        (unsigned)ec.points.size(), (unsigned)ec.generators);
++        else
++            lv_snprintf(buf, sizeof(buf), _("|E| = %u (%u + O), not cyclic"), (unsigned)ec.points.size() + 1,
++                        (unsigned)ec.points.size());
+     }
+     lv_label_set_text(ec.status, buf);
+     ec.top = 0;
+@@ -9529,8 +9618,8 @@
+ }
+ 
+ /**
+- * @brief draws the visible rows of the list: the number of the point and its coordinates, the selected
+- *        one highlighted
++ * @brief draws the visible rows of the list: the number of the point and its coordinates (in red for a
++ *        generator), the selected one highlighted
+  */
+ static void ecDrawList(lv_event_t *e)
+ {
+@@ -9571,7 +9660,9 @@
+         lv_draw_label(layer, &label, &t);
+         lv_snprintf(buf, sizeof(buf), "(%d, %d)", (int)P.x, (int)P.y);
+         label.text = buf;
+-        label.color = lv_color_hex(i == ec.cursor ? 0xffffffff : 0xff202020);
++        // the generators in red
++        bool gen = ec.generator[i];
++        label.color = lv_color_hex(i == ec.cursor ? (gen ? 0xffffb4b4 : 0xffffffff) : gen ? 0xffd01818 : 0xff202020);
+         label.align = LV_TEXT_ALIGN_LEFT;
+         t = {area.x1 + 46, y + 1, area.x2 - 4, y + 15};
+         lv_draw_label(layer, &label, &t);
