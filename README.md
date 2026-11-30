@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation, a timer, alarms, a GPS logger and setting the date and time on the device. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, modular exponentiation, a timer, alarms, a GPS logger, setting the date and time on the device, and games: chess, tic-tac-toe, minesweeper, snake and connect 4. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -55,7 +55,7 @@ The password, its type and the messages lock are stored in `/prefs/uilock.dat` o
 
 ### Apps on the home tab
 
-Below the standard home tab entries, the eight additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Mod exp**, **Timer**, **Alarm** and **GPS logger**, always in this order. A running timer and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again.
+Below the standard home tab entries, the eight additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Mod exp**, **Timer**, **Alarm** and **GPS logger**, always in this order. A running timer and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again. The games are in a **Games** folder among the tiles (see [Games](#games)).
 
 ### Loved ones
 
@@ -117,6 +117,29 @@ The **GPS logger** app (a map pin over a dotted trail) records tracks and saves 
 The track being logged is drawn on the map live. Everything is kept on the SD card in `GPS LOGGER`: the track being logged in `current.csv`, so it survives a restart (the app then offers to save, discard or continue it), saved tracks in `GPS LOGGER/tracks`, and the points in `points.csv`. They are plain CSV files (`time,lat,lon,alt,interval` with lat/lon in 1e-7 degrees) that can be opened on a computer. The interval and map settings are stored in `/prefs/uigpslog.dat`.
 
 On the T-Deck keyboard the arrows move along the page and Esc goes back or closes. In the simulator, `WSHTF_FAKE_GPS=lat,lon sim/run.sh` gives it a GPS position that walks around that place.
+
+### Games
+
+The **Games** tile among the apps opens a folder with the games: **Chess**, **Tic-tac-toe**, **Mines**, **Snake** and **Connect 4**, plus a **2P** version of Chess, Tic-tac-toe and Connect 4 for two players on one device. `X` closes a game and goes back to the folder. Chess, Tic-tac-toe, Connect 4 and Mines keep the game in progress, also after a reboot, so it can be picked up again later.
+
+![The Games folder](docs/screenshots/games-folder.png)
+
+**Why they're there:** an emergency doesn't only consist of frightening moments. Very often it's mostly waiting: for the storm to pass, for the water to drop, for help to arrive, for the power to come back, or for daylight, hour after hour and sometimes day after day, without a phone that works, a television or the internet. That can be extremely boring, and long stretches of boredom and worry wear a person down. The games are there so you have something to occupy your mind with, and don't go coo-koo while you wait.
+
+| | |
+| --- | --- |
+| ![Chess against the device](docs/screenshots/game-chess.png) | ![Tic-tac-toe](docs/screenshots/game-tictactoe.png) |
+| **Chess** | **Tic-tac-toe** |
+| ![Minesweeper](docs/screenshots/game-mines.png) | ![Snake](docs/screenshots/game-snake.png) |
+| **Mines** | **Snake** |
+| ![Connect 4 against the device](docs/screenshots/game-connect4.png) | |
+| **Connect 4** | |
+
+- **Chess**: against the device at three levels (Easy, Normal, Hard), with all the rules: castling, en passant, promotion, check, mate and the draws. The device thinks in a task of its own, so the screen keeps responding; **Undo** takes back your last move and its answer. **Chess 2P** is the same board for two players.
+- **Tic-tac-toe**: against the device (Easy, Normal, Hard: on Hard it always plays the best move, so the best you can do is a draw), or **Tic-tac-toe 2P** for two players.
+- **Mines**: Minesweeper on a 10 × 8 field with 10, 14 or 18 mines. The mines are laid after the first cell is opened, never on or next to it. Tap or the arrows / W A S D move the selector, Space or the trackball press opens a cell and F flags it (or switch **Dig** to **Flag**); opening a number with as many flags around it opens its other neighbours. The best time per level is kept.
+- **Snake**: a 20 × 16 field at three speeds (Slow, Normal, Fast), with the best score of each kept. The trackball, arrows or W A S D steer, a tap turns towards it, and Space or the trackball press starts and pauses. Closing the game pauses it.
+- **Connect 4**: against the device (Easy, Normal, Hard: a search five moves deep), or **Connect 4 2P** for two players. Left / Right or A / D pick a column and Enter, Space or S drops a piece, 1–7 drop in that column, and on the touchscreen a tap picks a column and a second tap drops.
 
 ### Date and time
 
