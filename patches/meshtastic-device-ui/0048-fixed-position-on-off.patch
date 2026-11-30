@@ -1,0 +1,100 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -484,6 +484,7 @@
+     void updateMapPinLabel(void);
+     void setMapPinMode(bool on);
+     void setFixedPositionHere(void);
++    void removeFixedPosition(void);
+     static void ui_event_zoomSlider(lv_event_t *e);
+     static void ui_event_zoomIn(lv_event_t *e);
+     static void ui_event_zoomOut(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -15694,13 +15694,13 @@
+     }
+ }
+ 
+-// pin drop for the fixed position: with fixed position on, a pin button at the top left of the map puts
+-// a pin in its middle; the map moves under the pin (a tap centers the map on the spot tapped, swipes,
+-// zoom, the arrows or the trackball) and Set makes the pin the fixed position
++// pin drop for the fixed position: a pin button at the top left of the map puts a pin in its middle; the
++// map moves under the pin (a tap centers the map on the spot tapped, swipes, zoom, the arrows or the
++// trackball) and Set makes the pin the fixed position, turning fixed position on; Off turns it off
+ 
+ static struct {
+     bool on;
+-    lv_obj_t *button, *bar, *label, *set, *cancel;
++    lv_obj_t *button, *bar, *label, *set, *off, *cancel;
+ } mapPin;
+ 
+ // the pin, in a 24 x 24 design: a round head with a hole, on a point at the bottom middle
+@@ -15785,18 +15785,22 @@
+     lv_draw_rect(layer, &head, &hole);
+ }
+ 
+-// shows the pin button when the position is fixed, and leaves pin mode when it no longer is
++// the buttons of pin mode: Set and Cancel, and between them Off when the position is fixed
+ void TFTView_320x240::updateMapPinButton(void)
+ {
+     if (!mapPin.button)
+         return;
+-    bool fixed = db.config.position.fixed_position;
+-    if (fixed)
+-        lv_obj_clear_flag(mapPin.button, LV_OBJ_FLAG_HIDDEN);
+-    else
+-        lv_obj_add_flag(mapPin.button, LV_OBJ_FLAG_HIDDEN);
+-    if (!fixed && mapPin.on)
+-        setMapPinMode(false);
++    if (db.config.position.fixed_position) {
++        lv_obj_clear_flag(mapPin.off, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_set_width(mapPin.set, 52);
++        lv_obj_set_x(mapPin.cancel, 108);
++        lv_obj_set_width(mapPin.cancel, 60);
++    } else {
++        lv_obj_add_flag(mapPin.off, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_set_width(mapPin.set, 82);
++        lv_obj_set_x(mapPin.cancel, 86);
++        lv_obj_set_width(mapPin.cancel, 82);
++    }
+ }
+ 
+ // the pin's place: the middle of the map
+@@ -15863,12 +15867,27 @@
+                                                .longitude_i = ilon,
+                                                .time = uint32_t(VALID_TIME(actTime) ? actTime : 0),
+                                                .location_source = meshtastic_Position_LocSource_LOC_MANUAL});
++    // the radio turns fixed position on with it, without telling us
++    db.config.position.fixed_position = true;
++    updateMapPinButton();
+     updatePosition(ownNode, ilat, ilon, 0, 0, 0);
+     Themes::recolorText(objects.home_location_label, false);
+     setMapPinMode(false);
+     map->forceRedraw();
+ }
+ 
++// turns fixed position off: the radio forgets the position and uses the GPS again, if there is one
++void TFTView_320x240::removeFixedPosition(void)
++{
++    controller->sendAdminMessage(meshtastic_AdminMessage{.which_payload_variant = meshtastic_AdminMessage_remove_fixed_position_tag,
++                                                         .remove_fixed_position = true},
++                                 ownNode);
++    db.config.position.fixed_position = false;
++    updateMapPinButton();
++    Themes::recolorText(objects.home_location_label, true);
++    setMapPinMode(false);
++}
++
+ /**
+  * @brief the pin button, the pin drawn over the map, and the bar of pin mode: the pin's place, Set and
+  *        Cancel; in pin mode the arrows or W A S D (and the trackball) move the map a bit, I and O zoom,
+@@ -15987,7 +16006,9 @@
+         return b;
+     };
+     mapPin.set = button(_("Set"), 0, 0xff2e7d32, [](lv_event_t *e) { THIS->setFixedPositionHere(); });
+-    mapPin.cancel = button(_("Cancel"), 88, 0xff216ad8, [](lv_event_t *e) { THIS->setMapPinMode(false); });
++    mapPin.off = button(_("Off"), 54, 0xffc62828, [](lv_event_t *e) { THIS->removeFixedPosition(); });
++    lv_obj_set_width(mapPin.off, 52);
++    mapPin.cancel = button(_("Cancel"), 86, 0xff216ad8, [](lv_event_t *e) { THIS->setMapPinMode(false); });
+     updateMapPinButton();
+ }
+ 
