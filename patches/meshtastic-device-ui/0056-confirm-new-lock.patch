@@ -1,0 +1,90 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -12783,6 +12783,9 @@
+ static const uint32_t maxTextLength = 32;
+ static const char *lockConfigFile = "/prefs/uilock.dat";
+ static char lockPin[maxTextLength + 1]; // PIN or text password
++// a new PIN or text password is only saved when it's entered twice: the first entry, while the
++// second one is asked for (empty otherwise)
++static char lockPinFirst[maxTextLength + 1];
+ // lock type, stored as this letter in the lock config file
+ enum LockType : char { eLockPin = 'P', eLockText = 'T', eLockSwipe = 'S' };
+ static LockType lockType = eLockPin;       // type of the saved password
+@@ -13120,6 +13123,7 @@
+ static void applyLockType(LockType type)
+ {
+     lockTypeChoice = type;
++    lockPinFirst[0] = '\0';
+     moveLockTypeKnob(type);
+     bool textMode = type == eLockText, swipe = type == eLockSwipe;
+     lv_obj_t *ta = objects.settings_screen_lock_password_textarea;
+@@ -13374,6 +13378,17 @@
+     lv_obj_add_flag(pinKeyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(pinKeyboard, ui_event_pin_keyboard, LV_EVENT_READY, NULL);
+ 
++    // T-Deck keyboard in the PIN field: the letters with a digit printed on them type that digit, as in
++    // the number fields (the field itself only takes digits, so it ignored the letter)
++    lv_obj_add_event_cb(
++        objects.settings_screen_lock_password_textarea,
++        [](lv_event_t *e) {
++            char digit = lockTypeChoice == eLockPin ? currencyKeyDigit(lv_event_get_key(e)) : 0;
++            if (digit && digit != '.')
++                lv_textarea_add_char(objects.settings_screen_lock_password_textarea, digit);
++        },
++        LV_EVENT_KEY, NULL);
++
+     createSwipeLock();
+     applyLockType(eLockPin);
+ }
+@@ -15599,10 +15614,12 @@
+         if (key)
+             pinKeyPressed(*key);
+     } else if (event_code == LV_EVENT_KEY) {
+-        // hardware keyboard; after a digit, select OK so that Enter confirms the PIN
++        // hardware keyboard (also the T-Deck letters with a digit printed on them, as in the number
++        // fields); after a digit, select OK so that Enter confirms the PIN
+         uint32_t key = lv_event_get_key(e);
+-        if (key >= '0' && key <= '9') {
+-            pinKeyPressed((char)key);
++        char digit = key >= '0' && key <= '9' ? (char)key : currencyKeyDigit(key);
++        if (digit && digit != '.') {
++            pinKeyPressed(digit);
+             lv_buttonmatrix_set_selected_button(objects.screen_lock_button_matrix, lockKeypadOkButton);
+         } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL)
+             pinKeyPressed('D');
+@@ -17723,7 +17740,34 @@
+             LockType type = lockTypeChoice;
+             if ((screenLock || settingsLock || lockMessages) && strlen(pin) == 0)
+                 return; // a lock needs a PIN, password or pattern
+-            if (!validLockPassword(pin, type) || !THIS->saveLockConfig(pin, lockMessages, type))
++            if (!validLockPassword(pin, type))
++                return;
++            // a changed PIN or password has to be entered twice (a pattern is drawn twice when it's set up)
++            bool changed = type != eLockSwipe && *pin && (type != lockType || strcmp(pin, lockPin) != 0);
++            if (changed && strcmp(lockPinFirst, pin) != 0) {
++                lv_obj_t *ta = objects.settings_screen_lock_password_textarea;
++                bool textMode = type == eLockText;
++                if (!lockPinFirst[0]) {
++                    strcpy(lockPinFirst, pin);
++                    lv_label_set_text(lockPasswordLabel, textMode ? _("Repeat") : _("Repeat PIN"));
++                    lv_textarea_set_placeholder_text(ta, _("again"));
++                } else {
++                    lockPinFirst[0] = '\0';
++                    lv_label_set_text(lockPasswordLabel, textMode ? _("Password") : _("Lock PIN"));
++                    lv_textarea_set_placeholder_text(ta, _("no match"));
++                }
++                lv_textarea_set_text(ta, "");
++                lv_obj_scroll_to_view_recursive(ta, LV_ANIM_OFF);
++                if (textMode) {
++                    THIS->showKeyboard(ta);
++                    lv_group_focus_obj(ta);
++                } else {
++                    THIS->showPinKeyboard();
++                }
++                return;
++            }
++            lockPinFirst[0] = '\0';
++            if (!THIS->saveLockConfig(pin, lockMessages, type))
+                 return;
+             // the password now lives in the lock config file
+             if ((screenLock != THIS->db.uiConfig.screen_lock) || settingsLock != THIS->db.uiConfig.settings_lock ||
