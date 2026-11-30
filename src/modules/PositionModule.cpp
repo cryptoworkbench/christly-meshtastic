@@ -5,6 +5,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PositionPrecision.h"
+#include "PhoneTime.h"
 #include "RTC.h"
 #include "Router.h"
 #include "TransmitHistory.h"
@@ -66,15 +67,19 @@ bool PositionModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
     // FIXME this can in fact happen with packets sent from EUD (src=RX_SRC_USER)
     // to set fixed location, EUD-GPS location or just the time (see also issue #900)
     bool isLocal = false;
+    bool timeOffered = false;
     if (isFromUs(&mp)) {
         isLocal = true;
+        // the phone's time (not MUI's, which comes over the internal API) is only an offer with MUI on the screen
+        if (p.time && transport != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API)
+            timeOffered = PhoneTime::offerTime(p.time);
         if (config.position.fixed_position) {
             LOG_DEBUG("Ignore incoming position update from myself except for time, because position.fixed_position is true");
 
 #ifdef T_WATCH_S3
             // Since we return early if position.fixed_position is true, set the T-Watch's RTC to the time received from the
             // client device here
-            if (p.time && channels.getByIndex(mp.channel).role == meshtastic_Channel_Role_PRIMARY) {
+            if (p.time && !timeOffered && channels.getByIndex(mp.channel).role == meshtastic_Channel_Role_PRIMARY) {
                 trySetRtc(p, isLocal, true);
             }
 #endif
@@ -94,7 +99,7 @@ bool PositionModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, mes
               p.altitude_geoidal_separation, p.PDOP, p.HDOP, p.VDOP, p.sats_in_view, p.fix_quality, p.fix_type, p.timestamp,
               p.time);
 
-    if (p.time && channels.getByIndex(mp.channel).role == meshtastic_Channel_Role_PRIMARY) {
+    if (p.time && !timeOffered && channels.getByIndex(mp.channel).role == meshtastic_Channel_Role_PRIMARY) {
         bool force = false;
 
 #ifdef T_WATCH_S3

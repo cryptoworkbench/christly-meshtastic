@@ -1,0 +1,278 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -244,6 +244,10 @@
+     static void ui_event_control_row_button(lv_event_t *e);
+     void createClockSetting(void);
+     static void ui_event_clock_button(lv_event_t *e);
++    void createPhoneTimeSync(void);
++    void updatePhoneTimeSync(void);
++    void showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef);
++    void applyPhoneTime(void);
+     void showPinKeyboard(void);
+     static void ui_event_pin_keyboard(lv_event_t *e);
+     static void ui_event_lock_cancel_button(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -12745,6 +12745,246 @@
+         THIS->showDateTime();
+ }
+ 
++// the phone's time for the time sync below; defined by the firmware (tftSetup.cpp), absent elsewhere:
++// the device's own time in *ourUtc (0 while it isn't set at all), and 0 without a phone connected
++// over Bluetooth, 1 while it hasn't sent its time yet, 2 with its time now, its time zone ("" if it
++// wrote none) and *seq raised by each new time from it
++int getPhoneTime(uint32_t *ourUtc, uint32_t *utc, char *tzdef, size_t tzdefSize, uint32_t *seq) __attribute__((weak));
++
++// time sync with the phone over Bluetooth: a row below "Date & Time" in the settings, and a pop-up
++// when the phone sends its time while the clock isn't set at all
++static const int64_t phoneTimeTolerance = 30; // seconds the clocks may differ and still be in sync
++static struct {
++    lv_obj_t *button;
++    lv_obj_t *label;
++    lv_obj_t *popup;
++    lv_obj_t *popupTime;
++    lv_obj_t *yes;
++    lv_obj_t *no;
++    lv_obj_t *focusBefore;
++    bool canUpdate;   // the row is the "Update ..." button now (not the in sync text)
++    uint32_t seenSeq; // the phone's last time that could ask with the pop-up
++} phoneSync;
++
++/**
++ * @brief the time utc as text in time zone tzdef ("" for the device's own)
++ */
++static void formatTimeInZone(uint32_t utc, const char *tzdef, char *buf, size_t size)
++{
++    const char *oldTz = getenv("TZ");
++    std::string restoreTz = oldTz ? oldTz : "";
++    if (*tzdef) {
++        setenv("TZ", tzdef, 1);
++        tzset();
++    }
++    time_t t = utc;
++    std::tm tm{};
++    localtime_r(&t, &tm);
++    strftime(buf, size, "%H:%M:%S  %d-%m-%Y", &tm);
++    if (*tzdef) {
++        if (oldTz)
++            setenv("TZ", restoreTz.c_str(), 1);
++        else
++            unsetenv("TZ");
++        tzset();
++    }
++}
++
++static void hidePhoneTimePopup(void)
++{
++    lv_obj_add_flag(phoneSync.popup, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_t *focused = lv_group_get_focused(lv_group_get_default());
++    if ((focused == phoneSync.yes || focused == phoneSync.no) && phoneSync.focusBefore)
++        lv_group_focus_obj(phoneSync.focusBefore);
++    phoneSync.focusBefore = nullptr;
++}
++
++/**
++ * @brief "Time sync" entry below "Date & Time" in the settings: the "Update ..." button while the
++ *        clock differs from the phone's, a text when they're in sync, greyed out without the phone's time
++ */
++void TFTView_320x240::createPhoneTimeSync(void)
++{
++    lv_obj_t *dateTimeButton = objects.basic_settings_timezone_button;
++    lv_obj_t *btn = phoneSync.button = lv_button_create(lv_obj_get_parent(dateTimeButton));
++    lv_obj_set_size(btn, LV_PCT(95), LV_SIZE_CONTENT);
++    add_style_settings_button_style(btn);
++    lv_obj_set_style_min_height(btn, 30, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_ver(btn, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_move_to_index(btn, lv_obj_get_index(dateTimeButton) + 1);
++
++    phoneSync.label = lv_label_create(btn);
++    lv_obj_set_size(phoneSync.label, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(phoneSync.label, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_color(phoneSync.label, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(phoneSync.label, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(phoneSync.label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(phoneSync.label, "");
++    lv_obj_add_event_cb(
++        btn,
++        [](lv_event_t *e) {
++            if (phoneSync.canUpdate && THIS->activeSettings == eNone)
++                THIS->applyPhoneTime();
++        },
++        LV_EVENT_CLICKED, NULL);
++    updatePhoneTimeSync();
++}
++
++/**
++ * @brief once a second: the time sync row as the phone's time is now, and the pop-up when a new time
++ *        from the phone comes in while the clock isn't set (not over the lock screen: it waits for that)
++ */
++void TFTView_320x240::updatePhoneTimeSync(void)
++{
++    if (!phoneSync.button)
++        return;
++    uint32_t now = 0, phoneUtc = 0, seq = 0;
++    char tzdef[sizeof(db.config.device.tzdef)] = "";
++    int state = getPhoneTime ? getPhoneTime(&now, &phoneUtc, tzdef, sizeof(tzdef), &seq) : 0;
++    bool inSync = state == 2 && VALID_TIME(now) && std::abs((int64_t)now - (int64_t)phoneUtc) <= phoneTimeTolerance &&
++                  (!*tzdef || strcmp(tzdef, db.config.device.tzdef) == 0);
++    phoneSync.canUpdate = state == 2 && !inSync;
++
++    const char *text = state == 0   ? _("Time sync: no phone over Bluetooth")
++                       : state == 1 ? _("Time sync: waiting for the phone's time")
++                       : inSync     ? _("Time is in sync with the phone.")
++                                    : _("Update internal time with Bluetooth connection");
++    if (strcmp(lv_label_get_text(phoneSync.label), text) != 0)
++        lv_label_set_text(phoneSync.label, text);
++    lv_obj_set_state(phoneSync.button, LV_STATE_DISABLED, state != 2);
++    lv_obj_set_state(phoneSync.label, LV_STATE_DISABLED, state != 2);
++    lv_obj_set_flag(phoneSync.button, LV_OBJ_FLAG_CLICKABLE, phoneSync.canUpdate);
++
++    bool popupShown = phoneSync.popup && !lv_obj_has_flag(phoneSync.popup, LV_OBJ_FLAG_HIDDEN);
++    if (popupShown) {
++        if (state != 2 || VALID_TIME(now)) { // the phone is gone, or the clock got set meanwhile
++            hidePhoneTimePopup();
++        } else {
++            char buf[32];
++            formatTimeInZone(phoneUtc, tzdef, buf, sizeof(buf));
++            lv_label_set_text(phoneSync.popupTime, buf);
++        }
++    } else if (state == 2 && seq != phoneSync.seenSeq && !screenLocked) {
++        phoneSync.seenSeq = seq;
++        if (!VALID_TIME(now))
++            showPhoneTimePopup(phoneUtc, tzdef);
++    }
++}
++
++/**
++ * @brief the pop-up over everything: set the clock (and the phone's time zone) from the phone? No / Yes
++ */
++void TFTView_320x240::showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef)
++{
++    if (!phoneSync.popup) {
++        lv_obj_t *popup = phoneSync.popup = lv_obj_create(lv_layer_top());
++        lv_obj_remove_style_all(popup);
++        lv_obj_set_size(popup, LV_PCT(100), LV_PCT(100));
++        lv_obj_set_style_bg_color(popup, lv_color_hex(0xff000000), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_opa(popup, LV_OPA_60, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_add_flag(popup, LV_OBJ_FLAG_CLICKABLE); // nothing below it can be touched
++        lv_obj_remove_flag(popup, LV_OBJ_FLAG_SCROLLABLE);
++
++        lv_obj_t *panel = lv_obj_create(popup);
++        lv_obj_set_size(panel, 260, LV_SIZE_CONTENT);
++        lv_obj_center(panel);
++        lv_obj_remove_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++        add_style_settings_panel_style(panel);
++        lv_obj_set_style_border_width(panel, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(panel, 12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_color(panel, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_opa(panel, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_all(panel, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_flex_flow(panel, LV_FLEX_FLOW_COLUMN);
++        lv_obj_set_flex_align(panel, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++        lv_obj_set_style_pad_row(panel, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++        lv_obj_t *question = lv_label_create(panel);
++        lv_obj_set_width(question, LV_PCT(100));
++        lv_label_set_long_mode(question, LV_LABEL_LONG_WRAP);
++        lv_obj_set_style_text_align(question, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_label_set_text(question, _("The time isn't set. Set it from the phone connected over Bluetooth?"));
++
++        phoneSync.popupTime = lv_label_create(panel);
++        lv_obj_set_style_text_font(phoneSync.popupTime, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++        lv_obj_t *row = lv_obj_create(panel);
++        lv_obj_remove_style_all(row);
++        lv_obj_set_size(row, LV_PCT(100), LV_SIZE_CONTENT);
++        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
++        lv_obj_set_flex_align(row, LV_FLEX_ALIGN_SPACE_EVENLY, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++
++        // keyboard: Left / Right go between the buttons, Esc is No
++        auto keyEvent = [](lv_event_t *e) {
++            uint32_t key = lv_event_get_key(e);
++            if (key == LV_KEY_ESC) {
++                hidePhoneTimePopup();
++            } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++                lv_group_focus_obj(lv_event_get_target_obj(e) == phoneSync.yes ? phoneSync.no : phoneSync.yes);
++            } else {
++                return;
++            }
++            lv_event_stop_processing(e);
++        };
++        auto button = [row, keyEvent](const char *text, lv_event_cb_t cb) {
++            lv_obj_t *btn = lv_btn_create(row);
++            lv_obj_set_size(btn, 80, 32);
++            lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++            lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++            lv_obj_t *label = lv_label_create(btn);
++            lv_label_set_text(label, text);
++            lv_obj_center(label);
++            lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++            lv_obj_add_event_cb(btn, keyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++            return btn;
++        };
++        phoneSync.no = button(_("No"), [](lv_event_t *e) { hidePhoneTimePopup(); });
++        phoneSync.yes = button(_("Yes"), [](lv_event_t *e) {
++            hidePhoneTimePopup();
++            THIS->applyPhoneTime();
++        });
++    }
++    char buf[32];
++    formatTimeInZone(phoneUtc, tzdef, buf, sizeof(buf));
++    lv_label_set_text(phoneSync.popupTime, buf);
++    phoneSync.focusBefore = lv_group_get_focused(lv_group_get_default());
++    lv_obj_remove_flag(phoneSync.popup, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(phoneSync.popup);
++    lv_group_focus_obj(phoneSync.yes);
++    lv_disp_trig_activity(NULL); // the screen on
++}
++
++/**
++ * @brief set the clock to the phone's time, and the time zone to the phone's if it wrote one
++ */
++void TFTView_320x240::applyPhoneTime(void)
++{
++    uint32_t ourUtc = 0, utc = 0, seq = 0;
++    char tzdef[sizeof(db.config.device.tzdef)] = "";
++    if (!getPhoneTime || getPhoneTime(&ourUtc, &utc, tzdef, sizeof(tzdef), &seq) != 2)
++        return;
++    if (*tzdef && strcmp(tzdef, db.config.device.tzdef) != 0) {
++        meshtastic_Config_DeviceConfig &device = db.config.device;
++        strncpy(device.tzdef, tzdef, sizeof(device.tzdef) - 1);
++        device.tzdef[sizeof(device.tzdef) - 1] = '\0';
++        controller->sendConfig(meshtastic_Config_DeviceConfig{device}, ownNode);
++        setenv("TZ", tzdef, 1);
++        tzset();
++    }
++    if (setClockTime)
++        setClockTime(utc);
++    actTime = utc;
++    updateTime();
++}
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -12789,6 +13029,7 @@
+     createClockSetting();
+     createTimeoutSwitch();
+     createDateTimeSetting();
++    createPhoneTimeSync();
+ 
+     activeMsgContainer = objects.messages_container;
+     // setup the two channel label panels with arrays that allow indexing
+@@ -21329,6 +21570,7 @@
+             lastrun1 = curtime;
+             actTime++;
+             updateTime();
++            updatePhoneTimeSync();
+ 
+             if (curtime - lastrun5 >= 5) { // call every 5s
+                 lastrun5 = curtime;

@@ -20,7 +20,10 @@
 #include "modules/ExternalNotificationModule.h"
 #endif
 #include "concurrency/OSThread.h"
+#include "gps/PhoneTime.h"
 #include "gps/RTC.h"
+#include "main.h"
+#include "mesh/MeshService.h"
 #include "mesh/NodeDB.h"
 #if !MESHTASTIC_EXCLUDE_GPS
 #include "gps/GPS.h"
@@ -76,6 +79,25 @@ void setClockTime(uint32_t utc)
 {
     if (clockSetter)
         clockSetter->request(utc);
+}
+
+// the phone's time for the time sync in the UI's settings (a weak function there): our own time in
+// *ourUtc (0 while it isn't set at all), and 0 without a phone connected over Bluetooth, 1 while it
+// hasn't sent its time yet, 2 with its time now in *utc, its time zone in tzdef ("" if it wrote none)
+// and *seq raised by each new time from it
+int getPhoneTime(uint32_t *ourUtc, uint32_t *utc, char *tzdef, size_t tzdefSize, uint32_t *seq)
+{
+    *ourUtc = getValidTime(RTCQualityDevice);
+#if defined(ARCH_PORTDUINO)
+    bool connected = service && service->externalClients > 0; // the simulator's app connects over TCP
+#elif defined(ARCH_ESP32) && !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    bool connected = nimbleBluetooth && nimbleBluetooth->isConnected();
+#else
+    bool connected = false;
+#endif
+    if (!connected)
+        return 0;
+    return PhoneTime::get(utc, tzdef, tzdefSize, seq) ? 2 : 1;
 }
 
 // our position for the GPS logger of the UI (a weak function there): false without a fix
@@ -292,6 +314,7 @@ void tftSetup(void)
     if (deviceScreen) {
         customizeBootScreen();
         clockSetter = new ClockSetter();
+        PhoneTime::offerOnly = true;
         gpsIntervalSetter = new GpsIntervalSetter();
 #ifdef ARCH_ESP32
         tftSleepObserver.observe(&notifyLightSleep);

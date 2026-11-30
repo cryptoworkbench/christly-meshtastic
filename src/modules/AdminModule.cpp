@@ -3,6 +3,7 @@
 #include "MeshService.h"
 #include "NodeDB.h"
 #include "PowerFSM.h"
+#include "PhoneTime.h"
 #include "RTC.h"
 #include "SPILock.h"
 #include "input/InputBroker.h"
@@ -199,6 +200,10 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
 
     case meshtastic_AdminMessage_set_config_tag:
         LOG_DEBUG("Client set config");
+        // a time zone from the phone (not from MUI, whose packets come over the internal API) for MUI's time sync
+        if (isFromUs(&mp) && mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API &&
+            r->set_config.which_payload_variant == meshtastic_Config_device_tag)
+            PhoneTime::offerZone(r->set_config.payload_variant.device.tzdef);
         handleSetConfig(r->set_config);
         break;
 
@@ -445,7 +450,10 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
         tv.tv_sec = r->set_time_only;
         tv.tv_usec = 0;
 
-        perhapsSetRTC(RTCQualityNTP, &tv, false);
+        // with MUI on the screen the phone's time is only an offer the user takes or not there
+        if (!(isFromUs(&mp) && mp.transport_mechanism != meshtastic_MeshPacket_TransportMechanism_TRANSPORT_API &&
+              PhoneTime::offerTime(r->set_time_only)))
+            perhapsSetRTC(RTCQualityNTP, &tv, false);
         break;
     }
     case meshtastic_AdminMessage_enter_dfu_mode_request_tag: {

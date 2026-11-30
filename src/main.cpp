@@ -385,7 +385,9 @@ void setup()
     struct timeval tv;
     tv.tv_sec = time(NULL);
     tv.tv_usec = 0;
-    perhapsSetRTC(ourQuality, &tv);
+    // to try what happens without a clock, like a T-Deck after a power cycle: WSHTF_NO_CLOCK=1
+    if (!getenv("WSHTF_NO_CLOCK"))
+        perhapsSetRTC(ourQuality, &tv);
 #endif
 
     powerMonInit();
