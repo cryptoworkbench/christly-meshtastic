@@ -130,6 +130,11 @@ The track being logged is drawn on the map live. Everything is kept on the SD ca
 
 ## Timer, alarms and stopwatch
 
+| | | |
+| --- | --- | --- |
+| ![The timer counting down from 5 minutes](docs/screenshots/app-timer-military.png) | ![Three alarms: weekdays, weekends and a switched-off one-time alarm](docs/screenshots/app-alarm-military.png) | ![The stopwatch running with three laps](docs/screenshots/app-stopwatch-military.png) |
+| **Timer** | **Alarm** | **Stopwatch** |
+
 ### Timer
 
 The **Timer** app opens a countdown timer with two knobs that spin like the reels of a slot machine, minutes and seconds. The seconds knob carries over into the minutes: turned forward past 59 the minutes go one up, turned back past 0 one down. Start, Pause / Resume and Reset are below the knobs; while it runs the knobs roll down with the time left and the app's tile shows it. At 0 the timer page shows "Time's up!" and the message ringtone plays. On the T-Deck keyboard, Up / Down turn the selected knob, Left / Right pick a knob and Esc closes.
