@@ -2,6 +2,23 @@
 
 A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build), made for when the shit hits the fan. The mesh networking, radio and protocol code is unchanged from upstream, so the device works in a normal Meshtastic mesh and with the regular Meshtastic apps; the changes are in the on-device user interface and the few firmware hooks it needs.
 
+## An app home screen
+
+The home tab now opens on an **Apps** tab, a home screen like a phone's: iPhone-style tiles in a grid of 3 columns, each a rounded tile in the color of the control row buttons (so they follow the theme) with its name underneath. The standard home tab entries (node, battery, Bluetooth, location, clock and so on) moved to the **Info** tab next to it.
+
+![The Apps tab of the home tab, in the Military theme](docs/screenshots/home-apps-right.png)
+
+The apps are **Loved ones**, **Calculator**, **Currency**, **Units**, **Timer**, **Stopwatch**, **Alarm** and **GPS logger**, always in this order, then a **Games** folder and a **Crypto** folder (modular exponentiation and inverse, ECDH, DH, RSA and Shamir's secret sharing). A running timer or stopwatch and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. Tiles are tapped, or selected with the trackball and the T-Deck keyboard like any other entry; closing an app selects its tile again, and closing an app opened from a folder goes back to the folder.
+
+## The control row on the right, for right-handed use
+
+The six buttons stacked vertically along the side of the screen (Home, Nodes, Group Channels, Messages, Map and Settings) are on the left in upstream Meshtastic. In this fork they can be on either side, and they're on the **right** by default: that's more ergonomic for right-handed people, whose right hand then reaches the buttons without crossing the screen, and most people are right-handed. _Settings → Control Row_ switches between right and left on the fly, so left-handed users can move them back; the choice is stored in `/prefs/uilayout.dat`.
+
+| | |
+| --- | --- |
+| ![Control row on the right](docs/screenshots/home-apps-right.png) | ![Control row on the left, as upstream](docs/screenshots/home-apps-left.png) |
+| **Right** (the default) | **Left** (as upstream) |
+
 ## The phone app and MUI at the same time
 
 In upstream Meshtastic, a phone that connects over Bluetooth puts MUI into programming mode: the screen only says the device is connected, and the T-Deck can't be used until the phone goes away. In this fork both keep running. The phone sees every message and the screen keeps working, and text messages sent from the phone app show in MUI's chats too.
@@ -132,9 +149,9 @@ The **Stopwatch** app shows the time in big digits (minutes, seconds and hundred
 
 ## Also included
 
-- **Christian theme**: a cross with rounded ends instead of the Meshtastic logos (_Settings → Logo_ switches back), a boot screen reading **WSHTF** with _"trust in the lord and saviour son of God Jezus Christ"_, and the control row on the right (_Settings → Control Row_).
+- **Christian theme**: a cross with rounded ends instead of the Meshtastic logos (_Settings → Logo_ switches back), a boot screen reading **WSHTF** with _"trust in the lord and saviour son of God Jezus Christ"_.
 - **Themes**: a **Military** theme (the default), a color editor for a **Custom** theme, and up to 10 saved themes.
-- **Apps** on the home tab's **Apps** tab, iPhone-style tiles: also a **Calculator**, a **Currency** converter (exact multipliers kept as fractions), a **Units** converter, and a **Crypto** folder with modular exponentiation and inverse, ECDH and DH groups with their generators, RSA and Shamir's secret sharing.
+- **Calculator**, **Currency** converter (exact multipliers kept as fractions), **Units** converter, and the **Crypto** folder's tools: modular exponentiation and inverse, ECDH and DH groups with their generators, RSA and Shamir's secret sharing.
 - **Date and time** set on the device (_Settings → Date & Time_, or a long press on the clock), with a time zone list, and **Clock in UI** for a 24-hour clock in every top bar.
 - **Fixed position** set with a pin on the map, and turned off from the map.
 - **Keyboard**: W / S (or K / J) move the focus, A / D move a slider, and the T-Deck letters type the digits printed on them wherever a number is asked.
