@@ -32,7 +32,7 @@ Upstream, the device silently takes over the time and the GPS location that the 
 
 | | |
 | --- | --- |
-| ![Pop-up: The time isn't set. Set it from the phone connected over Bluetooth?](docs/screenshots/phone-time-popup.png) | ![Pop-up: The phone connected over Bluetooth reports its location. Take it as this device's location?](docs/screenshots/phone-location-popup.png) |
+| ![Pop-up: The time isn't set. Set it from the phone connected over Bluetooth?](docs/screenshots/phone-time-popup-military.png) | ![Pop-up: The phone connected over Bluetooth reports its location. Take it as this device's location?](docs/screenshots/phone-location-popup-military.png) |
 | **Time**, when the clock isn't set | **Location**, when the phone is more than 50 m away from the device's |
 
 - **Time**: when the phone sends its time while the device's clock isn't set at all, a pop-up shows the phone's time and asks whether to set the clock from it. A row below _Date & Time_ in the settings updates the clock (and takes the phone's time zone) on demand, or says "Time is in sync with the phone." when they differ by at most 30 seconds.
@@ -71,17 +71,17 @@ Together this makes a complete satellite map of a large region feasible on one c
 
 The **Games** tile among the apps opens a folder with **Chess**, **Tic-tac-toe**, **Mines**, **Snake**, **Connect 4** and **Sudoku**, plus a **2P** version of Chess, Tic-tac-toe and Connect 4 for two players on one device. `X` closes a game and goes back to the folder. Chess, Tic-tac-toe, Connect 4, Mines and Sudoku keep the game in progress, also after a reboot, so it can be picked up again later.
 
-![The Games folder](docs/screenshots/games-folder.png)
+![The Games folder](docs/screenshots/games-folder-military.png)
 
 **Why they're there:** an emergency doesn't only consist of frightening moments. Very often it's mostly waiting: for the storm to pass, for the water to drop, for help to arrive, for the power to come back, or for daylight, hour after hour and sometimes day after day, without a phone that works, a television or the internet. That can be extremely boring, and long stretches of boredom and worry wear a person down. The games are there so you have something to occupy your mind with, and don't go coo-koo while you wait.
 
 | | |
 | --- | --- |
-| ![Chess against the device](docs/screenshots/game-chess.png) | ![Tic-tac-toe](docs/screenshots/game-tictactoe.png) |
+| ![Chess against the device](docs/screenshots/game-chess-military.png) | ![Tic-tac-toe](docs/screenshots/game-tictactoe-military.png) |
 | **Chess** | **Tic-tac-toe** |
-| ![Minesweeper](docs/screenshots/game-mines.png) | ![Snake](docs/screenshots/game-snake.png) |
+| ![Minesweeper](docs/screenshots/game-mines-military.png) | ![Snake](docs/screenshots/game-snake-military.png) |
 | **Mines** | **Snake** |
-| ![Connect 4 against the device](docs/screenshots/game-connect4.png) | ![Sudoku, with two clashing 5s in red](docs/screenshots/game-sudoku.png) |
+| ![Connect 4 against the device](docs/screenshots/game-connect4-military.png) | ![Sudoku, with two clashing 5s in red](docs/screenshots/game-sudoku-military.png) |
 | **Connect 4** | **Sudoku** |
 
 - **Chess**: against the device at three levels (Easy, Normal, Hard), with all the rules: castling, en passant, promotion, check, mate and the draws. The device thinks in a task of its own, so the screen keeps responding; **Undo** takes back your last move and its answer. **Chess 2P** is the same board for two players.
