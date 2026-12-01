@@ -1,0 +1,332 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -58,6 +58,7 @@ class TFTView_320x240 : public MeshtasticView, private NodeListActionSink
+     bool hasSdCard(void) const { return cardDetected; }
+     // the SD card (or the sim's folder) for the apps, nullptr while there's none
+     static IStorage *sdStorage(void);
++    static void storeScreenTimeout(uint32_t timeout);
+     const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
+     void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
+     void enableGps(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -15639,8 +15639,12 @@ static void applyLockType(LockType type)
+     lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+ }
+ 
+-static lv_obj_t *timeoutSwitch = nullptr; // screen timeout on/off
+-static void setTimeoutSwitch(bool on);
++// screen timeout: an on/off row in the settings with the time below it, set with two knobs
++static struct {
++    lv_obj_t *row, *rowSwitch, *knob[2];
++    uint32_t last; // the time to go back to when switched on again
++} screenTimeout = {};
++static void loadLastScreenTimeout(uint32_t current);
+ 
+ static void styleLockSwitch(lv_obj_t *obj)
+ {
+@@ -15851,8 +15855,8 @@ void TFTView_320x240::createPinKeypads(void)
+             lv_obj_set_pos(child, 0, rowY(row) + 3);
+     }
+ 
+-    lv_obj_set_style_align(objects.obj12, LV_ALIGN_TOP_MID, LV_PART_MAIN);
+-    lv_obj_set_y(objects.obj12, rowY(5));
++    lv_obj_set_style_align(objects.obj13, LV_ALIGN_TOP_MID, LV_PART_MAIN); // the OK / Cancel row
++    lv_obj_set_y(objects.obj13, rowY(5));
+     lv_obj_add_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
+     lv_obj_set_scroll_dir(panel, LV_DIR_VER);
+ 
+@@ -18729,11 +18733,12 @@ void TFTView_320x240::ui_event_timeout_button(lv_event_t *e)
+ {
+     lv_event_code_t event_code = lv_event_get_code(e);
+     if (event_code == LV_EVENT_CLICKED && THIS->activeSettings == eNone) {
+-        uint32_t timeout = THIS->db.uiConfig.screen_timeout;
+-        lv_slider_set_value(objects.screen_timeout_slider, timeout ? timeout : 30, LV_ANIM_OFF);
+-        setTimeoutSwitch(timeout != 0);
++        uint32_t timeout = THIS->db.uiConfig.screen_timeout ? THIS->db.uiConfig.screen_timeout : screenTimeout.last;
++        lv_roller_set_selected(screenTimeout.knob[0], std::min<uint32_t>(timeout / 60, 59), LV_ANIM_OFF);
++        lv_roller_set_selected(screenTimeout.knob[1], timeout % 60, LV_ANIM_OFF);
+         lv_obj_remove_flag(objects.settings_screen_timeout_panel, LV_OBJ_FLAG_HIDDEN);
+-        lv_group_focus_obj(timeout ? objects.screen_timeout_slider : timeoutSwitch);
++        lv_obj_move_foreground(objects.settings_screen_timeout_panel);
++        lv_group_focus_obj(screenTimeout.knob[0]);
+         THIS->disablePanel(objects.controller_panel);
+         THIS->disablePanel(objects.tab_page_basic_settings);
+         THIS->activeSettings = eScreenTimeout;
+@@ -21210,11 +21215,26 @@ void TFTView_320x240::setLanguage(meshtastic_Language lang)
+ void TFTView_320x240::setTimeout(uint32_t timeout)
+ {
+     char buf[32];
+-    if (timeout == 0)
+-        lv_snprintf(buf, sizeof(buf), _("Screen Timeout: off"));
++    if (timeout >= 60 && timeout % 60)
++        lv_snprintf(buf, sizeof(buf), _("Timeout: %dm %ds"), timeout / 60, timeout % 60);
++    else if (timeout >= 60)
++        lv_snprintf(buf, sizeof(buf), _("Timeout: %d min"), timeout / 60);
+     else
+-        lv_snprintf(buf, sizeof(buf), _("Screen Timeout: %ds"), timeout);
++        lv_snprintf(buf, sizeof(buf), _("Timeout: %ds"), timeout);
+     lv_label_set_text(objects.basic_settings_timeout_label, buf);
++    if (screenTimeout.row) {
++        if (!screenTimeout.last)
++            loadLastScreenTimeout(timeout);
++        lv_obj_set_state(screenTimeout.rowSwitch, LV_STATE_CHECKED, timeout != 0);
++        if (timeout) {
++            lv_obj_remove_flag(objects.basic_settings_timeout_button, LV_OBJ_FLAG_HIDDEN);
++        } else {
++            lv_group_t *group = lv_obj_get_group(screenTimeout.row);
++            if (group && lv_group_get_focused(group) == objects.basic_settings_timeout_button)
++                lv_group_focus_obj(screenTimeout.row);
++            lv_obj_add_flag(objects.basic_settings_timeout_button, LV_OBJ_FLAG_HIDDEN);
++        }
++    }
+     THIS->displaydriver->setScreenTimeout(timeout);
+ }
+ 
+@@ -21525,16 +21545,8 @@ void TFTView_320x240::ui_event_ok(lv_event_t *e)
+             break;
+         }
+         case eScreenTimeout: {
+-            uint32_t value = lv_slider_get_value(objects.screen_timeout_slider);
+-            if (value > 5)
+-                value -= value % 5;
+-            if (!lv_obj_has_state(timeoutSwitch, LV_STATE_CHECKED))
+-                value = 0; // off
+-            if (value != THIS->db.uiConfig.screen_timeout) {
+-                THIS->setTimeout(value);
+-                THIS->db.uiConfig.screen_timeout = value;
+-                THIS->controller->storeUIConfig(THIS->db.uiConfig);
+-            }
++            uint32_t value = lv_roller_get_selected(screenTimeout.knob[0]) * 60 + lv_roller_get_selected(screenTimeout.knob[1]);
++            THIS->storeScreenTimeout(std::max<uint32_t>(value, 5)); // at least 5 s
+             lv_obj_add_flag(objects.settings_screen_timeout_panel, LV_OBJ_FLAG_HIDDEN);
+             lv_group_focus_obj(objects.basic_settings_timeout_button);
+             break;
+@@ -21944,45 +21956,196 @@ void TFTView_320x240::ui_event_cancel(lv_event_t *e)
+ 
+ // end button event handlers
+ 
++static const char *screenTimeoutFile = "/prefs/timeout.dat";
++
+ /**
+- * @brief screen timeout on/off switch on the top row of the timeout panel; when off, the slider is
+- *        grayed out and can't be moved
++ * @brief the time the screen timeout goes back to when it is switched on again (it is 0 while off)
+  */
+-static void setTimeoutSwitch(bool on)
++static void loadLastScreenTimeout(uint32_t current)
+ {
+-    lv_obj_set_state(timeoutSwitch, LV_STATE_CHECKED, on);
+-    lv_obj_set_state(objects.screen_timeout_slider, LV_STATE_DISABLED, !on);
+-    if (on)
+-        lv_obj_send_event(objects.screen_timeout_slider, LV_EVENT_VALUE_CHANGED, NULL); // label
+-    else
+-        lv_label_set_text(objects.settings_screen_timeout_label, _("Timeout: off"));
++    screenTimeout.last = 30;
++    if (current) {
++        screenTimeout.last = current;
++        return;
++    }
++    File file = fileSystem.open(screenTimeoutFile, "r");
++    if (file) {
++        char buf[12] = {};
++        file.read((uint8_t *)buf, sizeof(buf) - 1);
++        file.close();
++        uint32_t value = strtoul(buf, nullptr, 10);
++        if (value >= 5 && value < 3600)
++            screenTimeout.last = value;
++    }
++}
++
++static void saveLastScreenTimeout(uint32_t value)
++{
++    screenTimeout.last = value;
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(screenTimeoutFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", screenTimeoutFile);
++        return;
++    }
++    char buf[12];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)value);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++/**
++ * @brief a new screen timeout in seconds (0: off), shown, used and stored
++ */
++void TFTView_320x240::storeScreenTimeout(uint32_t value)
++{
++    if (value)
++        saveLastScreenTimeout(value);
++    if (value != THIS->db.uiConfig.screen_timeout) {
++        THIS->db.uiConfig.screen_timeout = value;
++        THIS->controller->storeUIConfig(THIS->db.uiConfig);
++    }
++    THIS->setTimeout(value);
+ }
+ 
++// turn a knob one step; the seconds carry over into the minutes
++static void stepScreenTimeoutKnob(lv_obj_t *knob, int32_t step)
++{
++    uint32_t value = (lv_roller_get_selected(knob) + 60 + step) % 60;
++    lv_roller_set_selected(knob, value, LV_ANIM_ON);
++    if (knob == screenTimeout.knob[1] && ((step > 0 && value == 0) || (step < 0 && value == 59)))
++        stepScreenTimeoutKnob(screenTimeout.knob[0], step);
++}
++
++/**
++ * @brief keys on the knobs: Up and Down turn the focused knob, Left and Right pick the knob, Enter
++ *        moves to OK (its release then presses it, so Enter sets the time) and Esc cancels
++ */
++static void screenTimeoutKnobEvent(lv_event_t *e)
++{
++    lv_obj_t *knob = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        stepScreenTimeoutKnob(knob, key == LV_KEY_UP ? 1 : -1);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++        lv_group_focus_obj(screenTimeout.knob[key == LV_KEY_RIGHT]);
++    } else if (key == LV_KEY_ENTER) {
++        lv_group_focus_obj(objects.obj12__ok_button_w);
++    } else if (key == LV_KEY_ESC) {
++        lv_obj_send_event(objects.obj12__cancel_button_w, LV_EVENT_CLICKED, NULL);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++/**
++ * @brief the screen timeout in the settings: a "Screen Timeout" row with a switch, and below it the
++ *        time, which opens a panel with two knobs, minutes and seconds, that spin like the reels of a
++ *        slot machine (as in the timer); the time row is only there while the switch is on
++ */
+ static void createTimeoutSwitch(void)
+ {
+-    lv_obj_t *label = objects.settings_screen_timeout_label;
+-    lv_obj_set_style_align(label, LV_ALIGN_TOP_LEFT, LV_PART_MAIN);
+-    lv_obj_set_pos(label, 0, 4);
+-    timeoutSwitch = lv_switch_create(objects.settings_screen_timeout_panel);
+-    lv_obj_set_size(timeoutSwitch, 50, 25);
+-    lv_obj_align(timeoutSwitch, LV_ALIGN_TOP_RIGHT, 0, 0);
+-    styleLockSwitch(timeoutSwitch);
++    lv_obj_t *timeButton = objects.basic_settings_timeout_button;
++    lv_obj_t *list = lv_obj_get_parent(timeButton);
++    lv_obj_t *row = screenTimeout.row = lv_button_create(list);
++    lv_obj_set_size(row, LV_PCT(95), 30);
++    lv_obj_add_flag(row, LV_OBJ_FLAG_EVENT_BUBBLE);
++    lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLL_WITH_ARROW);
++    add_style_settings_button_style(row);
++    lv_obj_set_style_align(row, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(row, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(row, lv_color_hex(0x4db270), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_text_color(row, lv_color_hex(0x015114), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_t *label = lv_label_create(row);
++    lv_label_set_text(label, _("Screen Timeout"));
++    lv_obj_align(label, LV_ALIGN_LEFT_MID, 0, 0);
++    lv_obj_t *sw = screenTimeout.rowSwitch = lv_switch_create(row);
++    lv_obj_set_size(sw, 40, 20);
++    lv_obj_align(sw, LV_ALIGN_RIGHT_MID, 0, 0);
++    styleLockSwitch(sw);
++    lv_obj_remove_flag(sw, LV_OBJ_FLAG_CLICKABLE); // the whole row switches
++    if (lv_obj_get_group(sw))
++        lv_group_remove_obj(sw);
+     lv_obj_add_event_cb(
+-        timeoutSwitch, [](lv_event_t *e) { setTimeoutSwitch(lv_obj_has_state(timeoutSwitch, LV_STATE_CHECKED)); },
+-        LV_EVENT_VALUE_CHANGED, NULL);
+-
+-    // 5 s to 15 min; off is the switch now; the slider moves below the switch row, so the panel grows
+-    lv_obj_t *slider = objects.screen_timeout_slider;
+-    lv_slider_set_range(slider, 5, 900);
+-    lv_obj_set_y(slider, 40);
+-    lv_obj_set_height(objects.settings_screen_timeout_panel, 140);
+-    lv_color_t gray = lv_color_hex(0xff808080);
+-    lv_obj_set_style_bg_color(slider, lv_color_hex(0xff505050), LV_PART_MAIN | LV_STATE_DISABLED);
+-    lv_obj_set_style_border_color(slider, gray, LV_PART_MAIN | LV_STATE_DISABLED);
+-    lv_obj_set_style_bg_color(slider, gray, LV_PART_INDICATOR | LV_STATE_DISABLED);
+-    lv_obj_set_style_bg_grad_dir(slider, LV_GRAD_DIR_NONE, LV_PART_INDICATOR | LV_STATE_DISABLED);
+-    lv_obj_set_style_border_color(slider, gray, LV_PART_INDICATOR | LV_STATE_DISABLED);
+-    lv_obj_set_style_bg_color(slider, gray, LV_PART_KNOB | LV_STATE_DISABLED);
++        row,
++        [](lv_event_t *e) {
++            bool on = !lv_obj_has_state(screenTimeout.rowSwitch, LV_STATE_CHECKED);
++            TFTView_320x240::storeScreenTimeout(on ? screenTimeout.last : 0);
++        },
++        LV_EVENT_CLICKED, NULL);
++
++    // the row goes above the time, in the list and in the keyboard order
++    lv_obj_move_to_index(row, lv_obj_get_index(timeButton));
++    lv_group_t *group = lv_obj_get_group(timeButton);
++    if (group) {
++        if (lv_obj_get_group(row) != group) {
++            if (lv_obj_get_group(row))
++                lv_group_remove_obj(row);
++            lv_group_add_obj(group, row);
++        }
++        for (int32_t i = (int32_t)lv_group_get_obj_count(group) - 1; i > 0; i--) {
++            lv_obj_t *before = lv_group_get_obj_by_index(group, i - 1);
++            if (lv_group_get_obj_by_index(group, i) != row)
++                continue;
++            lv_group_swap_obj(before, row);
++            if (before == timeButton)
++                break;
++        }
++    }
++    lv_obj_set_style_pad_left(timeButton, 24, LV_PART_MAIN | LV_STATE_DEFAULT); // under the row
++
++    // the panel: the title, the two knobs (00-59 each, endless), and OK / Cancel
++    lv_obj_t *panel = objects.settings_screen_timeout_panel;
++    lv_obj_add_flag(objects.screen_timeout_slider, LV_OBJ_FLAG_HIDDEN);
++    if (lv_obj_get_group(objects.screen_timeout_slider))
++        lv_group_remove_obj(objects.screen_timeout_slider);
++    lv_obj_set_y(panel, 2);
++    lv_obj_set_height(panel, 218);
++    lv_obj_t *title = objects.settings_screen_timeout_label;
++    lv_obj_set_style_align(title, LV_ALIGN_TOP_MID, LV_PART_MAIN);
++    lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(title, 0, 0);
++    lv_label_set_text(title, _("Screen Timeout"));
++    lv_obj_update_layout(panel);
++    int32_t w = lv_obj_get_content_width(panel);
++    constexpr int32_t knobW = 70, knobY = 22;
++    static char options[60 * 3 + 1];
++    for (int i = 0; i < 60; i++)
++        lv_snprintf(options + i * 3, 4, "%02d\n", i);
++    options[60 * 3 - 1] = '\0';
++    for (int i = 0; i < 2; i++) {
++        lv_obj_t *knob = screenTimeout.knob[i] = lv_roller_create(panel);
++        lv_roller_set_options(knob, options, LV_ROLLER_MODE_INFINITE);
++        lv_roller_set_visible_row_count(knob, 3);
++        lv_obj_set_width(knob, knobW);
++        lv_obj_set_pos(knob, i ? w / 2 + 10 : w / 2 - 10 - knobW, knobY);
++        lv_obj_set_style_text_font(knob, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_font(knob, &ui_font_montserrat_20, LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_align(knob, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(knob, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(knob, lv_color_hex(0xff909090), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_width(knob, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_color(knob, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(knob, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(knob, lv_color_hex(0xff67ea94), LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(knob, lv_color_hex(0xff000000), LV_PART_SELECTED | LV_STATE_DEFAULT);
++        lv_obj_set_style_outline_color(knob, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_width(knob, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_add_event_cb(knob, screenTimeoutKnobEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        if (lv_group_get_default() && !lv_obj_get_group(knob))
++            lv_group_add_obj(lv_group_get_default(), knob);
++        lv_obj_t *unit = lv_label_create(panel);
++        lv_label_set_text(unit, i ? _("sec") : _("min"));
++        lv_obj_set_width(unit, knobW);
++        lv_obj_set_style_text_align(unit, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_update_layout(knob);
++        lv_obj_set_pos(unit, lv_obj_get_x(knob), knobY + lv_obj_get_height(knob) + 1);
++    }
++    lv_obj_t *colon = lv_label_create(panel);
++    lv_label_set_text(colon, ":");
++    lv_obj_set_style_text_font(colon, &ui_font_montserrat_20, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align_to(colon, screenTimeout.knob[0], LV_ALIGN_OUT_RIGHT_MID, 7, -2);
+ }
+ 
+ void TFTView_320x240::ui_event_screen_timeout_slider(lv_event_t *e)
