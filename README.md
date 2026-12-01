@@ -1,6 +1,6 @@
 # WSHTF – Christly Meshtastic
 
-A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, a timer, a stopwatch, alarms, a GPS logger, cryptography tools (modular exponentiation and inverse, ECDH, DH, RSA and Shamir's secret sharing), setting the date and time on the device, and games: chess, tic-tac-toe, minesweeper, snake and connect 4. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
+A fork of the [Meshtastic firmware](https://github.com/meshtastic/firmware) with a Christian theme, reworked screen and settings locks, extended theme handling, a "Loved ones" photo viewer, a calculator, a currency converter, a unit converter, a timer, a stopwatch, alarms, a GPS logger, cryptography tools (modular exponentiation and inverse, ECDH, DH, RSA and Shamir's secret sharing), setting the date and time on the device, games (chess, tic-tac-toe, minesweeper, snake, connect 4, sudoku and a T-Rex runner), the phone app beside the on-device UI over Bluetooth, and a fixed position and satellite maps on the map. It is built for the **LilyGo T-Deck** with the Meshtastic UI (MUI, the `t-deck-tft` build).
 
 ## Upstream base
 
@@ -27,6 +27,7 @@ The mesh networking, radio and protocol code is unchanged from upstream, so the 
 - The Meshtastic logos on the boot screen, in the top bar and on the slider knobs are replaced by a cross with rounded ends.
 - The boot screen reads **WSHTF** with the line _"trust in the lord and saviour son of God Jezus Christ"_.
 - The home tab is titled **WSHTF**.
+- _Settings → Logo_ (below _Clock in UI_) switches the boot screen, top bar and slider knob logos between the **Christian cross** (the default) and the original **Meshtastic** logos; the choice is stored in `/prefs/uilogos.dat`. A boot image of your own on the file system still wins on the boot screen.
 - The vertical control row (Home, Nodes, Group Channels, Messages, Map, Settings) is on the right side of the screen instead of the left. _Settings → Control Row_ switches it between right and left on the fly; the choice is stored in `/prefs/uilayout.dat`.
 
 ### Lock handling
@@ -38,12 +39,13 @@ The upstream screen and settings locks didn't work on the T-Deck: the PIN screen
   - **Settings Lock**: asks for it when opening the settings.
   - **Messages Lock**: asks for it every time Messages is opened from another tab (the Messages button, the envelope on the home tab, or a chat or DM from the node list).
 - **Three lock types**, chosen on a triangle as wide as the lock settings (which scroll for it), like the auto-rotate control of Finite Groups in number-theory-browser-tools: a knob slides to the corner you tap (SWIPE at the top, PIN bottom left, TEXT bottom right), or Enter and the arrow keys move it:
-  - **PIN**: 1–16 digits, leading zeros allowed. The PIN field opens a digits-only keypad, and the lock screen has a keypad with Del and OK.
+  - **PIN**: 1–16 digits, leading zeros allowed. The PIN field opens a digits-only keypad, and the lock screen has a keypad with Del and OK. On the T-Deck keyboard the letters with a digit printed on them type that digit.
   - **TEXT**: a password of up to 32 letters, digits, symbols and spaces. The lock screen has a password field that takes the T-Deck keyboard input directly (Enter unlocks, Esc cancels), plus a button for an on-screen keyboard.
   - **SWIPE**: an Android-style pattern over 3×3 dots, at least 4 of them; a dot passed over on the way to the next is joined too. _Set pattern_ opens a page where the pattern is drawn twice. The lock screen shows the dots; on the T-Deck keyboard the pattern can also be typed with `w e r / s d f / z x c` (the same 3×3 grid) or 1–9, with Backspace to remove a dot and Enter to unlock.
 
   ![The SWIPE lock screen in the Military theme, with a Z-shaped pattern being drawn](docs/screenshots/pattern-lock-military.png)
 
+- A new PIN or password is entered twice ("Repeat PIN"), and isn't saved when the two don't match.
 - A wrong entry is cleared with a "wrong PIN" / "wrong password" / "wrong pattern" message instead of blocking further input.
 - The PIN screen stays on until the password is entered (or the normal screen timeout), and a resync with the phone app can't skip it.
 - The settings and messages locks can be cancelled (✕); the screen lock can only be unlocked with the password.
@@ -62,7 +64,7 @@ The password, its type and the messages lock are stored in `/prefs/uilock.dat` o
 
 ### Apps on the home tab
 
-Below the standard home tab entries, the additions are apps, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Timer**, **Stopwatch**, **Alarm** and **GPS logger**, always in this order. A running timer or stopwatch and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again. The games are in a **Games** folder among the tiles (see [Games](#games)), and the cryptography tools in a **Crypto** folder: **Mod exp**, **Mod inverse**, **ECDH**, **DH**, **RSA** and **Shamir**.
+The home tab has two tabs at the top: **Apps**, shown first, and **Info**, with the standard home tab entries (node, battery, Bluetooth, location, clock and so on). The Apps tab holds the additions, iPhone style: tiles in a grid of 3 columns with the icon on a rounded tile in the color of the control row buttons (so they follow the theme) and the name in small underneath: **Loved ones**, **Calculator**, **Currency**, **Units**, **Timer**, **Stopwatch**, **Alarm** and **GPS logger**, always in this order. A running timer or stopwatch and the next alarm show their time on a second line under the name, and the GPS logger shows how long it has been logging. On the T-Deck keyboard the tiles can be selected like the other entries; closing an app selects its tile again. The games are in a **Games** folder among the tiles (see [Games](#games)), and the cryptography tools in a **Crypto** folder: **Mod exp**, **Mod inverse**, **ECDH**, **DH**, **RSA** and **Shamir**. Closing an app opened from a folder goes back to the folder; Esc closes the folder.
 
 ### Loved ones
 
@@ -81,24 +83,38 @@ The **Calculator** app opens a calculator with a display and a 5×4 grid of butt
 
 ### Currency conversion
 
-The **Currency** app opens a list of conversion entries (3 empty ones by default, up to 10), with `+` to add one and `X` to close. Each entry converts one way and holds an input currency, an output currency and a multiplier, shown as `EUR > USD  x 1.08`.
+The **Currency** app opens a list of conversion entries (3 empty ones by default, up to 10), with `+` to add one and `X` to close. Each entry converts one way and holds an input currency, an output currency and a multiplier, shown as `EUR > USD  x 1.08`. The multiplier is kept as a fraction in lowest terms (1.08 as 27/25) and can be typed as one too; it's shown as a decimal when that's short, otherwise as the fraction.
 
 - **Edit** next to an entry (or tapping an empty one, or `+`) opens the edit page with the three fields, **Delete** (press twice: it asks "Sure?"), **Cancel** and **Save**.
-- Tapping an entry that is set up opens the convert page: type the amount and the result appears below it (`= 270.00 USD`); `<` goes back to the list.
+- Tapping an entry that is set up opens the convert page: type the amount and the result appears below it (`= 270.00 USD`); `<` goes back to the list. The swap button turns the entry round, exactly: `EUR > USD x 27/25` becomes `USD > EUR x 25/27`.
 
 The on-screen keyboard only appears when a field is tapped, below the fields. On the T-Deck keyboard just type into the field with the cursor; Enter moves From → To → Multiplier and then saves. In the Multiplier and Amount fields the keys with a digit printed on them type that digit, with or without Shift or Alt: `w e r s d f z x c` = 1–9, `m` = `.` and space = 0. Shift + microphone (the key with the 0 printed on it) types 0 everywhere; on its own or with Alt the microphone key sends nothing. The entries are saved on the device.
 
 ### Unit conversion
 
-The **Units** app converts both ways between miles and kilometres, °F and °C, centimetres and inches, and kcal and kJ: pick the pair at the top, then type in either field and the other one shows the converted value (up to 3 decimals). The swap button below the fields exchanges the two units, so either one can be on the left; each pair keeps its order (its name at the top follows it, e.g. `km-mi`), and the last pair is reopened, also after a reboot (`/prefs/uiunits.dat`). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
+The **Units** app converts both ways between miles and kilometres, °F and °C, centimetres and inches, kcal and kJ, and kJ and kWh: pick the pair at the top (two rows of buttons), then type in either field and the other one shows the converted value (up to 3 decimals). The swap button below the fields exchanges the two units, so either one can be on the left; each pair keeps its order (its name at the top follows it, e.g. `km-mi`), and the last pair is reopened, also after a reboot (`/prefs/uiunits.dat`). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, `-` gives negative temperatures, Enter switches fields and Esc closes.
 
 ### Modular exponentiation
 
 The **Mod exp** app (a yellow xⁿ over a blue ≡, the congruence sign of Finite Groups) computes `b ^ e % m` while you type, with the left-to-right square-and-multiply algorithm. Base and exponent take up to 10 digits; the modulus can be up to 4294967295 (32 bits, so every product fits in 64 bits). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, Enter goes to the next field and Esc closes.
 
+### Mod inverse
+
+The **Mod inverse** app computes `a ^ -1 mod m` with the extended Euclidean algorithm, laid out and typed in like Mod exp. When a and m aren't coprime there is no inverse, and it shows their gcd instead.
+
+### ECDH
+
+The **ECDH** app lists the points of the elliptic curve `y² = x³ + ax + b mod p` for a, b and a prime p (5 to 9973), ordered by x and then y, with how many there are; singular curves and non-primes are refused. The points that generate the whole group are red, and the status line says how many there are, or "not cyclic". Select a point P to see its order (and "generator") and k·P for a k of your choice. Typing digits on the list searches it: `x` or `x y` (Space between them) jumps to that point, and the search turns red when there is none. On the T-Deck keyboard a, b, p and k jump to their field.
+
+### DH
+
+The **DH** app is laid out like ECDH, for the group of units mod n (n from 3 to 9999): its elements with their order, and the generators in red with how many there are, or "not cyclic" (when n isn't 2, 4, qᵉ or 2qᵉ). The selected element g shows its order and gᵏ. Typing digits on the list searches it, and n and k jump to their field.
+
 ### RSA
 
 **RSA** (in the Crypto folder) lists the key pairs (e, d) for two primes p and q, and encrypts and decrypts a number m with the chosen pair. p and q aren't typed in: a tap on either (or Enter, or a digit, on the T-Deck keyboard) opens two reels of the primes up to 65535, as on a slot machine, seen from the side, with n = pq and φ(n) under them. A reel turns by dragging (it runs on and settles on a prime), a prime a step with the trackball, or to the first prime from a number typed (W E R S D F Z X C and Space are 1–9 and 0; a pause starts a new number); Left and Right go between the reels. OK or Enter takes the two primes, Cancel or Esc keeps p and q.
+
+e isn't typed either: choose from a list of up to 32 pairs (e, d) by touch or trackball, 65537 first when it fits, then the smallest e coprime to φ(n). **Random** chooses the 65537 pair. m is encrypted and decrypted with the chosen pair.
 
 ### Shamir's secret sharing
 
@@ -146,7 +162,7 @@ On the T-Deck keyboard the arrows move along the page and Esc goes back or close
 
 ### Games
 
-The **Games** tile among the apps opens a folder with the games: **Chess**, **Tic-tac-toe**, **Mines**, **Snake** and **Connect 4**, plus a **2P** version of Chess, Tic-tac-toe and Connect 4 for two players on one device. `X` closes a game and goes back to the folder. Chess, Tic-tac-toe, Connect 4 and Mines keep the game in progress, also after a reboot, so it can be picked up again later.
+The **Games** tile among the apps opens a folder with the games: **Chess**, **Tic-tac-toe**, **Mines**, **Snake**, **Connect 4**, **Sudoku** and **T-Rex**, plus a **2P** version of Chess, Tic-tac-toe and Connect 4 for two players on one device. `X` closes a game and goes back to the folder. Chess, Tic-tac-toe, Connect 4, Mines and Sudoku keep the game in progress, also after a reboot, so it can be picked up again later.
 
 ![The Games folder](docs/screenshots/games-folder.png)
 
@@ -166,6 +182,10 @@ The **Games** tile among the apps opens a folder with the games: **Chess**, **Ti
 - **Mines**: Minesweeper on a 10 × 8 field with 10, 14 or 18 mines. The mines are laid after the first cell is opened, never on or next to it. Tap or the arrows / W A S D move the selector, Space or the trackball press opens a cell and F flags it (or switch **Dig** to **Flag**); opening a number with as many flags around it opens its other neighbours. The best time per level is kept.
 - **Snake**: a 20 × 16 field at three speeds (Slow, Normal, Fast), with the best score of each kept. The trackball, arrows or W A S D steer, a tap turns towards it, and Space or the trackball press starts and pauses. Closing the game pauses it.
 - **Connect 4**: against the device (Easy, Normal, Hard: a search five moves deep), or **Connect 4 2P** for two players. Left / Right or A / D pick a column and Enter, Space or S drops a piece, 1–7 drop in that column, and on the touchscreen a tap picks a column and a second tap drops.
+- **Sudoku**: random puzzles with a single solution at three levels (Easy 40 clues, Normal 32, Hard as few as it gets, 25 to 28). The selector moves as in Mines; Space or the trackball press activates a cell, then a number key (or the T-Deck letter it's printed on, no Alt needed) puts the number, Up and Down change it and Esc undoes. Clashing numbers are red, the cells with the selected number are tinted, and a 1–9 pad beside the grid is for touch. The best time per level is kept.
+- **T-Rex**: a desert runner. The dinosaur runs by itself, ever faster: jump over the cacti (alone or in groups) and the low birds, duck under the middle ones and run under the high ones. Up, W, K, Space or the trackball press jumps (and starts), Down, S or J ducks (in the air it falls faster), P pauses and Esc closes; on the touchscreen a touch in the lowest third ducks, elsewhere it jumps. The level button above Start switches between Easy, Normal and Hard (the easier levels start slower, speed up less, leave wider gaps and bring the birds later) and starts a new game. The score is the distance, and the best score of each level is kept.
+
+In all games H J K L work like A S W D (see [Keyboard](#keyboard)).
 
 ### Date and time
 
@@ -176,6 +196,37 @@ The T-Deck has no battery-backed clock and no GPS by default, so after switching
 - **OK** sets the clock in the chosen zone, **Cancel** leaves it. On the T-Deck keyboard, Up and Down turn the focused knob, Left and Right move along the page, Enter is OK and Esc is Cancel.
 
 A time set by hand always replaces the current one, even if the phone set the time shortly before. A time from another node doesn't override it; the phone app (every 30 minutes) and GPS still correct it. The clock keeps ticking when it's set back to an earlier time. A time before the firmware's build date isn't accepted ("Too early, check the date"). The long press on the clock goes through the Settings button, so the Settings Lock asks for the password first; a short tap still switches between the time and uptime.
+
+**Clock in UI** in the settings shows a 24-hour clock (`--:--` while the time isn't known) at the left of every top bar; the choice is stored in `/prefs/uiclock.dat`.
+
+### Keyboard
+
+Besides the trackball, the T-Deck keyboard moves the focus on every screen:
+
+- **W** and **S** (or **K** and **J**, as in Vim) go to the previous and next item. In a widget being edited they send left and right, as the trackball does.
+- **A** and **D** move a focused slider left and right.
+- In the games **H J K L** work like **A S W D**.
+
+Text fields, the games, the PIN pad, the swipe lock, the map pin and the ECDH and DH lists keep the letters for themselves.
+
+### The phone app over Bluetooth
+
+Upstream, a phone connecting over Bluetooth puts the on-device UI into programming mode, so it can't be used while the app is connected. Here both run at the same time: the phone sees every message and the screen keeps working. Text messages sent from the phone app also show in the device's chats.
+
+- A long press on the **Bluetooth** line of the Info tab turns Bluetooth on or off (the device restarts, and Wi-Fi goes off with it).
+- Pairing uses a fixed PIN shown on that line, as the UI can't show a random one. While a phone is connected it reads "Connected, PIN 123456".
+
+The phone's time and location aren't taken over by themselves; the device asks first:
+
+- **Time**: when the phone sends its time while the clock isn't set at all, a pop-up asks to set it from the phone. A row below _Date & Time_ in the settings updates the clock (and the phone's time zone) on demand, or says "Time is in sync with the phone." when they differ by at most 30 seconds.
+- **Location**: whenever the phone reports a location more than 50 m from the device's, a pop-up asks to take it as the device's location (or, with fixed position on, to make it the fixed position). A location answered with No isn't asked about again while the phone stays there. A row below the time sync row in the settings takes the phone's location on demand.
+
+The pop-ups don't appear over the lock screen. In the simulator, `WSHTF_NO_CLOCK=1 sim/run.sh` starts without a clock to try the time sync.
+
+### Map
+
+- **Fixed position**: the pin button at the top left of the map puts a pin in its middle. Move the map under it (a tap centers the map on that spot; the arrow keys or W A S D move it, I and O zoom) and **Set** turns fixed position on at the pin and makes it the map's home; **Cancel** or Esc leaves everything as it was. With the position fixed the bar also has **Off**, which turns it off again, so the phone app isn't needed for it.
+- **Satellite maps**: besides PNG tiles the map reads PMTiles archives with JPEG tiles, so satellite imagery (such as EOX Sentinel-2 cloudless) fits in about a third of the space. Put the archive on the SD card as `/maps/<style>/<style>.pmtiles`.
 
 ## Building
 
