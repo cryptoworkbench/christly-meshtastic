@@ -1,0 +1,156 @@
+--- a/source/graphics/map/PMTileService.cpp
++++ b/source/graphics/map/PMTileService.cpp
+@@ -113,7 +113,9 @@
+     ILOG_DEBUG("PMTiles zoom: %d..%d, clustered: %d", (uint16_t)pmHeader.min_zoom, (uint16_t)pmHeader.max_zoom,
+                pmHeader.clustered);
+ 
+-    if (pmHeader.tile_type != pmtiles::TILETYPE_PNG && pmHeader.tile_type != pmtiles::TILETYPE_UNKNOWN) {
++    // the tile decoders tell PNG and JPEG apart by their signature
++    if (pmHeader.tile_type != pmtiles::TILETYPE_PNG && pmHeader.tile_type != pmtiles::TILETYPE_JPEG &&
++        pmHeader.tile_type != pmtiles::TILETYPE_UNKNOWN) {
+         ILOG_ERROR("Unsupported tile type: %d", (uint16_t)pmHeader.tile_type);
+     } else if (pmHeader.tile_compression != pmtiles::COMPRESSION_NONE &&
+                pmHeader.tile_compression != pmtiles::COMPRESSION_UNKNOWN) {
+--- a/source/util/PNGdecoder.cpp
++++ b/source/util/PNGdecoder.cpp
+@@ -1,6 +1,8 @@
+ #include "core/lv_global.h"
++#include "libs/tjpgd/tjpgd.h"
+ #include "util/ILog.h"
+ #include <PNGdec.h>
++#include <cstring>
+ #include <mutex>
+ #include <new> // Required for placement new syntax
+ 
+@@ -46,6 +48,113 @@
+ }
+ #endif
+ 
++// ------------------------------------------------------------------------------
++// JPEG tiles (e.g. satellite imagery) are decoded with LVGL's TJpgDec into the same formats as PNG
++
++struct JPEGDecodeContext {
++    const uint8_t *src;
++    size_t size;
++    size_t pos;
++    void *destBuffer; // RGB565 or L8
++    int width;
++    bool grey;
++};
++
++static std::mutex jpegMutex;
++
++static bool isJPEG(const void *data, size_t size)
++{
++    const uint8_t *p = (const uint8_t *)data;
++    return size >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF;
++}
++
++// TJpgDec input callback: copy (or skip, when buf is null) the next len bytes of the in-memory image
++static size_t jpegInput(JDEC *jd, uint8_t *buf, size_t len)
++{
++    JPEGDecodeContext *ctx = (JPEGDecodeContext *)jd->device;
++    if (len > ctx->size - ctx->pos)
++        len = ctx->size - ctx->pos;
++    if (buf)
++        memcpy(buf, ctx->src + ctx->pos, len);
++    ctx->pos += len;
++    return len;
++}
++
++// TJpgDec output callback: one block of MCUs into the destination canvas
++// (LVGL's TJpgDec writes 24-bit pixels in B, G, R byte order)
++static int jpegOutput(JDEC *jd, void *bitmap, JRECT *rect)
++{
++    JPEGDecodeContext *ctx = (JPEGDecodeContext *)jd->device;
++    const uint8_t *bgr = (const uint8_t *)bitmap;
++    for (int y = rect->top; y <= rect->bottom; y++) {
++        for (int x = rect->left; x <= rect->right; x++, bgr += 3) {
++            if (ctx->grey) {
++                ((uint8_t *)ctx->destBuffer)[y * ctx->width + x] = (uint8_t)((bgr[2] * 77 + bgr[1] * 150 + bgr[0] * 29) >> 8);
++            } else {
++                ((uint16_t *)ctx->destBuffer)[y * ctx->width + x] =
++                    (uint16_t)(((bgr[2] & 0xF8) << 8) | ((bgr[1] & 0xFC) << 3) | (bgr[0] >> 3));
++            }
++        }
++    }
++    return 1;
++}
++
++static bool decodeJPEG(const void *data, size_t size, lv_image_dsc_t **img, bool grey)
++{
++    std::lock_guard<std::mutex> lock(jpegMutex);
++    static uint8_t *pool = nullptr;
++    const size_t poolSize = 4096;
++    if (!pool)
++        pool = (uint8_t *)lv_malloc(poolSize);
++    if (!pool)
++        return false;
++
++    uint32_t start = millis();
++    JPEGDecodeContext ctx{(const uint8_t *)data, size, 0, nullptr, 0, grey};
++    JDEC jd;
++    JRESULT rc = jd_prepare(&jd, jpegInput, pool, poolSize, &ctx);
++    if (rc != JDR_OK) {
++        ILOG_ERROR("TJpgDec failed to open image RAM data: %d", rc);
++        return false;
++    }
++
++    const int width = jd.width;
++    const int height = jd.height;
++    const size_t bpp = grey ? sizeof(uint8_t) : sizeof(uint16_t);
++    ctx.destBuffer = lv_malloc(width * height * bpp);
++    if (!ctx.destBuffer)
++        return false;
++    ctx.width = width;
++
++    rc = jd_decomp(&jd, jpegOutput, 0);
++    if (rc != JDR_OK) {
++        ILOG_ERROR("TJpgDec decoding process failed: %d", rc);
++        lv_free(ctx.destBuffer);
++        return false;
++    }
++
++    *img = (lv_image_dsc_t *)lv_malloc_zeroed(sizeof(lv_image_dsc_t));
++    if (!*img) {
++        lv_free(ctx.destBuffer);
++        return false;
++    }
++
++    (*img)->header.magic = LV_IMAGE_HEADER_MAGIC;
++    (*img)->header.w = width;
++    (*img)->header.h = height;
++    (*img)->header.cf = grey ? LV_COLOR_FORMAT_L8 : LV_COLOR_FORMAT_RGB565;
++    (*img)->header.flags = LV_IMAGE_FLAGS_MODIFIABLE | LV_IMAGE_FLAGS_USER1;
++    {
++        std::lock_guard<std::mutex> serialLock(pngMutex);
++        (*img)->header.reserved_2 = ++imgSerial;
++    }
++    (*img)->data = (uint8_t *)ctx.destBuffer;
++    (*img)->data_size = width * height * bpp;
++
++    ILOG_DEBUG("decodeJPEG took %d ms", millis() - start);
++    return true;
++}
++
+ /**
+  * Double-Buffering Scratchpad technique:
+  * Decode the row into an ultra-fast Internal SRAM buffer (aligned to 32 bits).
+@@ -54,6 +163,8 @@
+  */
+ bool decodeImgColor(const void *data, size_t size, lv_image_dsc_t **img)
+ {
++    if (isJPEG(data, size))
++        return decodeJPEG(data, size, img, false);
+     std::lock_guard<std::mutex> lock(pngMutex);
+     if (!png)
+         return false;
+@@ -169,6 +280,8 @@
+ 
+ bool decodeImgGrey(const void *data, size_t size, lv_image_dsc_t **img)
+ {
++    if (isJPEG(data, size))
++        return decodeJPEG(data, size, img, true);
+     std::lock_guard<std::mutex> lock(pngMutex);
+     if (!png)
+         return false;
