@@ -303,7 +303,7 @@
  // RGB565A8 modular exponentiation icon: a yellow "x" with a small "n" raised over a blue ≡ (in its own
  // colors, not recolored by the theme)
  static const lv_image_dsc_t *modExpIcon(void)
-@@ -13483,6 +13757,652 @@ void TFTView_320x240::ui_event_mod_inv(lv_event_t *e)
+@@ -13483,6 +13757,654 @@ void TFTView_320x240::ui_event_mod_inv(lv_event_t *e)
      lv_group_focus_obj(modInv.field[0]);
  }
  
@@ -893,6 +893,7 @@
 +    lv_obj_set_width(shamir.secret, LV_PCT(100));
 +    lv_obj_set_scrollbar_mode(shamir.secret, LV_SCROLLBAR_MODE_OFF);
 +    lv_obj_add_event_cb(shamir.secret, shamirFieldEvent, LV_EVENT_ALL, NULL);
++    text(p, _("Hold sym for the digits and symbols printed above the keys."));
 +    shamir.splitButton = button(p, _("Split"), LV_PCT(100), 34, 7);
 +    shamir.splitStatus = text(p, "");
 +
@@ -914,6 +915,7 @@
 +
 +    // assemble: the shares, then the secret
 +    p = page(eShamirAssemble);
++    text(p, _("Hold sym for the digits and the - printed above the keys."));
 +    for (int i = 0; i < shamirMaxShares; i++) {
 +        lv_obj_t *field = shamir.shareField[i] = lv_textarea_create(p);
 +        lv_textarea_set_accepted_chars(field, "0123456789abcdefABCDEF- ");
@@ -956,7 +958,7 @@
  // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
  // (tftSetup.cpp), absent elsewhere
  void setClockTime(uint32_t utc) __attribute__((weak));
-@@ -14250,6 +15170,7 @@ void TFTView_320x240::init_screens(void)
+@@ -14250,6 +15172,7 @@ void TFTView_320x240::init_screens(void)
      createCurrencyButton();
      createUnitButton();
      createTimerButton();
@@ -964,7 +966,7 @@
      createAlarmButton();
      createGpsLoggerButton();
      // the games, and the tools for cryptography, each in a folder
-@@ -14268,6 +15189,7 @@ void TFTView_320x240::init_screens(void)
+@@ -14268,6 +15191,7 @@ void TFTView_320x240::init_screens(void)
      createEcdhButton();
      createDhButton();
      createRsaButton();

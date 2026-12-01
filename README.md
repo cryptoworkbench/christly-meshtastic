@@ -107,6 +107,8 @@ The **Shamir** app in the Crypto folder splits a secret into shares, so that it 
 - **Split secret**: choose how many shares to make (2–9) and how many are needed to get the secret back (2 up to that number), enter the secret (up to 32 characters) and press Split. The shares are listed to write down, each like `3-1-632f 5dc4 2795 …`: the number of shares needed, the share's number and the share itself in hex. Done (or Esc) forgets the secret and the shares.
 - **Assemble secret**: choose how many shares you have, type them in (Enter goes to the next one) and press Assemble to get the secret back. The app says when there are fewer shares than needed, when a share is typed in twice or is from another split, and, through a check that is split along with the secret, when a share is mistyped.
 
+Both pages remind you that on the T-Deck keyboard the digits and symbols printed above the keys are typed by holding `sym`.
+
 It is the standard scheme over GF(256): each byte of the secret is the constant term of a random polynomial of degree one less than the number of shares needed, and share *i* holds the polynomials' values at *i*. The random numbers come from the ESP32's hardware random number generator, which is truly random while Bluetooth or Wi-Fi is on (with both off it is weaker). The secret and the shares are only kept on the screen, never stored, and are cleared when the app is closed.
 
 ### Timer
