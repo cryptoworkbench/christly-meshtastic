@@ -1,0 +1,24 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -18304,6 +18304,8 @@
+     } else if (event_code == LV_EVENT_LONG_PRESSED && THIS->activeSettings == eNone) {
+         input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::Unknown);
+         lv_obj_remove_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
++        // WiFi may have been switched since the URL field was last shown
++        THIS->showUrlInputArea(TileProvider::providers().empty());
+         THIS->setInputGroup(THIS->defaultPanelGroup);
+         lv_group_focus_obj(objects.map_brightness_slider);
+         ignoreClicked = true;
+@@ -19816,6 +19818,12 @@
+ 
+ void TFTView_320x240::showUrlInputArea(bool show)
+ {
++    // tiles are only downloaded from the URL template over WiFi, so without it the field has no use
++    if (!db.config.network.wifi_enabled) {
++        lv_obj_add_flag(objects.map_url_panel, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_add_flag(objects.map_url_dropdown, LV_OBJ_FLAG_HIDDEN);
++        return;
++    }
+     if (show) {
+         lv_obj_remove_flag(objects.map_url_panel, LV_OBJ_FLAG_HIDDEN);
+         lv_obj_add_flag(objects.map_url_dropdown, LV_OBJ_FLAG_HIDDEN);
