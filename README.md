@@ -96,6 +96,10 @@ The **Units** app converts both ways between miles and kilometres, °F and °C, 
 
 The **Mod exp** app (a yellow xⁿ over a blue ≡, the congruence sign of Finite Groups) computes `b ^ e % m` while you type, with the left-to-right square-and-multiply algorithm. Base and exponent take up to 10 digits; the modulus can be up to 4294967295 (32 bits, so every product fits in 64 bits). A tap on a field opens an on-screen number keyboard; on the T-Deck keyboard the same number keys work as in the currency converter, Enter goes to the next field and Esc closes.
 
+### RSA
+
+**RSA** (in the Crypto folder) lists the key pairs (e, d) for two primes p and q, and encrypts and decrypts a number m with the chosen pair. p and q aren't typed in: a tap on either (or Enter, or a digit, on the T-Deck keyboard) opens two reels of the primes up to 65535, as on a slot machine, seen from the side, with n = pq and φ(n) under them. A reel turns by dragging (it runs on and settles on a prime), a prime a step with the trackball, or to the first prime from a number typed (W E R S D F Z X C and Space are 1–9 and 0; a pause starts a new number); Left and Right go between the reels. OK or Enter takes the two primes, Cancel or Esc keeps p and q.
+
 ### Shamir's secret sharing
 
 The **Shamir** app in the Crypto folder splits a secret into shares, so that it can be kept by several people or in several places: any chosen number of the shares give the secret back, and fewer tell nothing about it. It first asks what to do:
