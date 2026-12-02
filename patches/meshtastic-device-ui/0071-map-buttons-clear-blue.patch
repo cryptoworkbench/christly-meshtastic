@@ -1,0 +1,16 @@
+--- a/generated/ui_320x240/styles.c
++++ b/generated/ui_320x240/styles.c
+@@ -997,9 +997,10 @@
+ 
+ void init_style_map_arrow_style_MAIN_DEFAULT(lv_style_t *style) {
+     lv_style_set_bg_opa(style, 0);
+-    lv_style_set_bg_image_recolor_opa(style, 180);
+-    lv_style_set_bg_image_opa(style, 180);
+-    lv_style_set_bg_image_recolor(style, lv_color_hex(0x011689));
++    // fully opaque clear blue, the half transparent navy was hard to see on the map
++    lv_style_set_bg_image_recolor_opa(style, 255);
++    lv_style_set_bg_image_opa(style, 255);
++    lv_style_set_bg_image_recolor(style, lv_color_hex(0x1e6bff));
+ };
+ 
+ lv_style_t *get_style_map_arrow_style_MAIN_DEFAULT() {
