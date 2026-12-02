@@ -1,0 +1,60 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -62,7 +62,7 @@
+     const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
+     void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
+     void enableGps(void);
+-    // keyboard keys that move or zoom the map directly, whatever has the focus; true when the key was used
++    // keyboard keys that move, zoom or pick the map directly, whatever has the focus; true when the key was used
+     static bool mapKey(lv_indev_t *indev, uint32_t key);
+ 
+     // methods to update view
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -18178,17 +18178,42 @@
+ 
+ /**
+  * @brief on the map, W A S D and the vi keys H J K L move it and + - zoom it, whatever has the keypad focus
+- *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back
++ *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back;
++ *        M opens the map menu with its list of maps
+  */
+ bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
+ {
+     if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
+         return false;
+-    // the keys stay letters in the button menu, the map menu and the map's URL field
++    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M do
+     lv_group_t *group = lv_indev_get_group(indev);
+     lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
+-    if (group == groups.mainButtons || !lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN) ||
+-        (focused && lv_obj_has_class(focused, &lv_textarea_class)))
++    if (group == groups.mainButtons || (focused && lv_obj_has_class(focused, &lv_textarea_class)))
++        return false;
++    // M (also with Shift, Alt, or sym, which types the . printed on it) opens the map menu with the map list
++    // dropped down, as a long press on the map button does; again it closes the list
++    if (key == 'm' || key == 'M' || key == '.') {
++        lv_obj_t *dropdown = objects.map_style_dropdown;
++        if (lv_dropdown_is_open(dropdown)) {
++            lv_dropdown_close(dropdown);
++            return true;
++        }
++        if (lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN)) {
++            input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::Unknown);
++            lv_obj_remove_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
++            gui->showUrlInputArea(TileProvider::providers().empty());
++            gui->setInputGroup(gui->defaultPanelGroup);
++        }
++        ILOG_DEBUG("mapKey '%c' opens the map list", (char)key);
++        if (lv_obj_has_flag(dropdown, LV_OBJ_FLAG_HIDDEN)) { // no maps on the SD card
++            lv_group_focus_obj(objects.map_brightness_slider);
++            return true;
++        }
++        lv_group_focus_obj(dropdown);
++        lv_dropdown_open(dropdown);
++        return true;
++    }
++    if (!lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN))
+         return false;
+ 
+     lv_obj_t *button = nullptr; // the map button whose click does it
