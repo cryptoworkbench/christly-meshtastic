@@ -1,0 +1,88 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -62,6 +62,8 @@
+     const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
+     void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
+     void enableGps(void);
++    // keyboard keys that move or zoom the map directly, whatever has the focus; true when the key was used
++    static bool mapKey(lv_indev_t *indev, uint32_t key);
+ 
+     // methods to update view
+     void setMyInfo(uint32_t nodeNum, meshtastic_MyNodeInfo_device_id_t device_id) override;
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -182,6 +182,8 @@
+ 
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
++    if (TFTView_320x240::mapKey(indev, key))
++        return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+     bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
+     if (!slide && !up && key != 's' && key != 'S' && key != 'j' && key != 'J')
+@@ -209,6 +211,8 @@
+             hook.sent = focusKey(indev, data->key);
+         }
+         data->key = hook.sent;
++        if (!hook.sent) // a key that was used up isn't passed on
++            data->state = LV_INDEV_STATE_RELEASED;
+     } else {
+         if (hook.key && (data->key == hook.key || data->key == 0))
+             data->key = hook.sent;
+@@ -18172,6 +18176,56 @@
+         lv_obj_add_flag(objects.zoom_slider, LV_OBJ_FLAG_HIDDEN);
+ }
+ 
++/**
++ * @brief on the map, W A S D and the vi keys H J K L move it and + - zoom it, whatever has the keypad focus
++ *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back
++ */
++bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
++{
++    if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
++        return false;
++    // the keys stay letters in the button menu, the map menu and the map's URL field
++    lv_group_t *group = lv_indev_get_group(indev);
++    lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
++    if (group == groups.mainButtons || !lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN) ||
++        (focused && lv_obj_has_class(focused, &lv_textarea_class)))
++        return false;
++
++    lv_obj_t *button = nullptr; // the map button whose click does it
++    switch (key >= 'A' && key <= 'Z' ? key + ('a' - 'A') : key) {
++    case 'w':
++    case 'k':
++        button = objects.arrow_up_button;
++        break;
++    case 's':
++    case 'j':
++        button = objects.arrow_down_button;
++        break;
++    case 'a':
++    case 'h':
++        button = objects.arrow_left_button;
++        break;
++    case 'd':
++    case 'l':
++        button = objects.arrow_right_button;
++        break;
++    case '+':
++        button = objects.zoom_in_button;
++        break;
++    case '-':
++        button = objects.zoom_out_button;
++        break;
++    default:
++        return false;
++    }
++    ILOG_DEBUG("mapKey '%c' (buttons %s)", (char)key,
++               lv_obj_has_flag(objects.navigation_panel, LV_OBJ_FLAG_HIDDEN) ? "hidden" : "shown");
++    if (lv_obj_has_flag(objects.navigation_panel, LV_OBJ_FLAG_HIDDEN))
++        gui->showMapControls(true);
++    lv_obj_send_event(button, LV_EVENT_CLICKED, nullptr);
++    return true;
++}
++
+ void TFTView_320x240::ui_event_MapPanel(lv_event_t *e)
+ {
+     using input_policy::FocusSemantic;
