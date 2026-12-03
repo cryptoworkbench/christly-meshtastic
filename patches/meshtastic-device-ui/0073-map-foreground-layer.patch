@@ -1,0 +1,645 @@
+--- a/include/graphics/map/MapPanel.h
++++ b/include/graphics/map/MapPanel.h
+@@ -59,6 +59,9 @@
+     void setHomeLocationImage(lv_obj_t *img);
+     void setGpsPositionImage(lv_obj_t *img);
+     void setNoTileImage(const lv_image_dsc_t *img_src);
++    // a second map drawn over the tiles (none: no second map), and its opacity
++    void setOverlay(MapTile::OverlayLoader loader);
++    void setOverlayOpa(lv_opa_t opa);
+     void forceRedraw(bool onlyObjects = false);
+     bool redrawComplete(void) { return redrawCompleted; }
+     // for debugging
+--- a/include/graphics/map/MapTile.h
++++ b/include/graphics/map/MapTile.h
+@@ -1,6 +1,7 @@
+ #include "graphics/map/OSMTiles.h"
+ #include "lvgl.h"
+ #include "stdint.h"
++#include <functional>
+ 
+ /**
+  * Map tile graphical element. Creates and loads a tile image using the OSMTile provider.
+@@ -21,11 +22,21 @@
+     void removeImage(void);
+     ~MapTile();
+ 
++    // a second map drawn over the tiles: loads the image of tile zoom/x/y into img, false if there is none
++    using OverlayLoader = std::function<bool(uint8_t zoom, uint32_t x, uint32_t y, lv_obj_t *img)>;
++    static OverlayLoader overlayLoader; // none: no second map
++    static lv_opa_t overlayOpa;         // opacity of the second map
++    void setOverlayOpa(lv_opa_t opa);
++
+     bool isPending = false; // enqueued in AsyncTileLoader, result not yet applied
+ 
+   protected:
+-    int16_t x;     // x-pos in parent panel
+-    int16_t y;     // y-pos in parent panel
+-    lv_obj_t *img; // lvgl tile image
+-    lv_obj_t *lbl; // debug label
++    void loadOverlay(lv_obj_t *p);
++    static void deleteImage(lv_obj_t *image);
++
++    int16_t x;         // x-pos in parent panel
++    int16_t y;         // y-pos in parent panel
++    lv_obj_t *img;     // lvgl tile image
++    lv_obj_t *lbl;     // debug label
++    lv_obj_t *overlay; // lvgl image of the second map's tile, over img
+ };
+\ No newline at end of file
+--- a/include/graphics/map/PMTileService.h
++++ b/include/graphics/map/PMTileService.h
+@@ -22,6 +22,9 @@
+     bool load(const char *name, void *img) override;
+     bool save(const char *name, void *img, size_t len) override;
+ 
++    // serve the archive of this style instead of the selected one (empty: the selected one)
++    void setStyle(const char *style);
++
+   protected:
+     // the archive tracks the selected style and the storage mount; reopens when either changes
+     bool openArchive(void);
+@@ -36,6 +39,7 @@
+     ITileService *fallback;
+     std::unique_ptr<IFile> archive;
+     char openedStyle[MapTileSettings::TILE_STYLE_SIZE];
++    char fixedStyle[MapTileSettings::TILE_STYLE_SIZE]; // style set with setStyle()
+     uint32_t openedGeneration;
+     bool archiveValid;
+ 
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -13,6 +13,7 @@
+ #include <string>
+ 
+ class MapPanel;
++class PMTileService;
+ class TFTView_Debug;
+ class IStorage;
+ struct StorageInfo;
+@@ -670,6 +671,16 @@
+     static void ui_event_lockGps(lv_event_t *e);
+     static void ui_event_mapBrightnessSlider(lv_event_t *e);
+     static void ui_event_mapContrastSlider(lv_event_t *e);
++    // map menu: the Background (selected style) and Foreground map lists; the foreground map is drawn over
++    // the background one with an opacity; the brightness and contrast sliders only show when asked for
++    void createMapLayerMenu(void);
++    void layoutMapMenu(void);
++    void openMapMenu(lv_obj_t *focus);
++    lv_obj_t *mapMenuFirst(void);
++    void showMapSliders(bool show);
++    void setForegroundMap(const char *style, bool store);
++    void setForegroundOpacity(int32_t percent, bool store);
++    static void ui_event_map_foreground_dropdown(lv_event_t *e);
+     static void ui_event_mapNodeButton(lv_event_t *e);
+     static void ui_event_chatNodeButton(lv_event_t *e);
+     static void ui_event_positionButton(lv_event_t *e);
+@@ -733,6 +744,9 @@
+     lv_obj_t *qr;                                         // qr code
+     lv_obj_t *aboutPublicKey = nullptr;                   // public key line in the about panel
+     MapPanel *map = nullptr;                              // map
++    PMTileService *foregroundService = nullptr;           // tiles of the foreground map
++    std::string foregroundStyle;                          // foreground map ("": none)
++    int32_t foregroundOpacity = 50;                       // foreground map's opacity in percent
+     std::unordered_map<uint32_t, lv_obj_t *> nodeObjects; // nodeObjects displayed on map
+     struct ShortName4 {
+         char value[5];
+--- a/source/graphics/map/MapPanel.cpp
++++ b/source/graphics/map/MapPanel.cpp
+@@ -572,6 +572,19 @@
+     noTileImage = img_src;
+ }
+ 
++void MapPanel::setOverlay(MapTile::OverlayLoader loader)
++{
++    MapTile::overlayLoader = loader;
++    needsRedraw = true;
++}
++
++void MapPanel::setOverlayOpa(lv_opa_t opa)
++{
++    MapTile::overlayOpa = opa;
++    for (auto &it : tiles)
++        it.second->setOverlayOpa(opa);
++}
++
+ void MapPanel::forceRedraw(bool onlyObjects)
+ {
+     if (onlyObjects) {
+--- a/source/graphics/map/MapTile.cpp
++++ b/source/graphics/map/MapTile.cpp
+@@ -11,8 +11,11 @@
+ 
+ OSMTiles<lv_obj_t> *osm = nullptr;
+ 
++MapTile::OverlayLoader MapTile::overlayLoader;
++lv_opa_t MapTile::overlayOpa = LV_OPA_50;
++
+ MapTile::MapTile(uint32_t xTile, uint32_t yTile)
+-    : OSMTiles<lv_obj_t>::Tile(xTile, yTile, MapTileSettings::getZoomLevel()), img(nullptr), lbl(nullptr)
++    : OSMTiles<lv_obj_t>::Tile(xTile, yTile, MapTileSettings::getZoomLevel()), img(nullptr), lbl(nullptr), overlay(nullptr)
+ {
+     // singleton should be already created
+     assert(osm != nullptr);
+@@ -59,15 +62,42 @@
+             lv_label_set_text_fmt(lbl, "(%d/%d/%d)", MapTileSettings::getZoomLevel(), xTile, yTile);
+         }
+     }
++    loadOverlay(p);
+     return result;
+ }
+ 
++/**
++ * put the second map's tile over this one, if there is a second map and it has this tile
++ */
++void MapTile::loadOverlay(lv_obj_t *p)
++{
++    if (!overlayLoader)
++        return;
++    overlay = lv_image_create(p);
++    lv_obj_set_pos(overlay, x, y);
++    lv_obj_set_size(overlay, MapTileSettings::getTileSize(), MapTileSettings::getTileSize());
++    lv_obj_remove_flag(overlay, lv_obj_flag_t(LV_OBJ_FLAG_CLICK_FOCUSABLE | LV_OBJ_FLAG_CLICKABLE));
++    lv_obj_set_style_opa(overlay, overlayOpa, (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
++    if (!overlayLoader(zoomLevel, xTile, yTile, overlay)) {
++        deleteImage(overlay);
++        overlay = nullptr;
++    }
++}
++
++void MapTile::setOverlayOpa(lv_opa_t opa)
++{
++    if (overlay)
++        lv_obj_set_style_opa(overlay, opa, (lv_style_selector_t)LV_PART_MAIN | (lv_style_selector_t)LV_STATE_DEFAULT);
++}
++
+ bool MapTile::move(int16_t posx, int16_t posy)
+ {
+     x += posx;
+     y += posy;
+     if (img)
+         lv_obj_set_pos(img, x, y);
++    if (overlay)
++        lv_obj_set_pos(overlay, x, y);
+     if (MapTileSettings::getDebug()) {
+         lv_label_set_text_fmt(lbl, "(%d/%d/%d) -> %d,%d", MapTileSettings::getZoomLevel(), xTile, yTile, x, y);
+     }
+@@ -112,10 +142,22 @@
+ 
+ void MapTile::removeImage(void)
+ {
++    if (overlay) {
++        deleteImage(overlay);
++        overlay = nullptr;
++    }
+     if (!img) {
+         return;
+     }
++    deleteImage(img);
++    img = nullptr;
++}
+ 
++/**
++ * delete a tile image object, and its image if the tile owns it
++ */
++void MapTile::deleteImage(lv_obj_t *img)
++{
+     const void *src = lv_image_get_src(img);
+     /* clear the source first so LVGL stops referencing it */
+     lv_image_set_src(img, NULL);
+@@ -137,7 +179,6 @@
+     }
+ 
+     lv_obj_delete(img);
+-    img = nullptr;
+ }
+ 
+ MapTile::~MapTile()
+--- a/source/graphics/map/PMTileService.cpp
++++ b/source/graphics/map/PMTileService.cpp
+@@ -9,14 +9,20 @@
+     : ITileService(nullptr), storage(storage), fallback(fb), openedGeneration(0), archiveValid(false), pmHeader{}
+ {
+     openedStyle[0] = '\0';
++    fixedStyle[0] = '\0';
+     memset(cachedDirOffset, 0, sizeof(cachedDirOffset));
+     initPNGDecoder();
+ }
+ 
+-static bool archivePathForStyle(char *dst, size_t dstSize)
++void PMTileService::setStyle(const char *style)
++{
++    MapTileSettings::styleToDir(style, fixedStyle, sizeof(fixedStyle));
++}
++
++static bool archivePathForStyle(const char *style, char *dst, size_t dstSize)
+ {
+     char dir[MapTileSettings::TILE_STYLE_SIZE];
+-    MapTileSettings::styleToDir(MapTileSettings::getTileStyle(), dir, sizeof(dir));
++    MapTileSettings::styleToDir(style, dir, sizeof(dir));
+     if (!dir[0])
+         return false;
+     int len = snprintf(dst, dstSize, "%s/%s/%s%s", MapTileSettings::getPrefix(), dir, dir, MapTileSettings::PMTILES_EXTENSION);
+@@ -32,7 +38,8 @@
+ bool PMTileService::load(const char *name, void *img)
+ {
+     uint32_t z, x, y;
+-    if (MapTileSettings::isPMTiles() && parseZXY(name, z, x, y) && openArchive() && loadFromArchive(z, x, y, img)) {
++    if ((fixedStyle[0] || MapTileSettings::isPMTiles()) && parseZXY(name, z, x, y) && openArchive() &&
++        loadFromArchive(z, x, y, img)) {
+         return true;
+     }
+     return fallback ? fallback->load(name, img) : false;
+@@ -79,7 +86,7 @@
+ 
+ bool PMTileService::openArchive(void)
+ {
+-    const char *style = MapTileSettings::getTileStyle();
++    const char *style = fixedStyle[0] ? fixedStyle : MapTileSettings::getTileStyle();
+     if (openedStyle[0] && strcmp(openedStyle, style) == 0 && openedGeneration == storage.generation()) {
+         return archiveValid;
+     }
+@@ -89,7 +96,7 @@
+     openedGeneration = storage.generation();
+ 
+     char fname[128];
+-    if (!archivePathForStyle(fname, sizeof(fname))) {
++    if (!archivePathForStyle(style, fname, sizeof(fname))) {
+         ILOG_ERROR("Invalid pmtiles style: %s", style);
+         return false;
+     }
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -17696,6 +17696,7 @@
+     lv_obj_add_event_cb(objects.map_url_dropdown, ui_event_map_url_dropdown, LV_EVENT_VALUE_CHANGED, NULL);
+     lv_obj_add_event_cb(objects.map_url_textarea, ui_event_map_url_textarea, LV_EVENT_KEY, NULL);
+     lv_obj_add_event_cb(objects.map_url_textarea, ui_event_map_url_textarea, LV_EVENT_READY, NULL);
++    createMapLayerMenu();
+ 
+     // tools buttons
+     lv_obj_add_event_cb(objects.tools_mesh_detector_button, ui_event_mesh_detector, LV_EVENT_CLICKED, 0);
+@@ -18179,40 +18180,52 @@
+ /**
+  * @brief on the map, W A S D and the vi keys H J K L move it and + - zoom it, whatever has the keypad focus
+  *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back;
+- *        M opens the map menu with its list of maps
++ *        M opens the map menu with its list of maps, B shows its brightness and contrast sliders, Q and E fade
++ *        the foreground map out and in
+  */
+ bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
+ {
+     if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
+         return false;
+-    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M do
++    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B Q E do
+     lv_group_t *group = lv_indev_get_group(indev);
+     lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
+     if (group == groups.mainButtons || (focused && lv_obj_has_class(focused, &lv_textarea_class)))
+         return false;
+-    // M (also with Shift, Alt, or sym, which types the . printed on it) opens the map menu with the map list
+-    // dropped down, as a long press on the map button does; again it closes the list
++    // M (also with Shift, Alt, or sym, which types the . printed on it) opens the map menu with the background
++    // map list dropped down; again it closes the list
+     if (key == 'm' || key == 'M' || key == '.') {
+         lv_obj_t *dropdown = objects.map_style_dropdown;
+         if (lv_dropdown_is_open(dropdown)) {
+             lv_dropdown_close(dropdown);
+             return true;
+         }
+-        if (lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN)) {
+-            input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::Unknown);
+-            lv_obj_remove_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+-            gui->showUrlInputArea(TileProvider::providers().empty());
+-            gui->setInputGroup(gui->defaultPanelGroup);
+-        }
+         ILOG_DEBUG("mapKey '%c' opens the map list", (char)key);
+         if (lv_obj_has_flag(dropdown, LV_OBJ_FLAG_HIDDEN)) { // no maps on the SD card
+-            lv_group_focus_obj(objects.map_brightness_slider);
++            gui->openMapMenu(gui->mapMenuFirst());
+             return true;
+         }
+-        lv_group_focus_obj(dropdown);
++        gui->openMapMenu(dropdown);
+         lv_dropdown_open(dropdown);
+         return true;
+     }
++    // B shows or hides the map's brightness and contrast sliders (in the map menu, opening it if needed)
++    if (key == 'b' || key == 'B') {
++        const bool show = lv_obj_has_flag(objects.map_brightness_slider, LV_OBJ_FLAG_HIDDEN) ||
++                          lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
++        gui->showMapSliders(show);
++        gui->openMapMenu(show ? objects.map_brightness_slider
++                              : (focused == objects.map_brightness_slider || focused == objects.map_contrast_slider
++                                     ? gui->mapMenuFirst()
++                                     : focused));
++        return true;
++    }
++    // Q and E make the foreground map more transparent and more opaque
++    if (key == 'q' || key == 'Q' || key == 'e' || key == 'E') {
++        const bool fade = key == 'q' || key == 'Q';
++        gui->setForegroundOpacity(gui->foregroundOpacity + (fade ? -10 : 10), true);
++        return true;
++    }
+     if (!lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN))
+         return false;
+ 
+@@ -18381,12 +18394,7 @@
+         }
+         lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+     } else if (event_code == LV_EVENT_LONG_PRESSED && THIS->activeSettings == eNone) {
+-        input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::Unknown);
+-        lv_obj_remove_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
+-        // WiFi may have been switched since the URL field was last shown
+-        THIS->showUrlInputArea(TileProvider::providers().empty());
+-        THIS->setInputGroup(THIS->defaultPanelGroup);
+-        lv_group_focus_obj(objects.map_brightness_slider);
++        THIS->openMapMenu(THIS->mapMenuFirst());
+         ignoreClicked = true;
+     }
+ }
+@@ -19774,6 +19782,241 @@
+     lv_obj_set_style_opa(objects.raw_map_panel, ct, LV_PART_MAIN);
+ }
+ 
++static lv_obj_t *mapBackgroundLabel = nullptr;    // "Background" over the map style list
++static lv_obj_t *mapForegroundLabel = nullptr;    // "Foreground" over the foreground map list
++static lv_obj_t *mapForegroundDropdown = nullptr; // None and the maps on the SD card
++static lv_obj_t *mapOpacityLabel = nullptr;       // the foreground's opacity, shown for a moment after Q or E
++static lv_timer_t *mapOpacityTimer = nullptr;
++static const char *foregroundFile = "/prefs/mapfore.dat"; // foreground opacity (one byte, percent), then its map
++
++static void storeForeground(int32_t opacity, const std::string &style)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(foregroundFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", foregroundFile);
++        return;
++    }
++    const uint8_t opa = opacity;
++    file.write(&opa, 1);
++    file.write((const uint8_t *)style.c_str(), style.size());
++    file.close();
++}
++
++static void loadForeground(int32_t &opacity, std::string &style)
++{
++    File file = fileSystem.open(foregroundFile, "r");
++    if (!file)
++        return;
++    uint8_t opa = 0;
++    char name[MapTileSettings::TILE_STYLE_SIZE] = {};
++    if (file.read(&opa, 1) == 1)
++        opacity = LV_MIN(opa, 100);
++    const int len = file.read((uint8_t *)name, sizeof(name) - 1);
++    file.close();
++    style = len > 0 ? std::string(name, len) : std::string();
++}
++
++static lv_obj_t *mapMenuLabel(const char *text)
++{
++    lv_obj_t *label = lv_label_create(objects.map_osd_panel);
++    lv_obj_set_size(label, LV_PCT(78), LV_SIZE_CONTENT);
++    lv_obj_set_style_align(label, LV_ALIGN_TOP_MID, LV_PART_MAIN);
++    lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN);
++    lv_obj_set_style_bg_opa(label, 220, LV_PART_MAIN);
++    lv_obj_set_style_pad_hor(label, 4, LV_PART_MAIN);
++    lv_obj_set_style_radius(label, 3, LV_PART_MAIN);
++    lv_label_set_text(label, text);
++    return label;
++}
++
++/**
++ * @brief adds the Background and Foreground labels and the foreground map list to the map menu, and hides
++ *        its brightness and contrast sliders (B shows them)
++ */
++void TFTView_320x240::createMapLayerMenu(void)
++{
++    mapBackgroundLabel = mapMenuLabel(_("Background"));
++    mapForegroundLabel = mapMenuLabel(_("Foreground"));
++    mapForegroundDropdown = lv_dropdown_create(objects.map_osd_panel);
++    lv_obj_set_size(mapForegroundDropdown, LV_PCT(78), LV_SIZE_CONTENT);
++    lv_dropdown_set_options(mapForegroundDropdown, _("None"));
++    lv_obj_add_flag(mapForegroundDropdown, LV_OBJ_FLAG_EVENT_BUBBLE);
++    lv_obj_remove_flag(mapForegroundDropdown, LV_OBJ_FLAG_GESTURE_BUBBLE);
++    add_style_drop_down_style(mapForegroundDropdown);
++    lv_obj_set_style_align(mapForegroundDropdown, LV_ALIGN_TOP_MID, LV_PART_MAIN);
++    lv_obj_set_style_pad_top(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_set_style_pad_bottom(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_set_style_pad_left(mapForegroundDropdown, 4, LV_PART_MAIN);
++    lv_obj_set_style_pad_row(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_set_style_pad_column(mapForegroundDropdown, 2, LV_PART_MAIN);
++    lv_obj_add_event_cb(mapForegroundDropdown, ui_event_map_foreground_dropdown, LV_EVENT_VALUE_CHANGED, NULL);
++
++    // focus in the order shown: background list, foreground list, sliders, URL
++    lv_group_t *group = lv_obj_get_group(objects.map_style_dropdown);
++    if (group) {
++        for (lv_obj_t *obj : {objects.map_style_dropdown, mapForegroundDropdown, objects.map_brightness_slider,
++                              objects.map_contrast_slider, objects.map_url_dropdown, objects.map_url_textarea,
++                              objects.keyboard_button_12}) {
++            if (obj != mapForegroundDropdown && lv_obj_get_group(obj) != group)
++                continue;
++            if (lv_obj_get_group(obj))
++                lv_group_remove_obj(obj);
++            lv_group_add_obj(group, obj);
++        }
++    }
++
++    mapOpacityLabel = lv_label_create(lv_obj_get_parent(objects.map_osd_panel));
++    lv_obj_set_size(mapOpacityLabel, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++    lv_obj_set_align(mapOpacityLabel, LV_ALIGN_CENTER);
++    lv_obj_set_style_bg_color(mapOpacityLabel, lv_color_black(), LV_PART_MAIN);
++    lv_obj_set_style_bg_opa(mapOpacityLabel, 180, LV_PART_MAIN);
++    lv_obj_set_style_text_color(mapOpacityLabel, lv_color_white(), LV_PART_MAIN);
++    lv_obj_set_style_pad_all(mapOpacityLabel, 6, LV_PART_MAIN);
++    lv_obj_set_style_radius(mapOpacityLabel, 4, LV_PART_MAIN);
++    lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_flag(mapOpacityLabel, LV_OBJ_FLAG_CLICKABLE);
++
++    showMapSliders(false);
++}
++
++/**
++ * @brief stacks the map menu's rows from the top, leaving out the hidden ones: Background, its list,
++ *        Foreground, its list, the brightness and contrast sliders, and the URL list or field
++ */
++void TFTView_320x240::layoutMapMenu(void)
++{
++    // the labels look like the lists under them, in the current theme
++    const bool lists = !lv_obj_has_flag(objects.map_style_dropdown, LV_OBJ_FLAG_HIDDEN);
++    for (lv_obj_t *label : {mapBackgroundLabel, mapForegroundLabel}) {
++        lv_obj_set_style_bg_color(label, lv_obj_get_style_bg_color(objects.map_style_dropdown, LV_PART_MAIN), LV_PART_MAIN);
++        lv_obj_set_style_text_color(label, lv_obj_get_style_text_color(objects.map_style_dropdown, LV_PART_MAIN),
++                                    LV_PART_MAIN);
++        lv_obj_set_flag(label, LV_OBJ_FLAG_HIDDEN, !lists);
++    }
++    lv_obj_set_flag(mapForegroundDropdown, LV_OBJ_FLAG_HIDDEN, !lists);
++
++    lv_obj_update_layout(objects.map_osd_panel);
++    int32_t y = 0;
++    for (lv_obj_t *row : {mapBackgroundLabel, objects.map_style_dropdown, mapForegroundLabel, mapForegroundDropdown,
++                          objects.map_brightness_slider, objects.map_contrast_slider}) {
++        if (lv_obj_has_flag(row, LV_OBJ_FLAG_HIDDEN))
++            continue;
++        if (lv_obj_has_class(row, &lv_slider_class)) {
++            lv_obj_set_y(row, y + 9); // room for the knob
++            y += 26;
++        } else {
++            lv_obj_set_y(row, y);
++            y += lv_obj_get_height(row) + (lv_obj_has_class(row, &lv_label_class) ? 1 : 4);
++        }
++    }
++    // only one of the URL list and the URL field shows
++    lv_obj_set_y(objects.map_url_dropdown, y);
++    lv_obj_set_y(objects.map_url_panel, y);
++    lv_obj_set_height(objects.map_osd_panel, LV_MAX(180, y + LV_MAX(lv_obj_get_height(objects.map_url_dropdown),
++                                                                   lv_obj_get_height(objects.map_url_panel)) + 2));
++}
++
++/**
++ * @brief opens the map menu (as a long press on the map button does) with the focus on focus
++ */
++void TFTView_320x240::openMapMenu(lv_obj_t *focus)
++{
++    input_policy::InputContextState::instance().setFocusSemantic(input_policy::FocusSemantic::Unknown);
++    lv_obj_remove_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
++    // WiFi may have been switched since the URL field was last shown
++    showUrlInputArea(TileProvider::providers().empty());
++    setInputGroup(defaultPanelGroup);
++    layoutMapMenu();
++    lv_group_focus_obj(focus ? focus : mapMenuFirst());
++}
++
++/**
++ * @brief the map menu's first item: the background map list, or without maps the brightness slider (shown)
++ */
++lv_obj_t *TFTView_320x240::mapMenuFirst(void)
++{
++    if (!lv_obj_has_flag(objects.map_style_dropdown, LV_OBJ_FLAG_HIDDEN))
++        return objects.map_style_dropdown;
++    showMapSliders(true);
++    return objects.map_brightness_slider;
++}
++
++void TFTView_320x240::showMapSliders(bool show)
++{
++    lv_obj_set_flag(objects.map_brightness_slider, LV_OBJ_FLAG_HIDDEN, !show);
++    lv_obj_set_flag(objects.map_contrast_slider, LV_OBJ_FLAG_HIDDEN, !show);
++    layoutMapMenu();
++}
++
++/**
++ * @brief draws the map style (directory name) over the background map, or no foreground map for ""
++ */
++void TFTView_320x240::setForegroundMap(const char *style, bool store)
++{
++    foregroundStyle = style ? style : "";
++    if (map) {
++        if (foregroundStyle.empty() || !storage) {
++            map->setOverlay(nullptr);
++        } else {
++            if (!foregroundService)
++                foregroundService = new PMTileService(*storage, new StorageTileService(*storage));
++            foregroundService->setStyle(foregroundStyle.c_str());
++            char dir[MapTileSettings::TILE_STYLE_SIZE];
++            MapTileSettings::styleToDir(foregroundStyle.c_str(), dir, sizeof(dir));
++            map->setOverlay([this, tileDir = std::string(dir)](uint8_t zoom, uint32_t x, uint32_t y, lv_obj_t *img) {
++                char name[IMG_PATH_LEN];
++                snprintf(name, sizeof(name), "%s/%s/%u/%u/%u.%s", MapTileSettings::getPrefix(), tileDir.c_str(),
++                         (unsigned)zoom, (unsigned)x, (unsigned)y, MapTileSettings::getTileFormat());
++                return foregroundService->load(name, img);
++            });
++        }
++        map->setOverlayOpa(foregroundOpacity * 255 / 100);
++    }
++    if (store)
++        storeForeground(foregroundOpacity, foregroundStyle);
++}
++
++/**
++ * @brief sets the foreground map's opacity (0-100%); store: changed by the user, so it is saved and shown
++ *        for a moment
++ */
++void TFTView_320x240::setForegroundOpacity(int32_t percent, bool store)
++{
++    if (store && foregroundStyle.empty()) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++    } else {
++        foregroundOpacity = LV_CLAMP(0, percent, 100);
++        if (map)
++            map->setOverlayOpa(foregroundOpacity * 255 / 100);
++        lv_label_set_text_fmt(mapOpacityLabel, _("Foreground %d%%"), (int)foregroundOpacity);
++        if (store)
++            storeForeground(foregroundOpacity, foregroundStyle);
++    }
++    if (!store)
++        return;
++    lv_obj_remove_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(mapOpacityLabel);
++    if (!mapOpacityTimer) {
++        mapOpacityTimer = lv_timer_create(
++            [](lv_timer_t *timer) {
++                lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++                lv_timer_pause(timer);
++            },
++            1500, nullptr);
++    }
++    lv_timer_reset(mapOpacityTimer);
++    lv_timer_resume(mapOpacityTimer);
++}
++
++void TFTView_320x240::ui_event_map_foreground_dropdown(lv_event_t *e)
++{
++    char style[MapTileSettings::TILE_STYLE_SIZE];
++    lv_dropdown_get_selected_str(mapForegroundDropdown, style, sizeof(style));
++    THIS->setForegroundMap(lv_dropdown_get_selected(mapForegroundDropdown) == 0 ? "" : style, true);
++    lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN);
++}
++
+ void TFTView_320x240::ui_event_map_style_dropdown(lv_event_t *e)
+ {
+     static_assert(MapTileSettings::STYLE_NAME_MAX < sizeof(meshtastic_Map::style),
+@@ -20465,6 +20708,7 @@
+         map->setBackupService(new AsyncTileService(new URLService(saveTile)));
+ #endif
+         mapFilterPublicationValid = false;
++        loadForeground(foregroundOpacity, foregroundStyle); // applied once the maps on the SD card are known
+         map->setHomeLocationImage(objects.home_location_image);
+         lv_obj_add_event_cb(objects.raw_map_panel, ui_event_gps_overlay, LV_EVENT_DRAW_POST, NULL);
+         createMapPin();
+@@ -20563,6 +20807,7 @@
+                 MapTileSettings::setPMTiles(false);
+                 lv_obj_add_flag(objects.map_style_dropdown, LV_OBJ_FLAG_HIDDEN);
+                 lv_obj_add_flag(objects.map_url_dropdown, LV_OBJ_FLAG_HIDDEN);
++                map->setOverlay(nullptr);
+             } else if (!mapStyles.empty()) {
+                 // populate style dropdown
+                 bool savedStyleOK = false;
+@@ -20595,6 +20840,19 @@
+                         }
+                     }
+                 }
++                // the foreground list: None and the same maps
++                const std::string foreground = foregroundStyle;
++                bool foregroundOK = false;
++                lv_dropdown_set_options(mapForegroundDropdown, _("None"));
++                for (auto &it : mapStyles) {
++                    lv_dropdown_add_option(mapForegroundDropdown, it.c_str(), LV_DROPDOWN_POS_LAST);
++                    if (it == foreground) {
++                        lv_dropdown_set_selected(mapForegroundDropdown, lv_dropdown_get_option_count(mapForegroundDropdown) - 1);
++                        foregroundOK = true;
++                    }
++                }
++                setForegroundMap(foregroundOK ? foreground.c_str() : "", false);
++
+                 auto providers = TileProvider::providers();
+                 if (!providers.empty()) {
+                     lv_dropdown_set_options(objects.map_url_dropdown, providers.c_str());
+@@ -20621,6 +20879,7 @@
+             } else {
+                 MapTileSettings::setPMTiles(false);
+                 showUrlInputArea(true);
++                map->setOverlay(nullptr);
+                 // messageAlert(_("No map tiles found on SDCard!"), true);
+             }
+             map->forceRedraw();

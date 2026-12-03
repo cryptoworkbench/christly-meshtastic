@@ -67,6 +67,10 @@ Together this makes a complete satellite map of a large region feasible on one c
 | 256 GB | ≈ 238 GiB | Europe and all of Asia (≈ 195 GB), or Europe at zoom 0–14 (≈ 160 GB) |
 | 1 TB | ≈ 931 GiB | the whole world at zoom 0–13 |
 
+### Two maps at once
+
+The map menu (a long press on the Map button, or `M` on the map) has two map lists: **Background** is the map as before, and **Foreground** (None by default) is a second map drawn over it, partly transparent, for example a street map over a satellite map. On the map, `Q` makes the foreground more transparent and `E` more opaque, in steps of 10%; the opacity shows for a moment in the middle of the screen. `B` shows or hides the brightness and contrast sliders in the map menu. The foreground map and its opacity are remembered.
+
 ## Games against boredom
 
 The **Games** tile among the apps opens a folder with **Chess**, **Tic-tac-toe**, **Mines**, **Snake**, **Connect 4** and **Sudoku**, plus a **2P** version of Chess, Tic-tac-toe and Connect 4 for two players on one device. `X` closes a game and goes back to the folder. Chess, Tic-tac-toe, Connect 4, Mines and Sudoku keep the game in progress, also after a reboot, so it can be picked up again later.
