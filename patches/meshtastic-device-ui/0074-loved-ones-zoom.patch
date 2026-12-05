@@ -1,0 +1,406 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -65,6 +65,8 @@
+     void enableGps(void);
+     // keyboard keys that move, zoom or pick the map directly, whatever has the focus; true when the key was used
+     static bool mapKey(lv_indev_t *indev, uint32_t key);
++    // keyboard keys that zoom and move the photo in the loved ones viewer; true when the key was used
++    static bool lovedOnesKey(lv_indev_t *indev, uint32_t key);
+ 
+     // methods to update view
+     void setMyInfo(uint32_t nodeNum, meshtastic_MyNodeInfo_device_id_t device_id) override;
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -182,7 +182,7 @@
+ 
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+-    if (TFTView_320x240::mapKey(indev, key))
++    if (TFTView_320x240::mapKey(indev, key) || TFTView_320x240::lovedOnesKey(indev, key))
+         return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+     bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
+@@ -1716,19 +1716,28 @@
+ constexpr int32_t lovedOnesBarHeight = 48;
+ constexpr size_t lovedOnesMaxPngFile = 2 * 1024 * 1024;
+ constexpr uint32_t lovedOnesMaxPngPixels = 1024 * 1024;
++constexpr int lovedOnesMaxZoom = 8;                        // zoom 1 2 4 8 times the photo fitted into the screen
++constexpr uint32_t lovedOnesMaxZoomPixels = 1024 * 1024;   // a zoomed photo is decoded up to this, lvgl scales the rest
+ 
+ static struct {
+     lv_obj_t *panel;
++    lv_obj_t *view; // the photo area, clips the zoomed photo and pans it when dragged
+     lv_obj_t *image;
+     lv_obj_t *caption;
+     lv_obj_t *prev;
+     lv_obj_t *next;
+     lv_obj_t *close;
++    lv_obj_t *zoomIn;
++    lv_obj_t *zoomOut;
+     lv_obj_t *button;
+     std::vector<std::string> files;
+     int current;
+     lv_image_dsc_t dsc;
+     uint16_t *pixels;
++    std::string title; // caption of the photo shown
++    int zoom;
++    uint32_t viewW, viewH, fitW, fitH, srcW, srcH; // photo area, photo at zoom 1, photo in the file
++    float centerX, centerY;                         // point of the photo (0..1) in the middle of the photo area
+ } lovedOnes;
+ 
+ static std::string lowercaseExtension(const std::string &name)
+@@ -2099,10 +2108,10 @@
+ 
+ /**
+  * @brief Decode a JPEG or PNG from the SD card into an RGB565 buffer that fits into boxW x boxH
+- * @return pixel buffer (lv_free it) or nullptr, size in w/h, error message in error
++ * @return pixel buffer (lv_free it) or nullptr, size in w/h, size in the file in srcW/srcH, error message in error
+  */
+ static uint16_t *lovedOnesDecode(const std::string &name, uint32_t boxW, uint32_t boxH, uint32_t &w, uint32_t &h,
+-                                 const char *&error)
++                                 uint32_t &srcW, uint32_t &srcH, const char *&error)
+ {
+ #if defined(HAS_SDCARD) || defined(ARCH_PORTDUINO)
+     std::string path = std::string(lovedOnesDir) + "/" + name;
+@@ -2137,6 +2146,8 @@
+             decoded = nullptr;
+         }
+         if (decoded) {
++            srcW = pngW;
++            srcH = pngH;
+             lovedOnesFit(pngW, pngH, boxW, boxH, w, h);
+             pixels = (uint16_t *)lv_malloc(w * h * 2);
+             if (pixels) {
+@@ -2162,6 +2173,8 @@
+         } else if (jd_prepare(&jd, lovedOnesJpegInput, pool, poolSize, &scaler) != JDR_OK) {
+             error = "unsupported JPEG (progressive?)";
+         } else {
++            srcW = jd.width;
++            srcH = jd.height;
+             lovedOnesFit(jd.width, jd.height, boxW, boxH, w, h);
+             // let the decoder shrink by up to 1/8 as long as the result stays at least w x h
+             uint8_t scale = 0;
+@@ -2211,18 +2224,28 @@
+     lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+ 
+-    lovedOnes.image = lv_image_create(panel);
+-    lv_obj_align(lovedOnes.image, LV_ALIGN_CENTER, 0, -lovedOnesBarHeight / 2);
+-
+-    static const char *buttonText[] = {"<", ">", "X"};
+-    lv_obj_t **button[] = {&lovedOnes.prev, &lovedOnes.next, &lovedOnes.close};
+-    lv_align_t align[] = {LV_ALIGN_BOTTOM_LEFT, LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_BOTTOM_RIGHT};
+-    int32_t offset[] = {0, -56, 0};
+-    for (int i = 0; i < 3; i++) {
++    lovedOnes.view = lv_obj_create(panel);
++    lv_obj_remove_style_all(lovedOnes.view);
++    lv_obj_set_pos(lovedOnes.view, 0, 0);
++    lv_obj_clear_flag(lovedOnes.view,
++                      (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
++    lv_obj_add_flag(lovedOnes.view, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(lovedOnes.view, ui_event_loved_ones, LV_EVENT_PRESSING, NULL);
++
++    lovedOnes.image = lv_image_create(lovedOnes.view);
++    lv_image_set_pivot(lovedOnes.image, 0, 0);
++
++    static const char *buttonText[] = {"<", ">", "X", "+", "-"};
++    lv_obj_t **button[] = {&lovedOnes.prev, &lovedOnes.next, &lovedOnes.close, &lovedOnes.zoomIn, &lovedOnes.zoomOut};
++    lv_align_t align[] = {LV_ALIGN_BOTTOM_LEFT, LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_TOP_RIGHT,
++                          LV_ALIGN_TOP_RIGHT};
++    int32_t offset[] = {0, -56, 0, 0, 0};
++    for (int i = 0; i < 5; i++) {
++        bool zoom = i >= 3; // the zoom buttons are smaller, on the photo
+         lv_obj_t *btn = lv_btn_create(panel);
+         *button[i] = btn;
+-        lv_obj_set_size(btn, 50, 42);
+-        lv_obj_align(btn, align[i], offset[i], 0);
++        lv_obj_set_size(btn, zoom ? 36 : 50, zoom ? 32 : 42);
++        lv_obj_align(btn, align[i], zoom ? -4 : offset[i], zoom ? 4 + (i - 3) * 38 : 0);
+         lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+@@ -2265,10 +2288,7 @@
+     showLovedOnesPhoto(0, nullptr);
+ }
+ 
+-/**
+- * @brief Show photo idx, or message (if not null) without photo
+- */
+-void TFTView_320x240::showLovedOnesPhoto(int idx, const char *message)
++static void lovedOnesFreePixels(void)
+ {
+     lv_image_set_src(lovedOnes.image, NULL);
+     if (lovedOnes.pixels) {
+@@ -2276,7 +2296,142 @@
+         lv_free(lovedOnes.pixels);
+         lovedOnes.pixels = nullptr;
+     }
++}
++
++static void lovedOnesCaption(void)
++{
++    char buf[112];
++    if (lovedOnes.zoom > 1)
++        lv_snprintf(buf, sizeof(buf), "%s (%d/%d) %dx", lovedOnes.title.c_str(), lovedOnes.current + 1,
++                    (int)lovedOnes.files.size(), lovedOnes.zoom);
++    else
++        lv_snprintf(buf, sizeof(buf), "%s (%d/%d)", lovedOnes.title.c_str(), lovedOnes.current + 1,
++                    (int)lovedOnes.files.size());
++    lv_label_set_text(lovedOnes.caption, buf);
++}
++
++/**
++ * @brief Put the photo where centerX/centerY say (kept inside the photo area as long as the photo is larger)
++ */
++static void lovedOnesPlace(void)
++{
++    if (!lovedOnes.pixels)
++        return;
++    uint32_t scale = lv_image_get_scale(lovedOnes.image);
++    int32_t w = lovedOnes.dsc.header.w * scale / LV_SCALE_NONE, h = lovedOnes.dsc.header.h * scale / LV_SCALE_NONE;
++    int32_t viewW = lovedOnes.viewW, viewH = lovedOnes.viewH;
++    auto place = [](int32_t size, int32_t view, float &center) {
++        if (size <= view) {
++            center = 0.5f;
++            return (view - size) / 2;
++        }
++        int32_t pos = std::min<int32_t>(0, std::max<int32_t>(view - size, view / 2 - (int32_t)(center * size)));
++        center = (view / 2 - pos) / (float)size;
++        return pos;
++    };
++    int32_t x = place(w, viewW, lovedOnes.centerX);
++    int32_t y = place(h, viewH, lovedOnes.centerY);
++    lv_obj_set_pos(lovedOnes.image, x, y);
++}
++
++/**
++ * @brief Move the zoomed photo by dx/dy pixels of the screen
++ */
++static void lovedOnesPan(int32_t dx, int32_t dy)
++{
++    if (!lovedOnes.pixels || lovedOnes.zoom <= 1)
++        return;
++    uint32_t scale = lv_image_get_scale(lovedOnes.image);
++    lovedOnes.centerX -= dx / (float)(lovedOnes.dsc.header.w * scale / LV_SCALE_NONE);
++    lovedOnes.centerY -= dy / (float)(lovedOnes.dsc.header.h * scale / LV_SCALE_NONE);
++    lovedOnesPlace();
++}
++
++/**
++ * @brief Decode the current photo for lovedOnes.zoom: as sharp as the file and lovedOnesMaxZoomPixels allow,
++ *        lvgl scales it up the rest of the way
++ * @return error message, or nullptr
++ */
++static const char *lovedOnesLoad(void)
++{
++    uint32_t boxW = lovedOnes.viewW, boxH = lovedOnes.viewH;
++    if (lovedOnes.zoom > 1) {
++        boxW = lovedOnes.fitW * lovedOnes.zoom;
++        boxH = lovedOnes.fitH * lovedOnes.zoom;
++        if ((uint64_t)boxW * boxH > lovedOnesMaxZoomPixels) {
++            float f = sqrtf(lovedOnesMaxZoomPixels / ((float)boxW * boxH));
++            boxW = std::max<uint32_t>(1, boxW * f);
++            boxH = std::max<uint32_t>(1, boxH * f);
++        }
++        // no new decode if the file has no more pixels to give
++        uint32_t w, h;
++        lovedOnesFit(lovedOnes.srcW, lovedOnes.srcH, boxW, boxH, w, h);
++        if (lovedOnes.pixels && w == lovedOnes.dsc.header.w && h == lovedOnes.dsc.header.h)
++            boxW = 0;
++    }
++    if (boxW) {
++        lovedOnesFreePixels();
++        lv_label_set_text(lovedOnes.caption, _("Loading..."));
++        lv_refr_now(NULL);
++        uint32_t w = 0, h = 0;
++        const char *error = nullptr;
++        lovedOnes.pixels =
++            lovedOnesDecode(lovedOnes.files[lovedOnes.current], boxW, boxH, w, h, lovedOnes.srcW, lovedOnes.srcH, error);
++        if (!lovedOnes.pixels)
++            return error ? error : "decoding failed";
++        if (lovedOnes.zoom == 1) {
++            lovedOnes.fitW = w;
++            lovedOnes.fitH = h;
++        }
++        lv_memzero(&lovedOnes.dsc, sizeof(lovedOnes.dsc));
++        lovedOnes.dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++        lovedOnes.dsc.header.cf = LV_COLOR_FORMAT_RGB565;
++        lovedOnes.dsc.header.w = w;
++        lovedOnes.dsc.header.h = h;
++        lovedOnes.dsc.header.stride = w * 2;
++        lovedOnes.dsc.data_size = w * h * 2;
++        lovedOnes.dsc.data = (const uint8_t *)lovedOnes.pixels;
++        lv_image_set_src(lovedOnes.image, &lovedOnes.dsc);
++    }
++    lv_image_set_scale(lovedOnes.image, LV_SCALE_NONE * lovedOnes.fitW * lovedOnes.zoom / lovedOnes.dsc.header.w);
++    lovedOnesPlace();
++    return nullptr;
++}
++
++/**
++ * @brief Zoom the photo shown to zoom (1 2 4 8), keeping the point in the middle of the photo area there
++ */
++static void lovedOnesZoom(int zoom)
++{
++    zoom = std::max(1, std::min(lovedOnesMaxZoom, zoom));
++    if (!lovedOnes.pixels || zoom == lovedOnes.zoom)
++        return;
++    int old = lovedOnes.zoom;
++    lovedOnes.zoom = zoom;
++    const char *error = lovedOnesLoad();
++    if (error) { // probably out of memory: back to the zoom it had
++        ILOG_WARN("Loved ones: zoom %d: %s", zoom, error);
++        lovedOnes.zoom = old;
++        if (lovedOnesLoad()) {
++            lovedOnes.zoom = 1;
++            lovedOnesLoad();
++        }
++    }
++    if (lovedOnes.pixels)
++        lovedOnesCaption();
++    else
++        lv_label_set_text(lovedOnes.caption, error);
++}
++
++/**
++ * @brief Show photo idx, or message (if not null) without photo
++ */
++void TFTView_320x240::showLovedOnesPhoto(int idx, const char *message)
++{
++    lovedOnesFreePixels();
+     lovedOnes.current = idx;
++    lovedOnes.zoom = 1;
++    lovedOnes.centerX = lovedOnes.centerY = 0.5f;
+     bool browse = lovedOnes.files.size() > 1;
+     for (lv_obj_t *btn : {lovedOnes.prev, lovedOnes.next}) {
+         if (browse)
+@@ -2284,40 +2439,31 @@
+         else
+             lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+     }
++    for (lv_obj_t *btn : {lovedOnes.zoomIn, lovedOnes.zoomOut})
++        lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+     if (idx < 0) {
+         lv_label_set_text(lovedOnes.caption, message);
+         return;
+     }
+ 
+     const std::string &name = lovedOnes.files[idx];
+-    lv_label_set_text(lovedOnes.caption, _("Loading..."));
+-    lv_refr_now(NULL);
+-
++    lovedOnes.title = name.substr(0, name.find_last_of('.'));
+     lv_obj_update_layout(lovedOnes.panel);
+-    uint32_t boxW = lv_obj_get_content_width(lovedOnes.panel);
+-    uint32_t boxH = lv_obj_get_content_height(lovedOnes.panel) - lovedOnesBarHeight;
+-    uint32_t w = 0, h = 0;
+-    const char *error = nullptr;
+-    lovedOnes.pixels = lovedOnesDecode(name, boxW, boxH, w, h, error);
++    lovedOnes.viewW = lv_obj_get_content_width(lovedOnes.panel);
++    lovedOnes.viewH = lv_obj_get_content_height(lovedOnes.panel) - lovedOnesBarHeight;
++    lv_obj_set_size(lovedOnes.view, lovedOnes.viewW, lovedOnes.viewH);
+ 
+-    std::string title = name.substr(0, name.find_last_of('.'));
+-    char buf[96];
+-    if (lovedOnes.pixels) {
+-        lv_memzero(&lovedOnes.dsc, sizeof(lovedOnes.dsc));
+-        lovedOnes.dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+-        lovedOnes.dsc.header.cf = LV_COLOR_FORMAT_RGB565;
+-        lovedOnes.dsc.header.w = w;
+-        lovedOnes.dsc.header.h = h;
+-        lovedOnes.dsc.header.stride = w * 2;
+-        lovedOnes.dsc.data_size = w * h * 2;
+-        lovedOnes.dsc.data = (const uint8_t *)lovedOnes.pixels;
+-        lv_image_set_src(lovedOnes.image, &lovedOnes.dsc);
+-        lv_snprintf(buf, sizeof(buf), "%s (%d/%d)", title.c_str(), idx + 1, (int)lovedOnes.files.size());
+-    } else {
++    const char *error = lovedOnesLoad();
++    if (error) {
+         ILOG_WARN("Loved ones: %s: %s", name.c_str(), error);
+-        lv_snprintf(buf, sizeof(buf), "%s: %s", title.c_str(), error);
++        char buf[96];
++        lv_snprintf(buf, sizeof(buf), "%s: %s", lovedOnes.title.c_str(), error);
++        lv_label_set_text(lovedOnes.caption, buf);
++        return;
+     }
+-    lv_label_set_text(lovedOnes.caption, buf);
++    for (lv_obj_t *btn : {lovedOnes.zoomIn, lovedOnes.zoomOut})
++        lv_obj_clear_flag(btn, LV_OBJ_FLAG_HIDDEN);
++    lovedOnesCaption();
+ }
+ 
+ void TFTView_320x240::closeLovedOnes(void)
+@@ -2328,14 +2474,72 @@
+     lv_group_focus_obj(lovedOnes.button);
+ }
+ 
++/**
++ * @brief in the photo viewer, + and - zoom the photo, W A S D and the vi keys H J K L move the zoomed photo;
++ *        not zoomed, A D H L show the previous and next photo
++ */
++bool TFTView_320x240::lovedOnesKey(lv_indev_t *indev, uint32_t key)
++{
++    if (!lovedOnes.panel || !lv_obj_is_visible(lovedOnes.panel) || !lovedOnes.pixels || screenLocked)
++        return false;
++    lv_group_t *group = lv_indev_get_group(indev);
++    lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
++    if (focused && lv_obj_get_parent(focused) != lovedOnes.panel)
++        return false;
++
++    int32_t stepX = lovedOnes.viewW / 4, stepY = lovedOnes.viewH / 4;
++    int count = lovedOnes.files.size();
++    switch (key >= 'A' && key <= 'Z' ? key + ('a' - 'A') : key) {
++    case '+':
++    case '=':
++        lovedOnesZoom(lovedOnes.zoom * 2);
++        return true;
++    case '-':
++    case '_':
++        lovedOnesZoom(lovedOnes.zoom / 2);
++        return true;
++    case 'w':
++    case 'k':
++        if (lovedOnes.zoom == 1)
++            return false;
++        lovedOnesPan(0, stepY);
++        return true;
++    case 's':
++    case 'j':
++        if (lovedOnes.zoom == 1)
++            return false;
++        lovedOnesPan(0, -stepY);
++        return true;
++    case 'a':
++    case 'h':
++    case 'd':
++    case 'l': {
++        bool left = key == 'a' || key == 'A' || key == 'h' || key == 'H';
++        if (lovedOnes.zoom > 1)
++            lovedOnesPan(left ? stepX : -stepX, 0);
++        else if (count > 1)
++            gui->showLovedOnesPhoto((lovedOnes.current + (left ? -1 : 1) + count) % count, nullptr);
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++
+ void TFTView_320x240::ui_event_loved_ones(lv_event_t *e)
+ {
+     lv_obj_t *target = (lv_obj_t *)lv_event_get_target(e);
+     int count = lovedOnes.files.size();
+-    if (target == lovedOnes.button) {
++    if (target == lovedOnes.view) { // dragging the photo
++        lv_point_t vect;
++        lv_indev_get_vect(lv_indev_active(), &vect);
++        lovedOnesPan(vect.x, vect.y);
++    } else if (target == lovedOnes.button) {
+         THIS->showLovedOnes();
+     } else if (target == lovedOnes.close) {
+         THIS->closeLovedOnes();
++    } else if (target == lovedOnes.zoomIn || target == lovedOnes.zoomOut) {
++        lovedOnesZoom(target == lovedOnes.zoomIn ? lovedOnes.zoom * 2 : lovedOnes.zoom / 2);
+     } else if (count > 0) {
+         int step = target == lovedOnes.next ? 1 : -1;
+         THIS->showLovedOnesPhoto((lovedOnes.current + step + count) % count, nullptr);
