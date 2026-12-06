@@ -1,0 +1,554 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -65,7 +65,7 @@
+     void enableGps(void);
+     // keyboard keys that move, zoom or pick the map directly, whatever has the focus; true when the key was used
+     static bool mapKey(lv_indev_t *indev, uint32_t key);
+-    // keyboard keys that zoom and move the photo in the loved ones viewer; true when the key was used
++    // keyboard keys that zoom, move or toggle fullscreen in the loved ones viewer; true when the key was used
+     static bool lovedOnesKey(lv_indev_t *indev, uint32_t key);
+ 
+     // methods to update view
+@@ -532,6 +532,8 @@
+     void createLovedOnesViewer(void);
+     void showLovedOnes(void);
+     void showLovedOnesPhoto(int idx, const char *message);
++    void setLovedOnesFullscreen(bool full);
++    void showLovedOnesOverlay(bool show);
+     void closeLovedOnes(void);
+     static void ui_event_loved_ones(lv_event_t *e);
+     void createCalculatorButton(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1729,6 +1729,7 @@
+     lv_obj_t *close;
+     lv_obj_t *zoomIn;
+     lv_obj_t *zoomOut;
++    lv_obj_t *full;
+     lv_obj_t *button;
+     std::vector<std::string> files;
+     int current;
+@@ -1738,6 +1739,10 @@
+     int zoom;
+     uint32_t viewW, viewH, fitW, fitH, srcW, srcH; // photo area, photo at zoom 1, photo in the file
+     float centerX, centerY;                         // point of the photo (0..1) in the middle of the photo area
++    bool fullscreen;                                // viewer covers the whole screen
++    bool overlay;                                   // controls shown over the fullscreen photo
++    lv_point_t pressPoint;                          // where a pointer press on the photo started
++    bool dragged;                                   // moved enough to pan rather than toggle the overlay
+ } lovedOnes;
+ 
+ static std::string lowercaseExtension(const std::string &name)
+@@ -2213,6 +2218,106 @@
+     lovedOnes.button = createAppTile(heartIcon(), _("Loved ones"), ui_event_loved_ones);
+ }
+ 
++// 16x16 white fullscreen icon (outward corners to enter, inward corners to exit)
++static const lv_image_dsc_t *fullIcon(bool exit)
++{
++    constexpr int size = 16;
++    static uint8_t data[2][size * size * 3];
++    static lv_image_dsc_t dsc[2];
++    lv_image_dsc_t &img = dsc[exit];
++    if (img.data)
++        return &img;
++    uint16_t *rgb = (uint16_t *)data[exit];
++    uint8_t *alpha = data[exit] + size * size * 2;
++    for (int y = 0; y < size; y++) {
++        for (int x = 0; x < size; x++) {
++            int cx = std::min(x, size - 1 - x);
++            int cy = std::min(y, size - 1 - y);
++            bool on = cx < 6 && cy < 6 && (exit ? (cx >= 4 || cy >= 4) : (cx < 2 || cy < 2));
++            rgb[y * size + x] = 0xffff;
++            alpha[y * size + x] = on ? 255 : 0;
++        }
++    }
++    img.header.magic = LV_IMAGE_HEADER_MAGIC;
++    img.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    img.header.w = size;
++    img.header.h = size;
++    img.header.stride = size * 2;
++    img.data_size = sizeof(data[0]);
++    img.data = data[exit];
++    return &img;
++}
++
++static void lovedOnesSyncUi(void)
++{
++    lv_obj_t *parent = lovedOnes.fullscreen ? objects.main_screen : objects.home_panel;
++    if (lv_obj_get_parent(lovedOnes.panel) != parent) {
++        lv_obj_set_parent(lovedOnes.panel, parent);
++        lv_obj_set_pos(lovedOnes.panel, 0, 0);
++        lv_obj_set_size(lovedOnes.panel, LV_PCT(100), LV_PCT(100));
++        lv_obj_move_foreground(lovedOnes.panel);
++        lv_obj_invalidate(objects.main_screen);
++    }
++    if (lovedOnes.fullscreen)
++        lv_obj_set_style_bg_color(lovedOnes.panel, lv_color_black(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    else
++        lv_obj_remove_local_style_prop(lovedOnes.panel, LV_STYLE_BG_COLOR, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    lv_obj_update_layout(lovedOnes.panel);
++    bool hasPhoto = lovedOnes.pixels != nullptr;
++    bool browse = lovedOnes.files.size() > 1;
++    bool show = !lovedOnes.fullscreen || lovedOnes.overlay || !hasPhoto;
++
++    int32_t lineH = lv_font_get_line_height(lv_obj_get_style_text_font(lovedOnes.panel, LV_PART_MAIN));
++    if (lovedOnes.fullscreen) {
++        int32_t panelW = lv_obj_get_content_width(lovedOnes.panel);
++        int32_t left = browse ? 54 : 8, right = browse ? 110 : 56;
++        lv_obj_set_size(lovedOnes.caption, std::max<int32_t>(40, panelW - left - right), lineH + 4);
++        lv_obj_set_style_pad_left(lovedOnes.caption, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_right(lovedOnes.caption, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_ver(lovedOnes.caption, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(lovedOnes.caption, lv_color_black(), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_opa(lovedOnes.caption, 180, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(lovedOnes.caption, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(lovedOnes.caption, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_align(lovedOnes.caption, LV_ALIGN_BOTTOM_LEFT, left, -10);
++    } else {
++        lv_obj_set_size(lovedOnes.caption, LV_PCT(100), lineH);
++        lv_obj_set_style_pad_left(lovedOnes.caption, 54, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_right(lovedOnes.caption, 110, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_pad_ver(lovedOnes.caption, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_opa(lovedOnes.caption, LV_OPA_TRANSP, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_remove_local_style_prop(lovedOnes.caption, LV_STYLE_TEXT_COLOR, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(lovedOnes.caption, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_align(lovedOnes.caption, LV_ALIGN_BOTTOM_MID, 0, -12);
++    }
++
++    lv_obj_set_style_bg_image_src(lovedOnes.full, fullIcon(lovedOnes.fullscreen), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_flag(lovedOnes.prev, LV_OBJ_FLAG_HIDDEN, !(show && browse));
++    lv_obj_set_flag(lovedOnes.next, LV_OBJ_FLAG_HIDDEN, !(show && browse));
++    lv_obj_set_flag(lovedOnes.close, LV_OBJ_FLAG_HIDDEN, !show);
++    lv_obj_set_flag(lovedOnes.caption, LV_OBJ_FLAG_HIDDEN, !show);
++    lv_obj_set_flag(lovedOnes.zoomIn, LV_OBJ_FLAG_HIDDEN, !(show && hasPhoto));
++    lv_obj_set_flag(lovedOnes.zoomOut, LV_OBJ_FLAG_HIDDEN, !(show && hasPhoto));
++    lv_obj_set_flag(lovedOnes.full, LV_OBJ_FLAG_HIDDEN, !(show && (hasPhoto || lovedOnes.fullscreen)));
++}
++
++static void lovedOnesStepFocus(lv_obj_t *focused, int step)
++{
++    lv_obj_t *btns[] = {lovedOnes.prev, lovedOnes.next, lovedOnes.close, lovedOnes.zoomIn, lovedOnes.zoomOut, lovedOnes.full};
++    int cur = -1;
++    for (int i = 0; i < 6; i++)
++        if (btns[i] == focused)
++            cur = i;
++    for (int i = 1; i <= 6; i++) {
++        lv_obj_t *cand = btns[((cur < 0 ? 0 : cur) + step * i + 6) % 6];
++        if (!lv_obj_has_flag(cand, LV_OBJ_FLAG_HIDDEN)) {
++            lv_group_focus_obj(cand);
++            return;
++        }
++    }
++}
++
+ void TFTView_320x240::createLovedOnesViewer(void)
+ {
+     lv_obj_t *panel = lv_obj_create(objects.home_panel);
+@@ -2227,65 +2331,72 @@
+     lovedOnes.view = lv_obj_create(panel);
+     lv_obj_remove_style_all(lovedOnes.view);
+     lv_obj_set_pos(lovedOnes.view, 0, 0);
+-    lv_obj_clear_flag(lovedOnes.view,
+-                      (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
++    lv_obj_clear_flag(lovedOnes.view, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE |
++                                                      LV_OBJ_FLAG_SCROLL_CHAIN | LV_OBJ_FLAG_CLICK_FOCUSABLE));
+     lv_obj_add_flag(lovedOnes.view, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(lovedOnes.view, ui_event_loved_ones, LV_EVENT_PRESSED, NULL);
+     lv_obj_add_event_cb(lovedOnes.view, ui_event_loved_ones, LV_EVENT_PRESSING, NULL);
++    lv_obj_add_event_cb(lovedOnes.view, ui_event_loved_ones, LV_EVENT_CLICKED, NULL);
+ 
+     lovedOnes.image = lv_image_create(lovedOnes.view);
+     lv_image_set_pivot(lovedOnes.image, 0, 0);
+ 
+-    static const char *buttonText[] = {"<", ">", "X", "+", "-"};
+-    lv_obj_t **button[] = {&lovedOnes.prev, &lovedOnes.next, &lovedOnes.close, &lovedOnes.zoomIn, &lovedOnes.zoomOut};
+-    lv_align_t align[] = {LV_ALIGN_BOTTOM_LEFT, LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_TOP_RIGHT,
+-                          LV_ALIGN_TOP_RIGHT};
+-    int32_t offset[] = {0, -56, 0, 0, 0};
+-    for (int i = 0; i < 5; i++) {
+-        bool zoom = i >= 3; // the zoom buttons are smaller, on the photo
++    lovedOnes.caption = lv_label_create(panel);
++    lv_label_set_long_mode(lovedOnes.caption, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_align(lovedOnes.caption, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    static const char *buttonText[] = {"<", ">", "X", "+", "-", ""};
++    lv_obj_t **button[] = {&lovedOnes.prev, &lovedOnes.next, &lovedOnes.close, &lovedOnes.zoomIn, &lovedOnes.zoomOut,
++                           &lovedOnes.full};
++    lv_align_t align[] = {LV_ALIGN_BOTTOM_LEFT, LV_ALIGN_BOTTOM_RIGHT, LV_ALIGN_BOTTOM_RIGHT,
++                          LV_ALIGN_TOP_RIGHT,   LV_ALIGN_TOP_RIGHT,    LV_ALIGN_TOP_RIGHT};
++    int32_t offset[] = {0, -56, 0, 0, 0, 0};
++    for (int i = 0; i < 6; i++) {
++        bool side = i >= 3; // zoom and fullscreen buttons are smaller, stacked on the top right
+         lv_obj_t *btn = lv_btn_create(panel);
+         *button[i] = btn;
+-        lv_obj_set_size(btn, zoom ? 36 : 50, zoom ? 32 : 42);
+-        lv_obj_align(btn, align[i], zoom ? -4 : offset[i], zoom ? 4 + (i - 3) * 38 : 0);
++        lv_obj_set_size(btn, side ? 36 : 50, side ? 32 : 42);
++        lv_obj_align(btn, align[i], side ? -4 : offset[i], side ? 4 + (i - 3) * 38 : 0);
+         lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
+-        lv_obj_t *label = lv_label_create(btn);
+-        lv_label_set_text(label, buttonText[i]);
+-        lv_obj_center(label);
++        if (i == 5) {
++            lv_obj_set_style_bg_image_src(btn, fullIcon(false), LV_PART_MAIN | LV_STATE_DEFAULT);
++        } else {
++            lv_obj_t *label = lv_label_create(btn);
++            lv_label_set_text(label, buttonText[i]);
++            lv_obj_center(label);
++        }
+         lv_obj_add_event_cb(btn, ui_event_loved_ones, LV_EVENT_CLICKED, NULL);
+     }
+-
+-    lovedOnes.caption = lv_label_create(panel);
+-    lv_obj_set_size(lovedOnes.caption, LV_PCT(100), lv_font_get_line_height(lv_obj_get_style_text_font(panel, LV_PART_MAIN)));
+-    lv_label_set_long_mode(lovedOnes.caption, LV_LABEL_LONG_DOT);
+-    lv_obj_set_style_text_align(lovedOnes.caption, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_pad_left(lovedOnes.caption, 54, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_pad_right(lovedOnes.caption, 110, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_align(lovedOnes.caption, LV_ALIGN_BOTTOM_MID, 0, -12);
+ }
+ 
+ void TFTView_320x240::showLovedOnes(void)
+ {
+     if (!lovedOnes.panel)
+         createLovedOnesViewer();
++    lovedOnes.fullscreen = false;
++    lovedOnes.overlay = false;
+     lv_obj_clear_flag(lovedOnes.panel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_foreground(lovedOnes.panel);
+-    lv_group_focus_obj(lovedOnes.next);
+ 
+     lovedOnes.files.clear();
+ #ifndef ARCH_PORTDUINO
+     if (!cardDetected) {
+         showLovedOnesPhoto(-1, _("No SD card"));
++        lv_group_focus_obj(lovedOnes.close);
+         return;
+     }
+ #endif
+     lovedOnes.files = listLovedOnes();
+     if (lovedOnes.files.empty()) {
+         showLovedOnesPhoto(-1, _("No photos in /LOVED ONES"));
++        lv_group_focus_obj(lovedOnes.close);
+         return;
+     }
+     showLovedOnesPhoto(0, nullptr);
++    lv_group_focus_obj(lovedOnes.files.size() > 1 ? lovedOnes.next : lovedOnes.full);
+ }
+ 
+ static void lovedOnesFreePixels(void)
+@@ -2363,10 +2474,12 @@
+             boxW = std::max<uint32_t>(1, boxW * f);
+             boxH = std::max<uint32_t>(1, boxH * f);
+         }
+-        // no new decode if the file has no more pixels to give
++    }
++    // no new decode if the buffer already has the right size
++    if (lovedOnes.pixels) {
+         uint32_t w, h;
+         lovedOnesFit(lovedOnes.srcW, lovedOnes.srcH, boxW, boxH, w, h);
+-        if (lovedOnes.pixels && w == lovedOnes.dsc.header.w && h == lovedOnes.dsc.header.h)
++        if (w == lovedOnes.dsc.header.w && h == lovedOnes.dsc.header.h)
+             boxW = 0;
+     }
+     if (boxW) {
+@@ -2423,6 +2536,57 @@
+         lv_label_set_text(lovedOnes.caption, error);
+ }
+ 
++void TFTView_320x240::showLovedOnesOverlay(bool show)
++{
++    lovedOnes.overlay = show || !lovedOnes.pixels;
++    lovedOnesSyncUi();
++    if (lovedOnes.fullscreen && !lovedOnes.overlay) {
++        if (lv_obj_get_group(lovedOnes.view) != defaultPanelGroup)
++            lv_group_add_obj(defaultPanelGroup, lovedOnes.view);
++        lv_group_focus_obj(lovedOnes.view);
++    } else {
++        if (lv_obj_get_group(lovedOnes.view))
++            lv_group_remove_obj(lovedOnes.view);
++        lv_group_focus_obj(lovedOnes.pixels || lovedOnes.fullscreen ? lovedOnes.full
++                           : lovedOnes.files.size() > 1           ? lovedOnes.next
++                                                                  : lovedOnes.close);
++    }
++}
++
++void TFTView_320x240::setLovedOnesFullscreen(bool full)
++{
++    if (!lovedOnes.panel || lovedOnes.fullscreen == full)
++        return;
++    lovedOnes.fullscreen = full;
++    lovedOnes.overlay = false;
++    lovedOnesSyncUi();
++
++    uint32_t newW = lv_obj_get_content_width(lovedOnes.panel);
++    uint32_t newH = lv_obj_get_content_height(lovedOnes.panel) - (lovedOnes.fullscreen ? 0 : lovedOnesBarHeight);
++    if (newW != lovedOnes.viewW || newH != lovedOnes.viewH) {
++        lovedOnes.viewW = newW;
++        lovedOnes.viewH = newH;
++        lv_obj_set_size(lovedOnes.view, lovedOnes.viewW, lovedOnes.viewH);
++        if (lovedOnes.pixels) {
++            lovedOnesFit(lovedOnes.srcW, lovedOnes.srcH, lovedOnes.viewW, lovedOnes.viewH, lovedOnes.fitW, lovedOnes.fitH);
++            const char *error = lovedOnesLoad();
++            if (error && lovedOnes.zoom > 1) {
++                ILOG_WARN("Loved ones: fullscreen: %s", error);
++                lovedOnes.zoom = 1;
++                error = lovedOnesLoad();
++            }
++            if (error) {
++                ILOG_WARN("Loved ones: fullscreen: %s", error);
++                showLovedOnesOverlay(true);
++                lv_label_set_text(lovedOnes.caption, error);
++                return;
++            }
++            lovedOnesCaption();
++        }
++    }
++    showLovedOnesOverlay(lovedOnes.overlay);
++}
++
+ /**
+  * @brief Show photo idx, or message (if not null) without photo
+  */
+@@ -2432,16 +2596,8 @@
+     lovedOnes.current = idx;
+     lovedOnes.zoom = 1;
+     lovedOnes.centerX = lovedOnes.centerY = 0.5f;
+-    bool browse = lovedOnes.files.size() > 1;
+-    for (lv_obj_t *btn : {lovedOnes.prev, lovedOnes.next}) {
+-        if (browse)
+-            lv_obj_clear_flag(btn, LV_OBJ_FLAG_HIDDEN);
+-        else
+-            lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+-    }
+-    for (lv_obj_t *btn : {lovedOnes.zoomIn, lovedOnes.zoomOut})
+-        lv_obj_add_flag(btn, LV_OBJ_FLAG_HIDDEN);
+     if (idx < 0) {
++        lovedOnesSyncUi();
+         lv_label_set_text(lovedOnes.caption, message);
+         return;
+     }
+@@ -2450,46 +2606,101 @@
+     lovedOnes.title = name.substr(0, name.find_last_of('.'));
+     lv_obj_update_layout(lovedOnes.panel);
+     lovedOnes.viewW = lv_obj_get_content_width(lovedOnes.panel);
+-    lovedOnes.viewH = lv_obj_get_content_height(lovedOnes.panel) - lovedOnesBarHeight;
++    lovedOnes.viewH = lv_obj_get_content_height(lovedOnes.panel) - (lovedOnes.fullscreen ? 0 : lovedOnesBarHeight);
+     lv_obj_set_size(lovedOnes.view, lovedOnes.viewW, lovedOnes.viewH);
+ 
+     const char *error = lovedOnesLoad();
+     if (error) {
+         ILOG_WARN("Loved ones: %s: %s", name.c_str(), error);
++        if (lovedOnes.fullscreen && !lovedOnes.overlay)
++            showLovedOnesOverlay(true);
++        else
++            lovedOnesSyncUi();
+         char buf[96];
+         lv_snprintf(buf, sizeof(buf), "%s: %s", lovedOnes.title.c_str(), error);
+         lv_label_set_text(lovedOnes.caption, buf);
+         return;
+     }
+-    for (lv_obj_t *btn : {lovedOnes.zoomIn, lovedOnes.zoomOut})
+-        lv_obj_clear_flag(btn, LV_OBJ_FLAG_HIDDEN);
++    lovedOnesSyncUi();
+     lovedOnesCaption();
+ }
+ 
+ void TFTView_320x240::closeLovedOnes(void)
+ {
++    lovedOnes.fullscreen = false;
++    lovedOnes.overlay = false;
++    if (lv_obj_get_group(lovedOnes.view))
++        lv_group_remove_obj(lovedOnes.view);
+     showLovedOnesPhoto(-1, "");
+     lovedOnes.files.clear();
++    lovedOnesSyncUi();
+     lv_obj_add_flag(lovedOnes.panel, LV_OBJ_FLAG_HIDDEN);
+     lv_group_focus_obj(lovedOnes.button);
+ }
+ 
+ /**
+- * @brief in the photo viewer, + and - zoom the photo, W A S D and the vi keys H J K L move the zoomed photo;
+- *        not zoomed, A D H L show the previous and next photo
++ * @brief in the photo viewer, F toggles fullscreen, Esc exits fullscreen or closes the viewer, + and - zoom
++ *        the photo, W A S D and the vi keys H J K L move the zoomed photo (not zoomed, A D H L show the
++ *        previous and next photo); in fullscreen, Space toggles the controls
+  */
+ bool TFTView_320x240::lovedOnesKey(lv_indev_t *indev, uint32_t key)
+ {
+-    if (!lovedOnes.panel || !lv_obj_is_visible(lovedOnes.panel) || !lovedOnes.pixels || screenLocked)
++    if (!lovedOnes.panel || !lv_obj_is_visible(lovedOnes.panel) || screenLocked)
+         return false;
+     lv_group_t *group = lv_indev_get_group(indev);
++    if (group == groups.mainButtons)
++        return false;
+     lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
+     if (focused && lv_obj_get_parent(focused) != lovedOnes.panel)
+         return false;
+ 
++    if (key == LV_KEY_ESC) {
++        if (lovedOnes.fullscreen)
++            gui->setLovedOnesFullscreen(false);
++        else
++            gui->closeLovedOnes();
++        return true;
++    }
++    if ((key == 'f' || key == 'F') && (lovedOnes.pixels || lovedOnes.fullscreen)) {
++        gui->setLovedOnesFullscreen(!lovedOnes.fullscreen);
++        return true;
++    }
++    if (!lovedOnes.pixels)
++        return false;
++
++    bool cleanFull = lovedOnes.fullscreen && !lovedOnes.overlay;
+     int32_t stepX = lovedOnes.viewW / 4, stepY = lovedOnes.viewH / 4;
+     int count = lovedOnes.files.size();
+     switch (key >= 'A' && key <= 'Z' ? key + ('a' - 'A') : key) {
++    case ' ':
++        if (!lovedOnes.fullscreen)
++            return false;
++        gui->showLovedOnesOverlay(!lovedOnes.overlay);
++        return true;
++    case LV_KEY_UP:
++    case LV_KEY_DOWN:
++        if (!lovedOnes.fullscreen)
++            return false;
++        if (cleanFull) {
++            if (lovedOnes.zoom > 1)
++                lovedOnesPan(0, key == LV_KEY_UP ? stepY : -stepY);
++        } else {
++            lovedOnesStepFocus(focused, key == LV_KEY_UP ? -1 : 1);
++        }
++        return true;
++    case LV_KEY_LEFT:
++    case LV_KEY_RIGHT:
++        if (!lovedOnes.fullscreen)
++            return false;
++        if (cleanFull) {
++            if (lovedOnes.zoom > 1)
++                lovedOnesPan(key == LV_KEY_LEFT ? stepX : -stepX, 0);
++            else if (count > 1)
++                gui->showLovedOnesPhoto((lovedOnes.current + (key == LV_KEY_LEFT ? -1 : 1) + count) % count, nullptr);
++        } else {
++            lovedOnesStepFocus(focused, key == LV_KEY_LEFT ? -1 : 1);
++        }
++        return true;
+     case '+':
+     case '=':
+         lovedOnesZoom(lovedOnes.zoom * 2);
+@@ -2500,16 +2711,28 @@
+         return true;
+     case 'w':
+     case 'k':
+-        if (lovedOnes.zoom == 1)
+-            return false;
+-        lovedOnesPan(0, stepY);
+-        return true;
++        if (lovedOnes.zoom > 1) {
++            lovedOnesPan(0, stepY);
++            return true;
++        }
++        if (lovedOnes.fullscreen) {
++            if (!cleanFull)
++                lovedOnesStepFocus(focused, -1);
++            return true;
++        }
++        return false;
+     case 's':
+     case 'j':
+-        if (lovedOnes.zoom == 1)
+-            return false;
+-        lovedOnesPan(0, -stepY);
+-        return true;
++        if (lovedOnes.zoom > 1) {
++            lovedOnesPan(0, -stepY);
++            return true;
++        }
++        if (lovedOnes.fullscreen) {
++            if (!cleanFull)
++                lovedOnesStepFocus(focused, 1);
++            return true;
++        }
++        return false;
+     case 'a':
+     case 'h':
+     case 'd':
+@@ -2529,15 +2752,33 @@
+ void TFTView_320x240::ui_event_loved_ones(lv_event_t *e)
+ {
+     lv_obj_t *target = (lv_obj_t *)lv_event_get_target(e);
++    lv_event_code_t code = lv_event_get_code(e);
+     int count = lovedOnes.files.size();
+-    if (target == lovedOnes.view) { // dragging the photo
+-        lv_point_t vect;
+-        lv_indev_get_vect(lv_indev_active(), &vect);
+-        lovedOnesPan(vect.x, vect.y);
++    if (target == lovedOnes.view) { // dragging the photo, or tapping it in fullscreen to show/hide controls
++        lv_indev_t *indev = lv_indev_active();
++        if (code == LV_EVENT_PRESSED) {
++            lovedOnes.dragged = false;
++            if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER)
++                lv_indev_get_point(indev, &lovedOnes.pressPoint);
++        } else if (code == LV_EVENT_PRESSING) {
++            if (indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
++                lv_point_t pt;
++                lv_indev_get_point(indev, &pt);
++                if (std::abs(pt.x - lovedOnes.pressPoint.x) > 5 || std::abs(pt.y - lovedOnes.pressPoint.y) > 5)
++                    lovedOnes.dragged = true;
++                lv_point_t vect;
++                lv_indev_get_vect(indev, &vect);
++                lovedOnesPan(vect.x, vect.y);
++            }
++        } else if (code == LV_EVENT_CLICKED && !lovedOnes.dragged && lovedOnes.fullscreen) {
++            THIS->showLovedOnesOverlay(!lovedOnes.overlay);
++        }
+     } else if (target == lovedOnes.button) {
+         THIS->showLovedOnes();
+     } else if (target == lovedOnes.close) {
+         THIS->closeLovedOnes();
++    } else if (target == lovedOnes.full) {
++        THIS->setLovedOnesFullscreen(!lovedOnes.fullscreen);
+     } else if (target == lovedOnes.zoomIn || target == lovedOnes.zoomOut) {
+         lovedOnesZoom(target == lovedOnes.zoomIn ? lovedOnes.zoom * 2 : lovedOnes.zoom / 2);
+     } else if (count > 0) {
+@@ -17141,6 +17382,10 @@
+             lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+     }
+ 
++    if (!dialogPanel && focusContainer == objects.home_panel && lovedOnes.panel &&
++        !lv_obj_has_flag(lovedOnes.panel, LV_OBJ_FLAG_HIDDEN))
++        focusContainer = lovedOnes.panel;
++
+     if ((dialogPanel || activePanel != objects.map_panel) && isFocusableInside(lastFocused, focusContainer, defaultPanelGroup)) {
+         restoreGroupFocus(defaultPanelGroup, lastFocused);
+     } else if (dialogPanel || focusContainer == objects.tab_page_tools) {
+@@ -17165,6 +17410,9 @@
+     lv_obj_set_style_bg_image_recolor(b, colorMesh, LV_PART_MAIN);
+     lv_obj_set_style_bg_image_recolor_opa(b, 255, LV_PART_MAIN);
+ 
++    if (p != objects.home_panel && lovedOnes.panel && !lv_obj_has_flag(lovedOnes.panel, LV_OBJ_FLAG_HIDDEN))
++        closeLovedOnes();
++
+     if (activePanel) {
+         lv_obj_add_flag(activePanel, LV_OBJ_FLAG_HIDDEN);
+         if (activePanel == objects.nodes_panel) {
+@@ -25647,7 +25895,13 @@
+ void TFTView_320x240::setGroupFocus(lv_obj_t *panel)
+ {
+     if (panel == objects.home_panel) {
+-        lv_group_focus_obj(appsTabShown ? firstAppTile : objects.home_mail_button);
++        if (lovedOnes.panel && !lv_obj_has_flag(lovedOnes.panel, LV_OBJ_FLAG_HIDDEN))
++            lv_group_focus_obj(lovedOnes.fullscreen && !lovedOnes.overlay ? lovedOnes.view
++                               : lovedOnes.pixels || lovedOnes.fullscreen ? lovedOnes.full
++                               : lovedOnes.files.size() > 1               ? lovedOnes.next
++                                                                          : lovedOnes.close);
++        else
++            lv_group_focus_obj(appsTabShown ? firstAppTile : objects.home_mail_button);
+     } else if (panel == objects.nodes_panel) {
+         reconcileVirtualNodeListInputGroup(true);
+         if (virtualNodeList) {
