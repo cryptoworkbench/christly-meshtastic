@@ -1,0 +1,325 @@
+--- a/include/graphics/map/MapPanel.h
++++ b/include/graphics/map/MapPanel.h
+@@ -62,9 +62,9 @@
+     // a second map drawn over the tiles (none: no second map), and its opacity
+     void setOverlay(MapTile::OverlayLoader loader);
+     void setOverlayOpa(lv_opa_t opa);
+-    // the colour drawn transparent in the second map (redraws it), and the second map's colour in the middle
++    // the colour drawn transparent in the second map (redraws it), and the second map's colour at px/py
+     void setOverlayColorKey(const MapTile::ColorKey &key);
+-    bool overlayColorAtCenter(uint8_t &r, uint8_t &g, uint8_t &b) const;
++    bool overlayColorAt(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const;
+     void forceRedraw(bool onlyObjects = false);
+     bool redrawComplete(void) { return redrawCompleted; }
+     // for debugging
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -689,9 +689,14 @@
+     void showMapSliders(bool show);
+     void setForegroundMap(const char *style, bool store);
+     void setForegroundOpacity(int32_t percent, bool store);
+-    // T: the foreground map's colour in the middle of the map is drawn transparent; R and F widen and narrow
+-    // the range of colours around it
+-    void pickTransparentColor(void);
++    // T: a colour picker over the map, moved with the letter keys; the foreground map's colour under its tip is
++    // drawn transparent; R and F widen and narrow the range of colours around it
++    bool colorPicking(void);
++    void startColorPick(void);
++    bool colorPickKey(uint32_t key);
++    void moveColorPick(int32_t dx, int32_t dy);
++    void endColorPick(bool pick);
++    void pickTransparentColor(int32_t px, int32_t py);
+     void setTransparentRange(int32_t range);
+     static void ui_event_map_foreground_dropdown(lv_event_t *e);
+     static void ui_event_mapNodeButton(lv_event_t *e);
+--- a/source/graphics/map/MapPanel.cpp
++++ b/source/graphics/map/MapPanel.cpp
+@@ -592,10 +592,10 @@
+         needsRedraw = true;
+ }
+ 
+-bool MapPanel::overlayColorAtCenter(uint8_t &r, uint8_t &g, uint8_t &b) const
++bool MapPanel::overlayColorAt(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const
+ {
+     for (auto &it : tiles)
+-        if (it.second->overlayColor(widthPixel / 2, heightPixel / 2, r, g, b))
++        if (it.second->overlayColor(px, py, r, g, b))
+             return true;
+     return false;
+ }
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -18888,11 +18888,17 @@
+  * @brief on the map, W A S D and the vi keys H J K L move it and + - zoom it, whatever has the keypad focus
+  *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back;
+  *        M opens the map menu with its list of maps, B shows its brightness and contrast sliders, Q and E fade
+- *        the foreground map out and in, T makes the foreground's colour in the middle transparent (R and F widen
+- *        and narrow the range of colours)
++ *        the foreground map out and in, T shows a colour picker to make a foreground colour transparent (R and F
++ *        widen and narrow the range of colours)
+  */
+ bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
+ {
++    // T's colour picker takes all keys while it's shown on the map
++    if (gui && gui->colorPicking()) {
++        if (gui->activePanel == objects.map_panel && gui->activeSettings == eNone && !screenLocked)
++            return gui->colorPickKey(key);
++        gui->endColorPick(false);
++    }
+     if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
+         return false;
+     // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B Q E T R F do
+@@ -18934,10 +18940,9 @@
+         gui->setForegroundOpacity(gui->foregroundOpacity + (fade ? -10 : 10), true);
+         return true;
+     }
+-    // T makes the foreground map's colour in the middle of the map transparent, or on that colour opaque again;
+-    // R and F widen and narrow the range of transparent colours around it
++    // T shows the colour picker; R and F widen and narrow the range of transparent colours
+     if (key == 't' || key == 'T') {
+-        gui->pickTransparentColor();
++        gui->startColorPick();
+         return true;
+     }
+     if (key == 'r' || key == 'R' || key == 'f' || key == 'F') {
+@@ -20547,7 +20552,7 @@
+     lv_obj_set_style_border_width(mapOpacityLabel, swatch ? 4 : 0, LV_PART_MAIN);
+     if (swatch)
+         lv_obj_set_style_border_color(mapOpacityLabel, *swatch, LV_PART_MAIN);
+-    lv_obj_set_y(mapOpacityLabel, swatch ? 40 : 0);
++    lv_obj_align(mapOpacityLabel, LV_ALIGN_CENTER, 0, swatch ? 40 : 0);
+     lv_obj_remove_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_foreground(mapOpacityLabel);
+     if (!mapOpacityTimer) {
+@@ -20783,11 +20788,220 @@
+     flashMapNote(&swatch);
+ }
+ 
++// T's colour picker: a pipette whose tip (the bottom left pixel, PICKER_HOT_X/Y with the halo) is the picked
++// pixel; '#' is black, '.' the white glass; drawn with a white halo so it shows on dark maps too
++static const char *const pickerArt[] = {
++    "            ##  ", "           #### ", "          ######", "          ######",
++    "        # ##### ", "        ## ###  ", "       #.##     ", "      #...##    ",
++    "     #...#      ", "    #...#       ", "   #...#        ", "  #...#         ",
++    " #...#          ", "#...#           ", "##.#            ", "###             ",
++};
++static constexpr int32_t PICKER_SIZE = 18, PICKER_HOT_X = 1, PICKER_HOT_Y = 16;
++static lv_obj_t *mapPicker = nullptr;       // the colour picker over the map
++static lv_obj_t *mapPickerSwatch = nullptr; // the foreground's colour under its tip
++static int32_t pickX = -1, pickY = -1;      // the picked pixel in the map panel (kept for the next T)
++
++static const lv_image_dsc_t *pickerImage(void)
++{
++    static uint32_t pixels[PICKER_SIZE * PICKER_SIZE]; // ARGB8888
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    auto art = [](int32_t x, int32_t y) -> char {
++        return x < 1 || y < 1 || x > 16 || y > 16 ? ' ' : pickerArt[y - 1][x - 1];
++    };
++    for (int32_t y = 0; y < PICKER_SIZE; y++) {
++        for (int32_t x = 0; x < PICKER_SIZE; x++) {
++            bool halo = false;
++            for (int32_t dy = -1; dy <= 1; dy++)
++                for (int32_t dx = -1; dx <= 1; dx++)
++                    halo |= art(x + dx, y + dy) != ' ';
++            const char c = art(x, y);
++            pixels[y * PICKER_SIZE + x] = c == '#' ? 0xFF000000 : c == '.' || halo ? 0xFFFFFFFF : 0;
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_ARGB8888;
++    dsc.header.w = PICKER_SIZE;
++    dsc.header.h = PICKER_SIZE;
++    dsc.header.stride = PICKER_SIZE * 4;
++    dsc.data_size = sizeof(pixels);
++    dsc.data = (const uint8_t *)pixels;
++    return &dsc;
++}
++
++bool TFTView_320x240::colorPicking(void)
++{
++    return mapPicker && !lv_obj_has_flag(mapPicker, LV_OBJ_FLAG_HIDDEN);
++}
++
++/**
++ * @brief T: shows the colour picker over the map, where it was last (first in the middle); the letter keys move
++ *        it, T or Enter picks the foreground's colour under its tip, Del cancels
++ */
++void TFTView_320x240::startColorPick(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    if (!mapPicker) {
++        lv_obj_t *parent = objects.map_panel;
++        mapPicker = lv_image_create(parent);
++        lv_image_set_src(mapPicker, pickerImage());
++        mapPickerSwatch = lv_label_create(parent);
++        lv_obj_set_style_text_font(mapPickerSwatch, &ui_font_montserrat_12, LV_PART_MAIN);
++        lv_obj_set_style_bg_opa(mapPickerSwatch, LV_OPA_COVER, LV_PART_MAIN);
++        lv_obj_set_style_border_color(mapPickerSwatch, lv_color_black(), LV_PART_MAIN);
++        lv_obj_set_style_border_width(mapPickerSwatch, 1, LV_PART_MAIN);
++        lv_obj_set_style_outline_color(mapPickerSwatch, lv_color_white(), LV_PART_MAIN);
++        lv_obj_set_style_outline_width(mapPickerSwatch, 1, LV_PART_MAIN);
++        lv_obj_set_style_pad_hor(mapPickerSwatch, 4, LV_PART_MAIN);
++        lv_obj_set_style_pad_ver(mapPickerSwatch, 2, LV_PART_MAIN);
++        lv_obj_set_style_radius(mapPickerSwatch, 2, LV_PART_MAIN);
++        for (lv_obj_t *obj : {mapPicker, mapPickerSwatch}) {
++            lv_obj_add_flag(obj, lv_obj_flag_t(LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING));
++            lv_obj_remove_flag(obj, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE));
++        }
++    }
++    const int32_t w = lv_obj_get_width(objects.raw_map_panel), h = lv_obj_get_height(objects.raw_map_panel);
++    if (pickX < 0 || pickY < 0 || pickX >= w || pickY >= h) {
++        pickX = w / 2;
++        pickY = h / 2;
++    }
++    lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN); // the map menu would cover the map
++    for (lv_obj_t *obj : {mapPicker, mapPickerSwatch}) {
++        lv_obj_remove_flag(obj, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_move_foreground(obj);
++    }
++    moveColorPick(0, 0);
++
++    // the keys, at the bottom of the map until the picker is closed
++    lv_label_set_text(mapOpacityLabel, _("Move: WASD or HJKL, with Shift 1 pixel\nPick: T or Enter   Cancel: Del"));
++    lv_obj_set_style_text_font(mapOpacityLabel, &ui_font_montserrat_12, LV_PART_MAIN);
++    lv_obj_set_style_border_width(mapOpacityLabel, 0, LV_PART_MAIN);
++    lv_obj_align(mapOpacityLabel, LV_ALIGN_BOTTOM_MID, 0, -2);
++    lv_obj_remove_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(mapOpacityLabel);
++    if (mapOpacityTimer)
++        lv_timer_pause(mapOpacityTimer);
++}
++
++/**
++ * @brief the colour picker's keys: W A S D and H J K L move it 6 pixels (with Shift 1, the arrows 1 too),
++ *        T or Enter picks, Del or Esc cancels; other keys do nothing while it's shown
++ */
++bool TFTView_320x240::colorPickKey(uint32_t key)
++{
++    switch (key) {
++    case 'w':
++    case 'k':
++        moveColorPick(0, -6);
++        break;
++    case 's':
++    case 'j':
++        moveColorPick(0, 6);
++        break;
++    case 'a':
++    case 'h':
++        moveColorPick(-6, 0);
++        break;
++    case 'd':
++    case 'l':
++        moveColorPick(6, 0);
++        break;
++    case 'W':
++    case 'K':
++    case LV_KEY_UP:
++        moveColorPick(0, -1);
++        break;
++    case 'S':
++    case 'J':
++    case LV_KEY_DOWN:
++        moveColorPick(0, 1);
++        break;
++    case 'A':
++    case 'H':
++    case LV_KEY_LEFT:
++        moveColorPick(-1, 0);
++        break;
++    case 'D':
++    case 'L':
++    case LV_KEY_RIGHT:
++        moveColorPick(1, 0);
++        break;
++    case 't':
++    case 'T':
++    case LV_KEY_ENTER:
++    case '\r':
++        endColorPick(true);
++        break;
++    case LV_KEY_ESC:
++    case LV_KEY_BACKSPACE:
++    case LV_KEY_DEL:
++        endColorPick(false);
++        break;
++    default:
++        break;
++    }
++    return true;
++}
++
++/**
++ * @brief moves the colour picker by dx/dy pixels (kept on the map) and shows the foreground's colour under its tip
++ */
++void TFTView_320x240::moveColorPick(int32_t dx, int32_t dy)
++{
++    const int32_t w = lv_obj_get_width(objects.raw_map_panel), h = lv_obj_get_height(objects.raw_map_panel);
++    pickX = LV_CLAMP(0, pickX + dx, w - 1);
++    pickY = LV_CLAMP(0, pickY + dy, h - 1);
++
++    uint8_t r, g, b;
++    if (map && map->overlayColorAt(pickX, pickY, r, g, b)) {
++        lv_label_set_text_fmt(mapPickerSwatch, "#%02X%02X%02X", r, g, b);
++        lv_obj_set_style_bg_color(mapPickerSwatch, lv_color_make(r, g, b), LV_PART_MAIN);
++        const bool light = r * 77 + g * 150 + b * 29 > 128 * 256;
++        lv_obj_set_style_text_color(mapPickerSwatch, light ? lv_color_black() : lv_color_white(), LV_PART_MAIN);
++    } else {
++        lv_label_set_text(mapPickerSwatch, _("no foreground"));
++        lv_obj_set_style_bg_color(mapPickerSwatch, lv_color_hex(0x808080), LV_PART_MAIN);
++        lv_obj_set_style_text_color(mapPickerSwatch, lv_color_white(), LV_PART_MAIN);
++    }
++
++    // the picker's tip on the pixel, the swatch beside it (to the left near the right edge, below near the top)
++    lv_area_t raw, parent;
++    lv_obj_get_coords(objects.raw_map_panel, &raw);
++    lv_obj_get_content_coords(objects.map_panel, &parent);
++    const int32_t x = raw.x1 - parent.x1 + pickX, y = raw.y1 - parent.y1 + pickY;
++    lv_obj_set_pos(mapPicker, x - PICKER_HOT_X, y - PICKER_HOT_Y);
++    lv_obj_update_layout(mapPickerSwatch);
++    const int32_t sw = lv_obj_get_width(mapPickerSwatch), sh = lv_obj_get_height(mapPickerSwatch);
++    const int32_t sx = pickX + PICKER_SIZE + 2 + sw <= w ? x + PICKER_SIZE + 2 : x - sw - 6;
++    const int32_t sy = pickY - PICKER_SIZE - sh >= 0 ? y - PICKER_SIZE - sh : y + 6;
++    lv_obj_set_pos(mapPickerSwatch, sx, sy);
++}
++
++/**
++ * @brief closes the colour picker; pick: its pixel's colour becomes the transparent one
++ */
++void TFTView_320x240::endColorPick(bool pick)
++{
++    if (mapPicker) {
++        lv_obj_add_flag(mapPicker, LV_OBJ_FLAG_HIDDEN);
++        lv_obj_add_flag(mapPickerSwatch, LV_OBJ_FLAG_HIDDEN);
++    }
++    lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_remove_local_style_prop(mapOpacityLabel, LV_STYLE_TEXT_FONT, LV_PART_MAIN);
++    if (pick)
++        pickTransparentColor(pickX, pickY);
++}
++
+ /**
+- * @brief makes the foreground map's colour in the middle of the map transparent; when that colour is already
++ * @brief makes the foreground map's colour at px/py in the map transparent; when that colour is already
+  *        transparent, the foreground map is drawn opaque again
+  */
+-void TFTView_320x240::pickTransparentColor(void)
++void TFTView_320x240::pickTransparentColor(int32_t px, int32_t py)
+ {
+     MapTile::ColorKey key = MapTile::overlayKey;
+     uint8_t r, g, b;
+@@ -20796,7 +21010,7 @@
+         flashMapNote(nullptr);
+         return;
+     }
+-    if (!map->overlayColorAtCenter(r, g, b)) {
++    if (!map->overlayColorAt(px, py, r, g, b)) {
+         lv_label_set_text(mapOpacityLabel, _("No foreground map here"));
+         flashMapNote(nullptr);
+         return;
