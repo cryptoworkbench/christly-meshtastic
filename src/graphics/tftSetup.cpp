@@ -1,6 +1,7 @@
 #if HAS_TFT
 
 #include "SPILock.h"
+#include <algorithm>
 #include "sleep.h"
 
 #include "api/PacketAPI.h"
@@ -18,12 +19,8 @@
 #include "util/ISpiLock.h"
 #ifdef VIEW_320x240
 #include "generated/ui_320x240/screens.h"
-#ifdef ARCH_PORTDUINO
-#include "PortduinoFS.h"
-#else
-#include "LittleFS.h"
-#endif
-extern fs::FS &fileSystem;
+#include "generated/ui_320x240/fonts.h"
+#include "graphics/view/TFT/BootSubtitle.h"
 #endif
 
 #ifdef ARCH_PORTDUINO
@@ -649,14 +646,25 @@ static void customizeBootScreen(void)
     lv_label_set_long_mode(objects.firmware_label, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(objects.firmware_label, LV_PCT(95));
     lv_obj_set_style_text_align(objects.firmware_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-    static char subtitle[96] = "trust in the lord and saviour son of God\nJezus Christ";
-    File file = fileSystem.open("/prefs/bootsubtitle.txt", "r");
-    if (file) {
-        size_t count = file.read((uint8_t *)subtitle, sizeof(subtitle) - 1);
-        subtitle[count] = '\0';
-        file.close();
+    lv_label_set_text(objects.firmware_label, bootSubtitle());
+
+    // the subtitle grows upwards: a long one gets a smaller font, the title goes up with it and when
+    // there's no room left below the logo, the logo too
+    lv_obj_update_layout(objects.firmware_label);
+    int32_t lineHeight = lv_font_get_line_height(lv_obj_get_style_text_font(objects.firmware_label, LV_PART_MAIN));
+    if (lv_obj_get_height(objects.firmware_label) > 3 * lineHeight) {
+        lv_obj_set_style_text_font(objects.firmware_label, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
+        lv_obj_update_layout(objects.firmware_label);
     }
-    lv_label_set_text(objects.firmware_label, subtitle);
+    int32_t lift = std::max<int32_t>(0, lv_obj_get_height(objects.firmware_label) - 2 * lineHeight);
+    lv_obj_update_layout(objects.boot_logo);
+    lv_area_t logo, title;
+    lv_obj_get_coords(objects.boot_logo, &logo);
+    lv_obj_get_coords(objects.meshtastic_url, &title);
+    int32_t room = std::max<int32_t>(0, title.y1 - logo.y2 - 4);
+    int32_t logoLift = std::min<int32_t>(std::max<int32_t>(0, lift - room), std::max<int32_t>(0, logo.y1 - 4));
+    lv_obj_set_y(objects.boot_logo, lv_obj_get_style_y(objects.boot_logo, LV_PART_MAIN) - logoLift);
+    lv_obj_set_y(objects.meshtastic_url, -55 - std::min(lift, room + logoLift));
 #endif
 }
 

@@ -1,102 +1,327 @@
+--- /dev/null
++++ b/include/graphics/view/TFT/BootSubtitle.h
+@@ -0,0 +1,5 @@
++#pragma once
++
++// the text below "WSHTF" on the boot screen: "Boot text" in the settings changes it, kept in
++// /prefs/bootsubtitle.txt (the default text when there's no such file)
++const char *bootSubtitle(void);
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -161,7 +161,8 @@
+         eDisplayMode,
+         eModifyChannel,
+         eFtpPassword,
+-        eDateTime
++        eDateTime,
++        eBootText
+     };
+ 
+     enum class Language {
+@@ -331,6 +332,10 @@
+     static void ui_event_clock_button(lv_event_t *e);
+     void createLogoSetting(void);
+     static void ui_event_logo_button(lv_event_t *e);
++    void createBootTextSetting(void);
++    void createBootText(void);
++    void showBootText(void);
++    void applyBootText(void);
+     void createPhoneTimeSync(void);
+     void updatePhoneTimeSync(void);
+     void showPhoneTimePopup(uint32_t phoneUtc, const char *tzdef);
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -1145,6 +1145,80 @@
-     applyLogos();
+@@ -19,6 +19,7 @@
+ #include "graphics/view/TFT/DropdownKeyNavigation.h"
+ #include "graphics/view/TFT/NavigationPanelLayout.h"
+ #include "graphics/view/TFT/TFTView_Debug.h"
++#include "graphics/view/TFT/BootSubtitle.h"
+ #include "graphics/view/TFT/TextareaEditContext.h"
+ #include "graphics/view/TFT/Themes.h"
+ #include "images.h"
+@@ -15634,6 +15635,254 @@
+         THIS->showDateTime();
  }
  
-+static lv_obj_t *subtitleEditor = nullptr;
++// "Boot text": the text below the logo on the boot screen, kept in a file
++static const char *bootTextFile = "/prefs/bootsubtitle.txt";
++static const char *defaultBootText = "trust in the lord and saviour son of God\nJezus Christ";
++constexpr uint32_t maxBootText = 95;
++constexpr uint32_t maxBootTextLines = 4; // what fits between the logo and the bottom of the boot screen
 +
-+static void saveBootSubtitle()
++const char *bootSubtitle(void)
 +{
-+    if (!subtitleEditor)
-+        return;
-+    fileSystem.mkdir("/prefs");
-+    File file = fileSystem.open("/prefs/bootsubtitle.txt", "w");
++    static char text[maxBootText + 1];
++    strcpy(text, defaultBootText);
++    File file = fileSystem.open(bootTextFile, "r");
 +    if (file) {
-+        const char *text = lv_textarea_get_text(subtitleEditor);
-+        file.write((const uint8_t *)text, strlen(text));
++        size_t n = file.read((uint8_t *)text, maxBootText);
++        text[n] = '\0';
 +        file.close();
 +    }
-+    TextareaEditContext::release(subtitleEditor);
-+    lv_keyboard_set_textarea(objects.keyboard, nullptr);
-+    lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
-+    lv_obj_del(subtitleEditor);
-+    subtitleEditor = nullptr;
++    return text;
 +}
 +
-+static void editBootSubtitle(lv_event_t *)
++static struct {
++    lv_obj_t *button;
++    lv_obj_t *panel;
++    lv_obj_t *field;
++    lv_obj_t *keyboard;
++    lv_obj_t *focusChain[3]; // Default, Cancel, OK: Left / Right on the keyboard moves along it
++    uint32_t cursor;         // where the cursor was before an Up / Down key
++} bootText;
++
++static void hideBootTextKeyboard(void)
 +{
-+    char text[96] = "trust in the lord and saviour son of God\nJezus Christ";
-+    File file = fileSystem.open("/prefs/bootsubtitle.txt", "r");
-+    if (file) {
-+        const size_t count = file.read((uint8_t *)text, sizeof(text) - 1);
-+        text[count] = '\0';
-+        file.close();
-+    }
-+    subtitleEditor = lv_textarea_create(objects.main_screen);
-+    lv_obj_add_event_cb(subtitleEditor, TextareaEditContext::handleEvent, LV_EVENT_ALL, nullptr);
-+    lv_obj_set_size(subtitleEditor, 290, 72);
-+    lv_obj_align(subtitleEditor, LV_ALIGN_TOP_MID, 0, 12);
-+    lv_obj_set_style_bg_color(subtitleEditor, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_bg_opa(subtitleEditor, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_border_color(subtitleEditor, lv_color_hex(0xff2878b8), LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_border_width(subtitleEditor, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_text_color(subtitleEditor, lv_color_black(), LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_pad_all(subtitleEditor, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_textarea_set_max_length(subtitleEditor, sizeof(text) - 1);
-+    lv_textarea_set_text(subtitleEditor, text);
-+    lv_area_t textCoords, keyboardCoords;
-+    lv_obj_get_coords(subtitleEditor, &textCoords);
-+    lv_obj_get_coords(objects.keyboard, &keyboardCoords);
-+    const int32_t keyboardHeight = keyboardCoords.y2 - keyboardCoords.y1;
-+    const int32_t screenHeight = lv_display_get_vertical_resolution(lv_obj_get_display(objects.main_screen));
-+    if (textCoords.y1 > keyboardHeight + 30)
-+        lv_obj_set_pos(objects.keyboard, 0, 28);
-+    else if (textCoords.y1 + 10 > screenHeight / 2)
-+        lv_obj_set_pos(objects.keyboard, 0, textCoords.y1 - keyboardHeight - 2);
-+    else
-+        lv_obj_set_pos(objects.keyboard, 0, textCoords.y2 + 3);
-+    lv_keyboard_set_textarea(objects.keyboard, subtitleEditor);
-+    lv_obj_remove_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
-+    lv_group_focus_obj(subtitleEditor);
++    lv_obj_add_flag(bootText.keyboard, LV_OBJ_FLAG_HIDDEN);
 +}
 +
-+static void createBootSubtitleSetting()
++/**
++ * @brief "Boot text" entry below "Logo" in the settings
++ */
++void TFTView_320x240::createBootTextSetting(void)
 +{
 +    lv_obj_t *logoButton = lv_obj_get_parent(logosLabel);
-+    lv_obj_t *button = lv_button_create(lv_obj_get_parent(logoButton));
-+    lv_obj_set_size(button, LV_PCT(95), 30);
-+    add_style_settings_button_style(button);
-+    lv_obj_set_style_align(button, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_set_style_shadow_width(button, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_move_to_index(button, lv_obj_get_index(logoButton) + 1);
-+    lv_obj_t *label = lv_label_create(button);
-+    lv_label_set_text(label, "Edit boot subtitle");
++    lv_obj_t *btn = bootText.button = lv_button_create(lv_obj_get_parent(logoButton));
++    lv_obj_set_size(btn, LV_PCT(95), 30);
++    add_style_settings_button_style(btn);
++    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_move_to_index(btn, lv_obj_get_index(logoButton) + 1);
++
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, _("Boot text"));
 +    lv_obj_set_size(label, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_obj_set_style_text_color(label, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
 +    lv_obj_set_style_align(label, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
 +    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
-+    lv_obj_add_event_cb(button, [](lv_event_t *e) { editBootSubtitle(e); }, LV_EVENT_CLICKED, nullptr);
++    lv_obj_add_event_cb(
++        btn,
++        [](lv_event_t *e) {
++            if (THIS->activeSettings == eNone)
++                THIS->showBootText();
++        },
++        LV_EVENT_CLICKED, NULL);
 +}
 +
- void TFTView_320x240::ui_event_logo_button(lv_event_t *e)
- {
-     if (THIS->activeSettings != eNone)
-@@ -16085,6 +16159,7 @@
++/**
++ * @brief boot text page: the text (typed on the T-Deck keyboard, a tap opens the on-screen keyboard),
++ *        Default, Cancel and OK
++ */
++void TFTView_320x240::createBootText(void)
++{
++    lv_obj_t *panel = lv_obj_create(objects.main_screen);
++    bootText.panel = panel;
++    lv_obj_set_size(panel, 250, 212);
++    lv_obj_set_align(panel, LV_ALIGN_TOP_MID);
++    lv_obj_set_pos(panel, lv_pct(6), 26); // centered next to the control row on the left
++    addToControlRowLayout(panel);
++    lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_settings_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(panel, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_opa(panel, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("Boot screen text"));
++    lv_obj_set_pos(title, 0, 0);
++
++    // the text: Enter starts a new line (up to 4 lines), Esc is Cancel, Down on the last line goes to OK
++    static char accepted[0x7f - 0x20 + 2];
++    lv_snprintf(accepted, sizeof(accepted), "%s\n", printableChars());
++    lv_obj_t *field = bootText.field = lv_textarea_create(panel);
++    lv_textarea_set_accepted_chars(field, accepted);
++    lv_textarea_set_max_length(field, maxBootText);
++    lv_obj_set_pos(field, 0, 24);
++    lv_obj_set_size(field, LV_PCT(100), 78);
++    lv_obj_set_style_pad_all(field, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(field, TextareaEditContext::handleEvent, LV_EVENT_ALL, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            const char *text = lv_textarea_get_text(lv_event_get_target_obj(e));
++            const char *insert = (const char *)lv_event_get_param(e);
++            auto lines = [](const char *s) { return (uint32_t)std::count(s, s + strlen(s), '\n'); };
++            if (insert && lines(text) + lines(insert) >= maxBootTextLines)
++                lv_textarea_set_insert_replace(lv_event_get_target_obj(e), "");
++        },
++        LV_EVENT_INSERT, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            lv_obj_t *field = lv_event_get_target_obj(e);
++            uint32_t key = lv_event_get_key(e);
++            lv_event_t click = {.code = LV_EVENT_CLICKED};
++            if (key == LV_KEY_ESC) {
++                ui_event_cancel(&click);
++            } else if (key == '\r') { // the simulator's Return key
++                lv_textarea_add_char(field, '\n');
++            } else {
++                bootText.cursor = lv_textarea_get_cursor_pos(field);
++                return;
++            }
++            lv_event_stop_processing(e);
++        },
++        (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            lv_obj_t *field = lv_event_get_target_obj(e);
++            if (lv_event_get_key(e) == LV_KEY_DOWN && lv_textarea_get_cursor_pos(field) == bootText.cursor)
++                lv_group_focus_obj(bootText.focusChain[2]);
++        },
++        LV_EVENT_KEY, NULL);
++    lv_obj_add_event_cb(
++        field,
++        [](lv_event_t *e) {
++            if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++                lv_obj_remove_flag(bootText.keyboard, LV_OBJ_FLAG_HIDDEN);
++                lv_obj_move_foreground(bootText.keyboard);
++            }
++        },
++        LV_EVENT_CLICKED, NULL);
++
++    // on the buttons Left / Right go along them, Up goes back to the text and Esc is Cancel
++    auto keyEvent = [](lv_event_t *e) {
++        lv_obj_t *obj = lv_event_get_target_obj(e);
++        uint32_t key = lv_event_get_key(e);
++        lv_event_t click = {.code = LV_EVENT_CLICKED};
++        if (key == LV_KEY_ESC) {
++            ui_event_cancel(&click);
++        } else if (key == LV_KEY_UP) {
++            lv_group_focus_obj(bootText.field);
++        } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++            int32_t i = std::find(std::begin(bootText.focusChain), std::end(bootText.focusChain), obj) -
++                        std::begin(bootText.focusChain);
++            lv_group_focus_obj(bootText.focusChain[std::max<int32_t>(0, std::min<int32_t>(i + (key == LV_KEY_RIGHT ? 1 : -1), 2))]);
++        } else {
++            return;
++        }
++        lv_event_stop_processing(e);
++    };
++    auto button = [panel, keyEvent](const char *text, int32_t x, lv_event_cb_t cb) {
++        lv_obj_t *btn = lv_btn_create(panel);
++        lv_obj_set_pos(btn, x, 162);
++        lv_obj_set_size(btn, 70, 30);
++        lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_t *label = lv_label_create(btn);
++        lv_label_set_text(label, text);
++        lv_obj_center(label);
++        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++        lv_obj_add_event_cb(btn, keyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        return btn;
++    };
++    bootText.focusChain[0] = button(
++        _("Default"), 0,
++        [](lv_event_t *e) {
++            lv_textarea_set_text(bootText.field, defaultBootText);
++            lv_group_focus_obj(bootText.field);
++        });
++    bootText.focusChain[1] = button(_("Cancel"), 78, ui_event_cancel);
++    bootText.focusChain[2] = button(_("OK"), 156, ui_event_ok);
++
++    // on-screen keyboard over the buttons; its check mark and keyboard keys only close it
++    lv_obj_t *kb = bootText.keyboard = lv_keyboard_create(objects.main_screen);
++    lv_obj_set_size(kb, LV_PCT(100), LV_PCT(40));
++    lv_obj_align(kb, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(kb, false);
++    lv_keyboard_set_textarea(kb, field);
++    copyKeyboardStyle(kb);
++    lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_add_event_cb(
++        kb, [](lv_event_t *e) { hideBootTextKeyboard(); }, LV_EVENT_READY, NULL);
++    lv_obj_add_event_cb(
++        kb, [](lv_event_t *e) { hideBootTextKeyboard(); }, LV_EVENT_CANCEL, NULL);
++}
++
++/**
++ * @brief open the boot text page with the saved text, or the default one
++ */
++void TFTView_320x240::showBootText(void)
++{
++    if (!bootText.panel)
++        createBootText();
++
++    lv_textarea_set_text(bootText.field, bootSubtitle());
++    lv_textarea_set_cursor_pos(bootText.field, LV_TEXTAREA_CURSOR_LAST);
++
++    hideBootTextKeyboard();
++    lv_obj_clear_flag(bootText.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(bootText.panel);
++    lv_group_focus_obj(bootText.field);
++    disablePanel(objects.controller_panel);
++    disablePanel(objects.tab_page_basic_settings);
++    activeSettings = eBootText;
++}
++
++/**
++ * @brief store the edited text for the next boot; the default text needs no file
++ */
++void TFTView_320x240::applyBootText(void)
++{
++    const char *text = lv_textarea_get_text(bootText.field);
++    if (strcmp(text, defaultBootText) == 0) {
++        fileSystem.remove(bootTextFile);
++        return;
++    }
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(bootTextFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", bootTextFile);
++        return;
++    }
++    file.write((const uint8_t *)text, strlen(text));
++    file.close();
++}
++
++/**
++ * @brief close the boot text page, back to its entry in the settings
++ */
++static void closeBootText(void)
++{
++    TextareaEditContext::release(bootText.field);
++    hideBootTextKeyboard();
++    lv_obj_add_flag(bootText.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(bootText.button);
++}
++
+ // time and location sync with the phone over Bluetooth: a row for each below "Date & Time" in the
+ // settings, a pop-up when the phone sends its time while the clock isn't set at all, and one when it
+ // sends a location that isn't ours
+@@ -16085,6 +16334,7 @@
      createControlRowSetting();
      createClockSetting();
      createLogoSetting();
-+    createBootSubtitleSetting();
++    createBootTextSetting();
      createTimeoutSwitch();
      createDateTimeSetting();
      createPhoneTimeSync();
-@@ -19425,6 +19500,10 @@
+@@ -23045,6 +23295,11 @@
+             lv_group_focus_obj(objects.basic_settings_timezone_button);
              break;
          }
-         case 39: { // checkmark
-+            if (subtitleEditor) {
-+                saveBootSubtitle();
-+                return;
-+            }
-             if (THIS->activePanel == objects.messages_panel) {
-                 THIS->hideKeyboard(objects.messages_panel);
-             } else {
++        case eBootText: {
++            THIS->applyBootText();
++            closeBootText();
++            break;
++        }
+         default:
+             ILOG_ERROR("Unhandled ok event");
+             break;
+@@ -23179,6 +23434,10 @@
+             lv_group_focus_obj(objects.basic_settings_timezone_button);
+             break;
+         }
++        case TFTView_320x240::eBootText: {
++            closeBootText();
++            break;
++        }
+         default:
+             ILOG_ERROR("Unhandled cancel event");
+             break;
