@@ -1,0 +1,369 @@
+--- a/include/graphics/map/MapPanel.h
++++ b/include/graphics/map/MapPanel.h
+@@ -62,6 +62,9 @@
+     // a second map drawn over the tiles (none: no second map), and its opacity
+     void setOverlay(MapTile::OverlayLoader loader);
+     void setOverlayOpa(lv_opa_t opa);
++    // the colour drawn transparent in the second map (redraws it), and the second map's colour in the middle
++    void setOverlayColorKey(const MapTile::ColorKey &key);
++    bool overlayColorAtCenter(uint8_t &r, uint8_t &g, uint8_t &b) const;
+     void forceRedraw(bool onlyObjects = false);
+     bool redrawComplete(void) { return redrawCompleted; }
+     // for debugging
+--- a/include/graphics/map/MapTile.h
++++ b/include/graphics/map/MapTile.h
+@@ -28,10 +28,23 @@
+     static lv_opa_t overlayOpa;         // opacity of the second map
+     void setOverlayOpa(lv_opa_t opa);
+ 
++    // a colour of the second map that is drawn transparent: pixels within tolerance of it (largest difference of
++    // the 8-bit R, G and B) get no alpha, and the next FEATHER levels fade in, for smooth edges
++    struct ColorKey {
++        bool on = false;
++        uint8_t r = 0, g = 0, b = 0;
++        uint8_t tolerance = 24;
++        static constexpr int FEATHER = 16;
++    };
++    static ColorKey overlayKey;
++    // the second map's colour at px/py in the parent panel, false if no second-map tile is there
++    bool overlayColor(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const;
++
+     bool isPending = false; // enqueued in AsyncTileLoader, result not yet applied
+ 
+   protected:
+     void loadOverlay(lv_obj_t *p);
++    static void applyColorKey(lv_obj_t *image);
+     static void deleteImage(lv_obj_t *image);
+ 
+     int16_t x;         // x-pos in parent panel
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -689,6 +689,10 @@
+     void showMapSliders(bool show);
+     void setForegroundMap(const char *style, bool store);
+     void setForegroundOpacity(int32_t percent, bool store);
++    // T: the foreground map's colour in the middle of the map is drawn transparent; R and F widen and narrow
++    // the range of colours around it
++    void pickTransparentColor(void);
++    void setTransparentRange(int32_t range);
+     static void ui_event_map_foreground_dropdown(lv_event_t *e);
+     static void ui_event_mapNodeButton(lv_event_t *e);
+     static void ui_event_chatNodeButton(lv_event_t *e);
+--- a/source/graphics/map/MapPanel.cpp
++++ b/source/graphics/map/MapPanel.cpp
+@@ -585,6 +585,21 @@
+         it.second->setOverlayOpa(opa);
+ }
+ 
++void MapPanel::setOverlayColorKey(const MapTile::ColorKey &key)
++{
++    MapTile::overlayKey = key;
++    if (MapTile::overlayLoader)
++        needsRedraw = true;
++}
++
++bool MapPanel::overlayColorAtCenter(uint8_t &r, uint8_t &g, uint8_t &b) const
++{
++    for (auto &it : tiles)
++        if (it.second->overlayColor(widthPixel / 2, heightPixel / 2, r, g, b))
++            return true;
++    return false;
++}
++
+ void MapPanel::forceRedraw(bool onlyObjects)
+ {
+     if (onlyObjects) {
+--- a/source/graphics/map/MapTile.cpp
++++ b/source/graphics/map/MapTile.cpp
+@@ -13,6 +13,7 @@
+ 
+ MapTile::OverlayLoader MapTile::overlayLoader;
+ lv_opa_t MapTile::overlayOpa = LV_OPA_50;
++MapTile::ColorKey MapTile::overlayKey;
+ 
+ MapTile::MapTile(uint32_t xTile, uint32_t yTile)
+     : OSMTiles<lv_obj_t>::Tile(xTile, yTile, MapTileSettings::getZoomLevel()), img(nullptr), lbl(nullptr), overlay(nullptr)
+@@ -81,6 +82,85 @@
+     if (!overlayLoader(zoomLevel, xTile, yTile, overlay)) {
+         deleteImage(overlay);
+         overlay = nullptr;
++    } else if (overlayKey.on) {
++        applyColorKey(overlay);
++    }
++}
++
++static inline void rgb565To888(uint16_t px, uint8_t &r, uint8_t &g, uint8_t &b)
++{
++    r = ((px >> 8) & 0xF8) | (px >> 13);
++    g = ((px >> 3) & 0xFC) | ((px >> 9) & 0x03);
++    b = ((px << 3) & 0xF8) | ((px >> 2) & 0x07);
++}
++
++static inline uint16_t greyTo565(uint8_t l)
++{
++    return ((l & 0xF8) << 8) | ((l & 0xFC) << 3) | (l >> 3);
++}
++
++/**
++ * make the colour key's pixels of a decoded tile image (RGB565 or L8, owned by the tile) transparent:
++ * the image becomes RGB565A8, its colours followed by an alpha plane
++ */
++void MapTile::applyColorKey(lv_obj_t *image)
++{
++    lv_image_dsc_t *dsc = (lv_image_dsc_t *)lv_image_get_src(image);
++    if (!dsc || lv_image_src_get_type(dsc) != LV_IMAGE_SRC_VARIABLE || dsc->header.magic != LV_IMAGE_HEADER_MAGIC ||
++        !(dsc->header.flags & LV_IMAGE_FLAGS_USER1))
++        return;
++    const lv_color_format_t cf = (lv_color_format_t)dsc->header.cf;
++    if (cf != LV_COLOR_FORMAT_RGB565 && cf != LV_COLOR_FORMAT_L8)
++        return;
++    const uint32_t w = dsc->header.w, h = dsc->header.h, n = w * h;
++    uint8_t *data = (uint8_t *)lv_malloc(n * 3);
++    if (!data)
++        return;
++    uint16_t *rgb = (uint16_t *)data;
++    uint8_t *alpha = data + n * 2;
++    const int tolerance = overlayKey.tolerance;
++    for (uint32_t i = 0; i < n; i++) {
++        const uint16_t px = cf == LV_COLOR_FORMAT_RGB565 ? ((const uint16_t *)dsc->data)[i] : greyTo565(dsc->data[i]);
++        uint8_t r, g, b;
++        rgb565To888(px, r, g, b);
++        const int d = LV_MAX(LV_MAX(LV_ABS(r - overlayKey.r), LV_ABS(g - overlayKey.g)), LV_ABS(b - overlayKey.b));
++        rgb[i] = px;
++        alpha[i] = d <= tolerance ? 0 : d >= tolerance + ColorKey::FEATHER ? 255 : (d - tolerance) * 255 / ColorKey::FEATHER;
++    }
++
++    // swap the pixels under the image object, so it reads the new header
++    lv_image_set_src(image, NULL);
++    lv_image_cache_drop(dsc);
++    lv_free((void *)dsc->data);
++    dsc->data = data;
++    dsc->data_size = n * 3;
++    dsc->header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc->header.stride = w * 2;
++    lv_image_set_src(image, dsc);
++}
++
++bool MapTile::overlayColor(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const
++{
++    if (!overlay)
++        return false;
++    const lv_image_dsc_t *dsc = (const lv_image_dsc_t *)lv_image_get_src(overlay);
++    if (!dsc || lv_image_src_get_type(dsc) != LV_IMAGE_SRC_VARIABLE || dsc->header.magic != LV_IMAGE_HEADER_MAGIC ||
++        !dsc->data)
++        return false;
++    const int32_t ix = px - x, iy = py - y;
++    if (ix < 0 || iy < 0 || ix >= (int32_t)dsc->header.w || iy >= (int32_t)dsc->header.h)
++        return false;
++    const uint32_t i = iy * dsc->header.w + ix;
++    switch (dsc->header.cf) {
++    case LV_COLOR_FORMAT_RGB565:
++    case LV_COLOR_FORMAT_RGB565A8:
++        rgb565To888(((const uint16_t *)dsc->data)[i], r, g, b);
++        return true;
++    case LV_COLOR_FORMAT_L8:
++        r = g = b = dsc->data[i];
++        return true;
++    default:
++        return false;
+     }
+ }
+ 
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -18888,13 +18888,14 @@
+  * @brief on the map, W A S D and the vi keys H J K L move it and + - zoom it, whatever has the keypad focus
+  *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back;
+  *        M opens the map menu with its list of maps, B shows its brightness and contrast sliders, Q and E fade
+- *        the foreground map out and in
++ *        the foreground map out and in, T makes the foreground's colour in the middle transparent (R and F widen
++ *        and narrow the range of colours)
+  */
+ bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
+ {
+     if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
+         return false;
+-    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B Q E do
++    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B Q E T R F do
+     lv_group_t *group = lv_indev_get_group(indev);
+     lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
+     if (group == groups.mainButtons || (focused && lv_obj_has_class(focused, &lv_textarea_class)))
+@@ -18933,6 +18934,17 @@
+         gui->setForegroundOpacity(gui->foregroundOpacity + (fade ? -10 : 10), true);
+         return true;
+     }
++    // T makes the foreground map's colour in the middle of the map transparent, or on that colour opaque again;
++    // R and F widen and narrow the range of transparent colours around it
++    if (key == 't' || key == 'T') {
++        gui->pickTransparentColor();
++        return true;
++    }
++    if (key == 'r' || key == 'R' || key == 'f' || key == 'F') {
++        const bool wider = key == 'r' || key == 'R';
++        gui->setTransparentRange(MapTile::overlayKey.tolerance + (wider ? 8 : -8));
++        return true;
++    }
+     if (!lv_obj_has_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN))
+         return false;
+ 
+@@ -20495,6 +20507,60 @@
+ static lv_obj_t *mapOpacityLabel = nullptr;       // the foreground's opacity, shown for a moment after Q or E
+ static lv_timer_t *mapOpacityTimer = nullptr;
+ static const char *foregroundFile = "/prefs/mapfore.dat"; // foreground opacity (one byte, percent), then its map
++static const char *transparentFile = "/prefs/mapkey.dat";  // foreground's transparent colour: on, R, G, B, range
++
++static void storeTransparent(const MapTile::ColorKey &key)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(transparentFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", transparentFile);
++        return;
++    }
++    const uint8_t data[5] = {key.on, key.r, key.g, key.b, key.tolerance};
++    file.write(data, sizeof(data));
++    file.close();
++}
++
++static void loadTransparent(MapTile::ColorKey &key)
++{
++    File file = fileSystem.open(transparentFile, "r");
++    if (!file)
++        return;
++    uint8_t data[5];
++    if (file.read(data, sizeof(data)) == sizeof(data)) {
++        key.on = data[0];
++        key.r = data[1];
++        key.g = data[2];
++        key.b = data[3];
++        key.tolerance = data[4];
++    }
++    file.close();
++}
++
++/**
++ * shows the map note (opacity or transparent colour) for a moment; swatch: framed in that colour, under the
++ * middle of the map so the picked spot stays visible
++ */
++static void flashMapNote(const lv_color_t *swatch)
++{
++    lv_obj_set_style_border_width(mapOpacityLabel, swatch ? 4 : 0, LV_PART_MAIN);
++    if (swatch)
++        lv_obj_set_style_border_color(mapOpacityLabel, *swatch, LV_PART_MAIN);
++    lv_obj_set_y(mapOpacityLabel, swatch ? 40 : 0);
++    lv_obj_remove_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(mapOpacityLabel);
++    if (!mapOpacityTimer) {
++        mapOpacityTimer = lv_timer_create(
++            [](lv_timer_t *timer) {
++                lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++                lv_timer_pause(timer);
++            },
++            1500, nullptr);
++    }
++    lv_timer_reset(mapOpacityTimer);
++    lv_timer_resume(mapOpacityTimer);
++}
+ 
+ static void storeForeground(int32_t opacity, const std::string &style)
+ {
+@@ -20700,20 +20766,75 @@
+         if (store)
+             storeForeground(foregroundOpacity, foregroundStyle);
+     }
+-    if (!store)
++    if (store)
++        flashMapNote(nullptr);
++}
++
++static void showTransparentNote(const MapTile::ColorKey &key)
++{
++    if (!key.on) {
++        lv_label_set_text(mapOpacityLabel, _("Transparent colour off"));
++        flashMapNote(nullptr);
+         return;
+-    lv_obj_remove_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
+-    lv_obj_move_foreground(mapOpacityLabel);
+-    if (!mapOpacityTimer) {
+-        mapOpacityTimer = lv_timer_create(
+-            [](lv_timer_t *timer) {
+-                lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
+-                lv_timer_pause(timer);
+-            },
+-            1500, nullptr);
+     }
+-    lv_timer_reset(mapOpacityTimer);
+-    lv_timer_resume(mapOpacityTimer);
++    lv_label_set_text_fmt(mapOpacityLabel, _("Transparent #%02X%02X%02X, range %d"), key.r, key.g, key.b,
++                          (int)key.tolerance);
++    const lv_color_t swatch = lv_color_make(key.r, key.g, key.b);
++    flashMapNote(&swatch);
++}
++
++/**
++ * @brief makes the foreground map's colour in the middle of the map transparent; when that colour is already
++ *        transparent, the foreground map is drawn opaque again
++ */
++void TFTView_320x240::pickTransparentColor(void)
++{
++    MapTile::ColorKey key = MapTile::overlayKey;
++    uint8_t r, g, b;
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    if (!map->overlayColorAtCenter(r, g, b)) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map here"));
++        flashMapNote(nullptr);
++        return;
++    }
++    const int d = LV_MAX(LV_MAX(LV_ABS(r - key.r), LV_ABS(g - key.g)), LV_ABS(b - key.b));
++    if (key.on && d <= key.tolerance) {
++        key.on = false;
++    } else {
++        key.on = true;
++        key.r = r;
++        key.g = g;
++        key.b = b;
++    }
++    map->setOverlayColorKey(key);
++    storeTransparent(key);
++    showTransparentNote(key);
++}
++
++/**
++ * @brief sets how far (0-200 per 8-bit channel) a foreground colour may be from the transparent one
++ */
++void TFTView_320x240::setTransparentRange(int32_t range)
++{
++    MapTile::ColorKey key = MapTile::overlayKey;
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    if (!key.on) {
++        lv_label_set_text(mapOpacityLabel, _("No transparent colour (T)"));
++        flashMapNote(nullptr);
++        return;
++    }
++    key.tolerance = LV_CLAMP(0, range, 200);
++    map->setOverlayColorKey(key);
++    storeTransparent(key);
++    showTransparentNote(key);
+ }
+ 
+ void TFTView_320x240::ui_event_map_foreground_dropdown(lv_event_t *e)
+@@ -21416,6 +21537,11 @@
+ #endif
+         mapFilterPublicationValid = false;
+         loadForeground(foregroundOpacity, foregroundStyle); // applied once the maps on the SD card are known
++        {
++            MapTile::ColorKey key;
++            loadTransparent(key);
++            map->setOverlayColorKey(key);
++        }
+         map->setHomeLocationImage(objects.home_location_image);
+         lv_obj_add_event_cb(objects.raw_map_panel, ui_event_gps_overlay, LV_EVENT_DRAW_POST, NULL);
+         createMapPin();
