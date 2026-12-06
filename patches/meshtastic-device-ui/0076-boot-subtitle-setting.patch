@@ -1,0 +1,102 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1145,6 +1145,80 @@
+     applyLogos();
+ }
+ 
++static lv_obj_t *subtitleEditor = nullptr;
++
++static void saveBootSubtitle()
++{
++    if (!subtitleEditor)
++        return;
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open("/prefs/bootsubtitle.txt", "w");
++    if (file) {
++        const char *text = lv_textarea_get_text(subtitleEditor);
++        file.write((const uint8_t *)text, strlen(text));
++        file.close();
++    }
++    TextareaEditContext::release(subtitleEditor);
++    lv_keyboard_set_textarea(objects.keyboard, nullptr);
++    lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_del(subtitleEditor);
++    subtitleEditor = nullptr;
++}
++
++static void editBootSubtitle(lv_event_t *)
++{
++    char text[96] = "trust in the lord and saviour son of God\nJezus Christ";
++    File file = fileSystem.open("/prefs/bootsubtitle.txt", "r");
++    if (file) {
++        const size_t count = file.read((uint8_t *)text, sizeof(text) - 1);
++        text[count] = '\0';
++        file.close();
++    }
++    subtitleEditor = lv_textarea_create(objects.main_screen);
++    lv_obj_add_event_cb(subtitleEditor, TextareaEditContext::handleEvent, LV_EVENT_ALL, nullptr);
++    lv_obj_set_size(subtitleEditor, 290, 72);
++    lv_obj_align(subtitleEditor, LV_ALIGN_TOP_MID, 0, 12);
++    lv_obj_set_style_bg_color(subtitleEditor, lv_color_white(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(subtitleEditor, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(subtitleEditor, lv_color_hex(0xff2878b8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(subtitleEditor, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(subtitleEditor, lv_color_black(), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(subtitleEditor, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_textarea_set_max_length(subtitleEditor, sizeof(text) - 1);
++    lv_textarea_set_text(subtitleEditor, text);
++    lv_area_t textCoords, keyboardCoords;
++    lv_obj_get_coords(subtitleEditor, &textCoords);
++    lv_obj_get_coords(objects.keyboard, &keyboardCoords);
++    const int32_t keyboardHeight = keyboardCoords.y2 - keyboardCoords.y1;
++    const int32_t screenHeight = lv_display_get_vertical_resolution(lv_obj_get_display(objects.main_screen));
++    if (textCoords.y1 > keyboardHeight + 30)
++        lv_obj_set_pos(objects.keyboard, 0, 28);
++    else if (textCoords.y1 + 10 > screenHeight / 2)
++        lv_obj_set_pos(objects.keyboard, 0, textCoords.y1 - keyboardHeight - 2);
++    else
++        lv_obj_set_pos(objects.keyboard, 0, textCoords.y2 + 3);
++    lv_keyboard_set_textarea(objects.keyboard, subtitleEditor);
++    lv_obj_remove_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(subtitleEditor);
++}
++
++static void createBootSubtitleSetting()
++{
++    lv_obj_t *logoButton = lv_obj_get_parent(logosLabel);
++    lv_obj_t *button = lv_button_create(lv_obj_get_parent(logoButton));
++    lv_obj_set_size(button, LV_PCT(95), 30);
++    add_style_settings_button_style(button);
++    lv_obj_set_style_align(button, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(button, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_move_to_index(button, lv_obj_get_index(logoButton) + 1);
++    lv_obj_t *label = lv_label_create(button);
++    lv_label_set_text(label, "Edit boot subtitle");
++    lv_obj_set_size(label, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_obj_set_style_align(label, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(button, [](lv_event_t *e) { editBootSubtitle(e); }, LV_EVENT_CLICKED, nullptr);
++}
++
+ void TFTView_320x240::ui_event_logo_button(lv_event_t *e)
+ {
+     if (THIS->activeSettings != eNone)
+@@ -16085,6 +16159,7 @@
+     createControlRowSetting();
+     createClockSetting();
+     createLogoSetting();
++    createBootSubtitleSetting();
+     createTimeoutSwitch();
+     createDateTimeSetting();
+     createPhoneTimeSync();
+@@ -19425,6 +19500,10 @@
+             break;
+         }
+         case 39: { // checkmark
++            if (subtitleEditor) {
++                saveBootSubtitle();
++                return;
++            }
+             if (THIS->activePanel == objects.messages_panel) {
+                 THIS->hideKeyboard(objects.messages_panel);
+             } else {
