@@ -1,0 +1,51 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -20896,6 +20896,21 @@
+     flashMapNote(&keys);
+ }
+ 
++// the halo (its width or colour) drawn, saved and shown with the note text only, framed in the halo's colour (none:
++// the map's own); the transparent colours' swatches are for changes to those
++static void setHalo(MapPanel *map, const MapTile::ColorKeys &keys, const char *text)
++{
++    map->setOverlayColorKeys(keys);
++    storeTransparent(keys);
++    lv_label_set_text(mapOpacityLabel, text);
++    flashMapNote(nullptr);
++    uint8_t r, g, b;
++    if (keys.halo && keys.haloRGB(r, g, b)) {
++        lv_obj_set_style_border_color(mapOpacityLabel, lv_color_make(r, g, b), LV_PART_MAIN);
++        lv_obj_set_style_border_width(mapOpacityLabel, 4, LV_PART_MAIN);
++    }
++}
++
+ // P's list: left the foreground map's eight most common colours on the screen, counted when it opens, right the
+ // transparent colours, kept up to date (one switched off stays while it's open, to switch back on), those matching
+ // a colour on the left first in the left's order; a grid of swatches with a heading over each column and the keys
+@@ -21258,7 +21273,7 @@
+         updateColorPalette(haloNote(keys.halo));
+         lv_obj_move_foreground(mapPalette);
+     } else {
+-        setTransparent(map, keys, haloNote(keys.halo));
++        setHalo(map, keys, haloNote(keys.halo));
+     }
+ }
+ 
+@@ -21307,7 +21322,7 @@
+         updateColorPalette(haloColorNote(keys));
+         lv_obj_move_foreground(mapPalette);
+     } else {
+-        setTransparent(map, keys, haloColorNote(keys));
++        setHalo(map, keys, haloColorNote(keys));
+     }
+ }
+ 
+@@ -21539,7 +21554,7 @@
+         if (!keys.halo)
+             keys.halo = 1;
+         closeHaloEditor();
+-        setTransparent(map, keys, haloColorNote(keys));
++        setHalo(map, keys, haloColorNote(keys));
+         return true;
+     }
+     case 'u':
