@@ -1,0 +1,68 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -212,8 +212,10 @@
+             hook.sent = focusKey(indev, data->key);
+         }
+         data->key = hook.sent;
+-        if (!hook.sent) // a key that was used up isn't passed on
++        if (!hook.sent) { // a key that was used up isn't passed on, but it still keeps the device awake
+             data->state = LV_INDEV_STATE_RELEASED;
++            lv_display_trigger_activity(lv_indev_get_display(indev));
++        }
+     } else {
+         if (hook.key && (data->key == hook.key || data->key == 0))
+             data->key = hook.sent;
+@@ -17581,7 +17583,7 @@
+     lv_obj_add_flag(objects.keyboard, LV_OBJ_FLAG_HIDDEN);
+ }
+ 
+-// screen timeout: an on/off row in the settings with the time below it, set with two knobs
++// device timeout: an on/off row in the settings with the time below it, set with two knobs
+ static struct {
+     lv_obj_t *row, *rowSwitch, *knob[2];
+     uint32_t last; // the time to go back to when switched on again
+@@ -25405,7 +25407,7 @@
+ static const char *screenTimeoutFile = "/prefs/timeout.dat";
+ 
+ /**
+- * @brief the time the screen timeout goes back to when it is switched on again (it is 0 while off)
++ * @brief the time the device timeout goes back to when it is switched on again (it is 0 while off)
+  */
+ static void loadLastScreenTimeout(uint32_t current)
+ {
+@@ -25441,7 +25443,7 @@
+ }
+ 
+ /**
+- * @brief a new screen timeout in seconds (0: off), shown, used and stored
++ * @brief a new device timeout in seconds (0: off), shown, used and stored
+  */
+ void TFTView_320x240::storeScreenTimeout(uint32_t value)
+ {
+@@ -25486,7 +25488,7 @@
+ }
+ 
+ /**
+- * @brief the screen timeout in the settings: a "Screen Timeout" row with a switch, and below it the
++ * @brief the device timeout in the settings: a "Device Timeout" row with a switch, and below it the
+  *        time, which opens a panel with two knobs, minutes and seconds, that spin like the reels of a
+  *        slot machine (as in the timer); the time row is only there while the switch is on
+  */
+@@ -25504,7 +25506,7 @@
+     lv_obj_set_style_bg_color(row, lv_color_hex(0x4db270), LV_PART_MAIN | LV_STATE_PRESSED);
+     lv_obj_set_style_text_color(row, lv_color_hex(0x015114), LV_PART_MAIN | LV_STATE_PRESSED);
+     lv_obj_t *label = lv_label_create(row);
+-    lv_label_set_text(label, _("Screen Timeout"));
++    lv_label_set_text(label, _("Device Timeout"));
+     lv_obj_align(label, LV_ALIGN_LEFT_MID, 0, 0);
+     lv_obj_t *sw = screenTimeout.rowSwitch = lv_switch_create(row);
+     lv_obj_set_size(sw, 40, 20);
+@@ -25552,7 +25554,7 @@
+     lv_obj_set_style_align(title, LV_ALIGN_TOP_MID, LV_PART_MAIN);
+     lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_pos(title, 0, 0);
+-    lv_label_set_text(title, _("Screen Timeout"));
++    lv_label_set_text(title, _("Device Timeout"));
+     lv_obj_update_layout(panel);
+     int32_t w = lv_obj_get_content_width(panel);
+     constexpr int32_t knobW = 70, knobY = 22;
