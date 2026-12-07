@@ -1,0 +1,270 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -21317,20 +21317,96 @@
+         lv_obj_add_flag(mapPalette, LV_OBJ_FLAG_HIDDEN);
+ }
+ 
+-// U's halo colour: a swatch of it, its red, green and blue (the chosen one marked), and the keys
++// U's halo colour: a field of colours, the hue across and the lightness down (white at the top, the pure colour
++// in the middle, black at the bottom), a crosshair on the chosen one, a swatch of it and the keys
++static constexpr int32_t FIELD_W = 240, FIELD_H = 101; // odd: the middle row is the pure colours
+ static lv_obj_t *mapHaloEditor = nullptr;
++static lv_obj_t *haloField = nullptr;
++static lv_obj_t *haloCursor = nullptr;
+ static lv_obj_t *haloEditorSwatch = nullptr;
+-static lv_obj_t *haloEditorText = nullptr;
+-static uint8_t haloEdit[3];
+-static int haloChannel = 0;
++static int32_t haloX = 0, haloY = 0; // the crosshair in the field
++
++// the field's colour at x/y: hue x * 360 / FIELD_W, saturation 1, lightness 1 at the top to 0 at the bottom
++static void fieldColour(int32_t x, int32_t y, uint8_t &r, uint8_t &g, uint8_t &b)
++{
++    const float h = x * 6.0f / FIELD_W, l = 1.0f - (float)y / (FIELD_H - 1);
++    const float c = (1.0f - fabsf(2.0f * l - 1.0f)), m = l - c / 2;
++    const float x2 = c * (1.0f - fabsf(fmodf(h, 2.0f) - 1.0f));
++    float rf = 0, gf = 0, bf = 0;
++    switch ((int)h % 6) {
++    case 0:
++        rf = c, gf = x2;
++        break;
++    case 1:
++        rf = x2, gf = c;
++        break;
++    case 2:
++        gf = c, bf = x2;
++        break;
++    case 3:
++        gf = x2, bf = c;
++        break;
++    case 4:
++        rf = x2, bf = c;
++        break;
++    default:
++        rf = c, bf = x2;
++        break;
++    }
++    r = (uint8_t)LV_CLAMP(0, (int)lroundf((rf + m) * 255), 255);
++    g = (uint8_t)LV_CLAMP(0, (int)lroundf((gf + m) * 255), 255);
++    b = (uint8_t)LV_CLAMP(0, (int)lroundf((bf + m) * 255), 255);
++}
++
++// the field's place of a colour: its hue across and its lightness down
++static void fieldPlace(uint8_t r, uint8_t g, uint8_t b, int32_t &x, int32_t &y)
++{
++    const int mx = LV_MAX(LV_MAX(r, g), b), mn = LV_MIN(LV_MIN(r, g), b), d = mx - mn;
++    float h = 0;
++    if (d) {
++        if (mx == r)
++            h = fmodf((float)(g - b) / d + 6.0f, 6.0f);
++        else if (mx == g)
++            h = (float)(b - r) / d + 2.0f;
++        else
++            h = (float)(r - g) / d + 4.0f;
++    }
++    x = LV_CLAMP(0, (int32_t)(h * FIELD_W / 6.0f), FIELD_W - 1);
++    y = LV_CLAMP(0, (int32_t)lroundf((1.0f - (mx + mn) / 510.0f) * (FIELD_H - 1)), FIELD_H - 1);
++}
++
++static const lv_image_dsc_t *fieldImage(void)
++{
++    static lv_image_dsc_t dsc;
++    if (dsc.data)
++        return &dsc;
++    uint16_t *pixels = (uint16_t *)lv_malloc(FIELD_W * FIELD_H * 2);
++    if (!pixels)
++        return nullptr;
++    for (int32_t y = 0; y < FIELD_H; y++) {
++        for (int32_t x = 0; x < FIELD_W; x++) {
++            uint8_t r, g, b;
++            fieldColour(x, y, r, g, b);
++            pixels[y * FIELD_W + x] = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
++        }
++    }
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565;
++    dsc.header.w = FIELD_W;
++    dsc.header.h = FIELD_H;
++    dsc.header.stride = FIELD_W * 2;
++    dsc.data_size = FIELD_W * FIELD_H * 2;
++    dsc.data = (const uint8_t *)pixels;
++    return &dsc;
++}
+ 
+ static void updateHaloEditor(void)
+ {
+-    lv_label_set_text_fmt(haloEditorSwatch, "#%02X%02X%02X", haloEdit[0], haloEdit[1], haloEdit[2]);
+-    setSwatch(haloEditorSwatch, haloEdit[0], haloEdit[1], haloEdit[2]);
+-    lv_label_set_text_fmt(haloEditorText, _("%s Red %d\n%s Green %d\n%s Blue %d"), haloChannel == 0 ? ">" : "  ",
+-                          haloEdit[0], haloChannel == 1 ? ">" : "  ", haloEdit[1], haloChannel == 2 ? ">" : "  ",
+-                          haloEdit[2]);
++    uint8_t r, g, b;
++    fieldColour(haloX, haloY, r, g, b);
++    lv_obj_set_pos(haloCursor, haloX - 4, haloY - 4);
++    lv_label_set_text_fmt(haloEditorSwatch, "#%02X%02X%02X", r, g, b);
++    setSwatch(haloEditorSwatch, r, g, b);
+ }
+ 
+ bool TFTView_320x240::haloEditorShown(void)
+@@ -21339,8 +21415,9 @@
+ }
+ 
+ /**
+- * @brief U: sets the halo's picked colour by hand, from the halo's colour now; W S choose red, green or blue, A D
+- *        change it by 16 (with Shift by 1), Enter makes the halo that colour, Del, Esc or U cancels
++ * @brief U: chooses the halo's own colour in a field of colours, starting on the halo's colour now; W A S D (and
++ *        H J K L) move the crosshair 6 pixels (with Shift 1, the arrows 1 too), Enter makes the halo that colour,
++ *        Del, Esc or U cancels
+  */
+ void TFTView_320x240::openHaloEditor(void)
+ {
+@@ -21349,13 +21426,17 @@
+         flashMapNote(nullptr);
+         return;
+     }
++    const lv_image_dsc_t *field = fieldImage();
++    if (!field)
++        return;
+     const MapTile::ColorKeys &keys = MapTile::overlayKeys;
+-    if (!keys.haloRGB(haloEdit[0], haloEdit[1], haloEdit[2])) {
+-        haloEdit[0] = keys.haloR;
+-        haloEdit[1] = keys.haloG;
+-        haloEdit[2] = keys.haloB;
++    uint8_t r, g, b;
++    if (!keys.haloRGB(r, g, b)) {
++        r = keys.haloR;
++        g = keys.haloG;
++        b = keys.haloB;
+     }
+-    haloChannel = 0;
++    fieldPlace(r, g, b, haloX, haloY);
+     if (!mapHaloEditor) {
+         mapHaloEditor = lv_obj_create(objects.map_panel);
+         lv_obj_remove_style_all(mapHaloEditor);
+@@ -21370,20 +21451,33 @@
+         lv_obj_add_flag(mapHaloEditor, lv_obj_flag_t(LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING));
+         lv_obj_remove_flag(mapHaloEditor, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+         lv_obj_align(mapHaloEditor, LV_ALIGN_CENTER, 0, 0);
++        auto text = [](lv_obj_t *label) {
++            lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN);
++            lv_obj_set_style_text_color(label, lv_color_white(), LV_PART_MAIN);
++            lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
++        };
+         lv_obj_t *title = lv_label_create(mapHaloEditor);
+-        lv_obj_set_style_text_font(title, &ui_font_montserrat_12, LV_PART_MAIN);
+-        lv_obj_set_style_text_color(title, lv_color_white(), LV_PART_MAIN);
++        text(title);
+         lv_label_set_text(title, _("Halo colour"));
++        haloField = lv_image_create(mapHaloEditor);
++        lv_image_set_src(haloField, field);
++        lv_obj_add_flag(haloField, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
++        lv_obj_remove_flag(haloField, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_CLICK_FOCUSABLE));
++        // the crosshair: a small square, black and white so it shows on every colour
++        haloCursor = lv_obj_create(haloField);
++        lv_obj_remove_style_all(haloCursor);
++        lv_obj_set_size(haloCursor, 9, 9);
++        lv_obj_set_style_border_color(haloCursor, lv_color_black(), LV_PART_MAIN);
++        lv_obj_set_style_border_width(haloCursor, 1, LV_PART_MAIN);
++        lv_obj_set_style_outline_color(haloCursor, lv_color_white(), LV_PART_MAIN);
++        lv_obj_set_style_outline_width(haloCursor, 1, LV_PART_MAIN);
++        lv_obj_add_flag(haloCursor, lv_obj_flag_t(LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING));
++        lv_obj_remove_flag(haloCursor, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+         haloEditorSwatch = colourSwatch(mapHaloEditor);
+         lv_obj_set_width(haloEditorSwatch, 120);
+-        haloEditorText = lv_label_create(mapHaloEditor);
+-        lv_obj_set_style_text_font(haloEditorText, &ui_font_montserrat_12, LV_PART_MAIN);
+-        lv_obj_set_style_text_color(haloEditorText, lv_color_white(), LV_PART_MAIN);
+         lv_obj_t *keysLine = lv_label_create(mapHaloEditor);
+-        lv_obj_set_style_text_font(keysLine, &ui_font_montserrat_12, LV_PART_MAIN);
+-        lv_obj_set_style_text_color(keysLine, lv_color_white(), LV_PART_MAIN);
+-        lv_obj_set_style_text_align(keysLine, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+-        lv_label_set_text(keysLine, _("W/S: red green blue  A/D: -/+ 16, Shift: 1\nEnter: use it  Del: cancel"));
++        text(keysLine);
++        lv_label_set_text(keysLine, _("WASD: move (Shift: 1 px)  Enter: use it  Del: cancel"));
+     }
+     lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN); // the map menu would cover the map
+     lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
+@@ -21396,41 +21490,43 @@
+ 
+ bool TFTView_320x240::haloEditorKey(uint32_t key)
+ {
+-    int step = 0;
++    int32_t dx = 0, dy = 0;
+     switch (key) {
+     case 'w':
+-    case 'W':
+     case 'k':
+-    case 'K':
+-    case LV_KEY_UP:
+-    case LV_KEY_PREV:
+-        haloChannel = (haloChannel + 2) % 3;
++        dy = -6;
+         break;
+     case 's':
+-    case 'S':
+     case 'j':
+-    case 'J':
+-    case LV_KEY_DOWN:
+-    case LV_KEY_NEXT:
+-        haloChannel = (haloChannel + 1) % 3;
++        dy = 6;
+         break;
+     case 'a':
+     case 'h':
+-        step = -16;
++        dx = -6;
++        break;
++    case 'd':
++    case 'l':
++        dx = 6;
++        break;
++    case 'W':
++    case 'K':
++    case LV_KEY_UP:
++        dy = -1;
++        break;
++    case 'S':
++    case 'J':
++    case LV_KEY_DOWN:
++        dy = 1;
+         break;
+     case 'A':
+     case 'H':
+     case LV_KEY_LEFT:
+-        step = -1;
+-        break;
+-    case 'd':
+-    case 'l':
+-        step = 16;
++        dx = -1;
+         break;
+     case 'D':
+     case 'L':
+     case LV_KEY_RIGHT:
+-        step = 1;
++        dx = 1;
+         break;
+     case 't':
+     case 'T':
+@@ -21439,9 +21535,7 @@
+     case '\r': {
+         MapTile::ColorKeys keys = MapTile::overlayKeys;
+         keys.haloColor = MapTile::ColorKeys::HALO_PICKED;
+-        keys.haloR = haloEdit[0];
+-        keys.haloG = haloEdit[1];
+-        keys.haloB = haloEdit[2];
++        fieldColour(haloX, haloY, keys.haloR, keys.haloG, keys.haloB);
+         if (!keys.halo)
+             keys.halo = 1;
+         closeHaloEditor();
+@@ -21458,7 +21552,9 @@
+     default:
+         return true;
+     }
+-    haloEdit[haloChannel] = LV_CLAMP(0, haloEdit[haloChannel] + step, 255);
++    // the hue goes round, the lightness stops at white and black
++    haloX = (haloX + dx + FIELD_W) % FIELD_W;
++    haloY = LV_CLAMP(0, haloY + dy, FIELD_H - 1);
+     updateHaloEditor();
+     return true;
+ }
