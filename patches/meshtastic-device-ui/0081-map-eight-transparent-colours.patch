@@ -1,0 +1,110 @@
+--- a/include/graphics/map/MapTile.h
++++ b/include/graphics/map/MapTile.h
+@@ -40,7 +40,7 @@
+         }
+     };
+     struct ColorKeys {
+-        static constexpr int MAX = 4;
++        static constexpr int MAX = 8; // all of P's suggestions
+         static constexpr int MAX_HALO = 2;
+         ColorKey key[MAX];
+         uint8_t count = 0; // the newest last
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -690,7 +690,7 @@
+     void setForegroundMap(const char *style, bool store);
+     void setForegroundOpacity(int32_t percent, bool store);
+     // T: a colour picker over the map, moved with the letter keys; the foreground map's colour under its tip is
+-    // added to the (at most four) colours drawn transparent; R and F widen and narrow the newest one's range
++    // added to the (at most eight) colours drawn transparent; R and F widen and narrow the newest one's range
+     bool colorPicking(void);
+     void startColorPick(void);
+     bool colorPickKey(uint32_t key);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -20599,22 +20599,25 @@
+ 
+ /**
+  * shows the map note (opacity or transparent colours) for a moment; keys: with a swatch of each transparent
+- * colour under it, the newest framed, all under the middle of the map so the picked spot stays visible
++ * colour under it (four in a row), the newest framed, under the middle of the map so the picked spot stays visible
++ * (with two rows of swatches from a bit higher up, to fit)
+  */
+ static void flashMapNote(const MapTile::ColorKeys *keys)
+ {
+     lv_obj_set_style_border_width(mapOpacityLabel, 0, LV_PART_MAIN);
+-    lv_obj_align(mapOpacityLabel, LV_ALIGN_CENTER, 0, keys ? 30 : 0);
++    lv_obj_align(mapOpacityLabel, LV_ALIGN_CENTER, 0, !keys ? 0 : keys->count > 4 ? -20 : 30);
+     lv_obj_remove_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_foreground(mapOpacityLabel);
+     if (keys && keys->count) {
+         if (!mapKeyRow) {
+             mapKeyRow = lv_obj_create(lv_obj_get_parent(mapOpacityLabel));
+             lv_obj_remove_style_all(mapKeyRow);
+-            lv_obj_set_size(mapKeyRow, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+-            lv_obj_set_flex_flow(mapKeyRow, LV_FLEX_FLOW_ROW);
++            lv_obj_set_size(mapKeyRow, 312, LV_SIZE_CONTENT);
++            lv_obj_set_flex_flow(mapKeyRow, LV_FLEX_FLOW_ROW_WRAP);
++            lv_obj_set_flex_align(mapKeyRow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+             lv_obj_set_style_pad_all(mapKeyRow, 3, LV_PART_MAIN);
+             lv_obj_set_style_pad_column(mapKeyRow, 6, LV_PART_MAIN);
++            lv_obj_set_style_pad_row(mapKeyRow, 5, LV_PART_MAIN);
+             lv_obj_add_flag(mapKeyRow, lv_obj_flag_t(LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING));
+             lv_obj_remove_flag(mapKeyRow, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+             for (int i = 0; i < MapTile::ColorKeys::MAX; i++)
+@@ -21013,7 +21016,7 @@
+ }
+ 
+ /**
+- * @brief makes the list's colour index transparent (that colour only, at most four), or opaque again
++ * @brief makes the list's colour index transparent (that colour only, at most eight), or opaque again
+  */
+ void TFTView_320x240::togglePaletteColor(int index)
+ {
+@@ -21026,7 +21029,9 @@
+             keys.key[i] = keys.key[i + 1];
+         keys.count--;
+     } else if (keys.count >= MapTile::ColorKeys::MAX) {
+-        updateColorPalette(_("4 transparent already: remove one"));
++        static char full[48];
++        snprintf(full, sizeof(full), _("%d transparent already: remove one"), MapTile::ColorKeys::MAX);
++        updateColorPalette(full);
+         return;
+     } else {
+         keys.key[keys.count++] = {r, g, b, 0};
+@@ -21246,10 +21251,12 @@
+     uint8_t r, g, b;
+     if (map && map->overlayColorAt(pickX, pickY, r, g, b)) {
+         const MapTile::ColorKeys &keys = MapTile::overlayKeys;
+-        const char *action = keys.find(r, g, b) >= 0                ? _("\nT: remove")
+-                             : keys.count >= MapTile::ColorKeys::MAX ? _("\nmax 4")
+-                                                                      : "";
+-        lv_label_set_text_fmt(mapPickerSwatch, "#%02X%02X%02X%s", r, g, b, action);
++        if (keys.find(r, g, b) >= 0)
++            lv_label_set_text_fmt(mapPickerSwatch, _("#%02X%02X%02X\nT: remove"), r, g, b);
++        else if (keys.count >= MapTile::ColorKeys::MAX)
++            lv_label_set_text_fmt(mapPickerSwatch, _("#%02X%02X%02X\nmax %d"), r, g, b, MapTile::ColorKeys::MAX);
++        else
++            lv_label_set_text_fmt(mapPickerSwatch, "#%02X%02X%02X", r, g, b);
+         setSwatch(mapPickerSwatch, r, g, b);
+     } else {
+         lv_label_set_text(mapPickerSwatch, _("no foreground"));
+@@ -21288,7 +21295,7 @@
+ }
+ 
+ /**
+- * @brief adds the foreground map's colour at px/py in the map to the transparent ones (at most four); when it's
++ * @brief adds the foreground map's colour at px/py in the map to the transparent ones (at most eight); when it's
+  *        already transparent, that transparent colour is removed
+  */
+ void TFTView_320x240::pickTransparentColor(int32_t px, int32_t py)
+@@ -21312,7 +21319,8 @@
+         keys.count--;
+         setTransparent(map, keys, keys.count ? _("Transparent colour removed") : _("No transparent colours"));
+     } else if (keys.count >= MapTile::ColorKeys::MAX) {
+-        lv_label_set_text(mapOpacityLabel, _("4 transparent colours already:\npick one of them to remove it"));
++        lv_label_set_text_fmt(mapOpacityLabel, _("%d transparent colours already:\npick one of them to remove it"),
++                              MapTile::ColorKeys::MAX);
+         flashMapNote(&keys);
+     } else {
+         keys.key[keys.count++] = {r, g, b, 0}; // that colour only (R widens it)
