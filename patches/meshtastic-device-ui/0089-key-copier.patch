@@ -1,0 +1,829 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -562,6 +562,9 @@
+     void createGpsLoggerButton(void);
+     void createGpsLogger(void);
+     static void ui_event_gps_logger(lv_event_t *e);
++    void createKeyCopierButton(void);
++    void createKeyCopier(void);
++    static void ui_event_key_copier(lv_event_t *e);
+     void createChessButton(void);
+     void createChess(void);
+     static void ui_event_chess(lv_event_t *e);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -15295,6 +15295,806 @@
+     showShamirPage(eShamirChoice);
+ }
+ 
++// "Key copier": a key of a known make drawn at its real size, so that a key laid on the screen (its
++// shoulder against the line at the left, its back on the line below the blade) can be copied: each cut
++// is set to the depth that matches, which gives the key's bitting; keys are saved by name. The sizes
++// are the makers' depth and space charts, in inches
++
++struct KcFormat {
++    const char *maker, *name;
++    uint8_t pins;
++    float firstCut, spacing; // from the shoulder to the middle of the first cut, and between the cuts
++    uint8_t minDepth, maxDepth;
++    float shallowest, step;   // the blade's height at the shallowest cut, and how much less each depth deeper
++    uint8_t macs;             // the most two neighbouring cuts may differ (maximum adjacent cut specification)
++    float blade, root, angle; // the uncut blade's height, the flat at the bottom of a cut, the cut's angle (°)
++};
++
++static const KcFormat kcFormats[] = {
++    {"Kwikset", "KW1", 5, 0.247f, 0.150f, 1, 7, 0.329f, 0.023f, 4, 0.335f, 0.084f, 90},
++    {"Kwikset", "KW10", 6, 0.247f, 0.150f, 1, 7, 0.329f, 0.023f, 4, 0.335f, 0.084f, 90},
++    {"Schlage", "SC1", 5, 0.231f, 0.156f, 0, 9, 0.335f, 0.015f, 7, 0.343f, 0.031f, 100},
++    {"Schlage", "SC4", 6, 0.231f, 0.156f, 0, 9, 0.335f, 0.015f, 7, 0.343f, 0.031f, 100},
++    {"Yale", "Y1", 5, 0.200f, 0.165f, 0, 9, 0.320f, 0.019f, 7, 0.320f, 0.054f, 90},
++    {"Master Lock", "M1", 4, 0.185f, 0.125f, 0, 7, 0.276f, 0.015f, 7, 0.280f, 0.039f, 90},
++    {"Best", "A2", 7, 0.150f, 0.150f, 0, 9, 0.318f, 0.0125f, 9, 0.318f, 0.035f, 90},
++};
++constexpr int kcFormatCount = sizeof(kcFormats) / sizeof(kcFormats[0]);
++constexpr int kcMaxPins = 7, kcMaxSaved = 20;
++constexpr int32_t kcDefaultPpi = 141, kcMinPpi = 90, kcMaxPpi = 200; // the T-Deck: 320 pixels on 57.6 mm
++static const char *kcFile = "/prefs/uikeycopier.dat";
++static const lv_color_t kcBrass = lv_color_hex(0xffcfae5a);
++
++struct KcKey {
++    uint8_t format;
++    uint8_t depth[kcMaxPins];
++    char name[24];
++};
++
++static struct {
++    KcKey key;    // the key being copied (without a name)
++    int pin;      // its chosen cut
++    int32_t ppi;  // screen pixels per inch, set to the screen with the bar in the keys panel
++    std::vector<KcKey> saved;
++    lv_obj_t *button; // the app tile
++    lv_obj_t *panel, *formatButton, *keysButton, *close, *board, *status, *note;
++    // the keys panel: a name with Save, the saved keys (a row each: load and delete), and the size
++    lv_obj_t *keysPanel, *name, *save, *keysClose, *list, *sizeCaption, *bar, *smaller, *larger, *keyboard;
++    std::vector<lv_obj_t *> rows; // made as needed, the unused ones hidden
++    std::vector<lv_obj_t *> chain, keysChain; // the focus orders
++} kc;
++
++static const KcFormat &kcFormat(void)
++{
++    return kcFormats[kc.key.format];
++}
++
++static float kcLength(const KcFormat &f)
++{
++    return f.firstCut + (f.pins - 1) * f.spacing + 0.14f;
++}
++
++// the blade's height at a depth
++static float kcCutHeight(const KcFormat &f, int depth)
++{
++    return f.shallowest - (depth - f.minDepth) * f.step;
++}
++
++// the blade's height (in inches above its back) x inches from the shoulder: the cuts, each a flat with
++// sloping sides, and the tip sloping down to 40% of the blade
++static float kcHeight(const KcKey &key, float x)
++{
++    const KcFormat &f = kcFormats[key.format];
++    float slope = 1 / tanf(f.angle * (float)M_PI / 360), top = f.blade;
++    for (int i = 0; i < f.pins; i++) {
++        float side = fabsf(x - (f.firstCut + i * f.spacing)) - f.root / 2;
++        top = std::min(top, kcCutHeight(f, key.depth[i]) + std::max(side, 0.0f) * slope);
++    }
++    return std::min(top, f.blade * 0.4f + (kcLength(f) - x));
++}
++
++// the depths kept where they fit a format, the others its shallowest
++static void kcFitDepths(KcKey &key)
++{
++    const KcFormat &f = kcFormats[key.format];
++    for (int i = 0; i < kcMaxPins; i++)
++        key.depth[i] = i < f.pins ? std::min(std::max(key.depth[i], f.minDepth), f.maxDepth) : f.minDepth;
++}
++
++static void kcDepthText(const KcKey &key, char *buf)
++{
++    int n = kcFormats[key.format].pins;
++    for (int i = 0; i < n; i++)
++        buf[i] = '0' + key.depth[i];
++    buf[n] = '\0';
++}
++
++// a key from its format's name and its depths, one digit each
++static bool kcParse(const char *format, const char *depths, KcKey &key)
++{
++    for (int f = 0; f < kcFormatCount; f++) {
++        if (strcmp(kcFormats[f].name, format) || strlen(depths) != kcFormats[f].pins)
++            continue;
++        key.format = f;
++        for (int i = 0; depths[i]; i++) {
++            int d = depths[i] - '0';
++            if (d < kcFormats[f].minDepth || d > kcFormats[f].maxDepth)
++                return false;
++            key.depth[i] = d;
++        }
++        kcFitDepths(key);
++        return true;
++    }
++    return false;
++}
++
++// "<pixels per inch> <format> <depths>\n" for the key being copied, then "<format> <depths> <name>\n"
++// for each saved key
++static void loadKc(void)
++{
++    kc.ppi = kcDefaultPpi;
++    kc.key = {};
++    kcFitDepths(kc.key);
++    kc.saved.clear();
++    File file = fileSystem.open(kcFile, "r");
++    if (!file)
++        return;
++    char buf[kcMaxSaved * 48 + 32] = {};
++    file.read((uint8_t *)buf, sizeof(buf) - 1);
++    file.close();
++    char *line = buf, *end;
++    char format[12], depths[12];
++    bool head = true;
++    while ((end = strchr(line, '\n')) && kc.saved.size() < kcMaxSaved) {
++        *end = '\0';
++        KcKey key = {};
++        int ppi, name = 0;
++        if (head) {
++            if (sscanf(line, "%d %11s %11s", &ppi, format, depths) == 3) {
++                kc.ppi = std::min(std::max(ppi, (int)kcMinPpi), (int)kcMaxPpi);
++                if (kcParse(format, depths, key))
++                    kc.key = key;
++            }
++            head = false;
++        } else if (sscanf(line, "%11s %11s %n", format, depths, &name) == 2 && name && line[name] &&
++                   kcParse(format, depths, key)) {
++            lv_snprintf(key.name, sizeof(key.name), "%s", line + name);
++            kc.saved.push_back(key);
++        }
++        line = end + 1;
++    }
++}
++
++static void saveKc(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(kcFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", kcFile);
++        return;
++    }
++    char depths[kcMaxPins + 1], line[48];
++    kcDepthText(kc.key, depths);
++    size_t len = lv_snprintf(line, sizeof(line), "%d %s %s\n", (int)kc.ppi, kcFormat().name, depths);
++    file.write((const uint8_t *)line, len);
++    for (const KcKey &key : kc.saved) {
++        kcDepthText(key, depths);
++        len = lv_snprintf(line, sizeof(line), "%s %s %s\n", kcFormats[key.format].name, depths, key.name);
++        file.write((const uint8_t *)line, len);
++    }
++    file.close();
++}
++
++// where the key is on the board: the shoulder's x, the blade's back (the line below it) and its top
++static void kcPlace(const lv_area_t &area, int32_t &shoulder, int32_t &back, int32_t &top)
++{
++    const KcFormat &f = kcFormat();
++    int32_t len = lroundf(kcLength(f) * kc.ppi), blade = lroundf(f.blade * kc.ppi);
++    shoulder = area.x1 + std::max((int32_t)46, (lv_area_get_width(&area) - len) / 2 + 22);
++    top = area.y1 + (lv_area_get_height(&area) - blade - 16) / 2;
++    back = top + blade;
++}
++
++static int32_t kcCutX(int32_t shoulder, int i)
++{
++    const KcFormat &f = kcFormat();
++    return shoulder + lroundf((f.firstCut + i * f.spacing) * kc.ppi);
++}
++
++// a rectangle (the corners included) cut off at the board's sides
++static void kcFill(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const lv_area_t &board, int32_t x1, int32_t y1,
++                   int32_t x2, int32_t y2)
++{
++    lv_area_t a = {x1, y1, x2, y2}, cut;
++    if (lv_area_intersect(&cut, &a, &board))
++        lv_draw_rect(layer, rect, &cut);
++}
++
++/**
++ * @brief draws the board: the shoulder line and the back line to lay the key against, the bow and the
++ *        blade with its cuts at their real size, the chosen cut's depths as marks, and the depth of each
++ *        cut below the blade (the chosen one in green)
++ */
++static void kcDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(kc.board, &area);
++    const KcFormat &f = kcFormat();
++    int32_t shoulder, back, top;
++    kcPlace(area, shoulder, back, top);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff23272e);
++    rect.radius = 4;
++    lv_draw_rect(layer, &rect, &area);
++    rect.radius = 0;
++
++    // the lines, in green, partly hidden by the key
++    rect.bg_color = lv_color_hex(0xff67ea94);
++    rect.bg_opa = LV_OPA_70;
++    kcFill(layer, &rect, area, shoulder - 1, area.y1, shoulder - 1, area.y2);
++    kcFill(layer, &rect, area, area.x1, back, area.x2, back);
++    rect.bg_opa = LV_OPA_COVER;
++
++    // the bow: above and below the blade, as wide as the board leaves
++    rect.bg_color = kcBrass;
++    rect.radius = 12;
++    int32_t over = lroundf(0.12f * kc.ppi);
++    kcFill(layer, &rect, area, area.x1 - 20, top - over, shoulder - 2, back + over / 2);
++    rect.radius = 0;
++
++    // the blade, a column of pixels at a time (each run of columns of the same height in one rectangle)
++    int32_t len = lroundf(kcLength(f) * kc.ppi), runStart = shoulder - 1, runTop = top;
++    for (int32_t x = shoulder - 1; x <= shoulder + len; x++) {
++        int32_t y = back;
++        if (x < shoulder + len)
++            y = back - lroundf(kcHeight(kc.key, (x - shoulder + 0.5f) / kc.ppi) * kc.ppi);
++        if (x == shoulder - 1)
++            y = top;
++        if (y != runTop || x == shoulder + len) {
++            if (runTop < back)
++                kcFill(layer, &rect, area, runStart, runTop, x - 1, back - 1);
++            runStart = x;
++            runTop = y;
++        }
++    }
++
++    // the chosen cut: its depths as marks across its flat, the one it has brighter
++    int32_t cx = kcCutX(shoulder, kc.pin), half = std::max((int32_t)3, (int32_t)lroundf(f.root * kc.ppi / 2));
++    for (int d = f.minDepth; d <= f.maxDepth; d++) {
++        int32_t y = back - lroundf(kcCutHeight(f, d) * kc.ppi);
++        rect.bg_color = d == kc.key.depth[kc.pin] ? lv_color_hex(0xff67ea94) : lv_color_hex(0xff23272e);
++        rect.bg_opa = d == kc.key.depth[kc.pin] ? LV_OPA_COVER : LV_OPA_40;
++        kcFill(layer, &rect, area, cx - half - 2, y, cx + half + 2, y);
++    }
++    rect.bg_opa = LV_OPA_COVER;
++
++    // the depths below the blade
++    lv_draw_label_dsc_t label;
++    lv_draw_label_dsc_init(&label);
++    label.font = &ui_font_montserrat_12;
++    label.align = LV_TEXT_ALIGN_CENTER;
++    for (int i = 0; i < f.pins; i++) {
++        char buf[4];
++        lv_snprintf(buf, sizeof(buf), "%d", kc.key.depth[i]);
++        label.text = buf;
++        label.text_local = 1;
++        label.color = i == kc.pin ? lv_color_hex(0xff67ea94) : lv_color_hex(0xffc0c0c0);
++        int32_t x = kcCutX(shoulder, i);
++        lv_area_t t = {x - 10, back + 3, x + 10, back + 17};
++        lv_draw_label(layer, &label, &t);
++    }
++}
++
++static void updateKc(void)
++{
++    if (!kc.panel)
++        return;
++    const KcFormat &f = kcFormat();
++    char buf[100], depths[kcMaxPins + 1];
++    lv_snprintf(buf, sizeof(buf), "%s %s", f.maker, f.name);
++    lv_label_set_text(lv_obj_get_child(kc.formatButton, 0), buf);
++    kcDepthText(kc.key, depths);
++    lv_snprintf(buf, sizeof(buf), _("Bitting %s    cut %d: depth %d (%d to %d)"), depths, kc.pin + 1,
++                kc.key.depth[kc.pin], f.minDepth, f.maxDepth);
++    lv_label_set_text(kc.status, buf);
++    // neighbouring cuts that differ too much: the second would cut away the first, such a key isn't made
++    int wrong = -1;
++    for (int i = 0; i + 1 < f.pins && wrong < 0; i++)
++        if (abs(kc.key.depth[i] - kc.key.depth[i + 1]) > f.macs)
++            wrong = i;
++    if (wrong >= 0) {
++        lv_snprintf(buf, sizeof(buf), _("Cuts %d and %d differ more than %d (MACS)"), wrong + 1, wrong + 2, f.macs);
++        lv_label_set_text(kc.note, buf);
++        lv_obj_set_style_text_color(kc.note, lv_color_hex(0xffffc04d), LV_PART_MAIN | LV_STATE_DEFAULT);
++    } else {
++        lv_label_set_text(kc.note, _("Lay the key's shoulder and back on the lines"));
++        lv_obj_set_style_text_color(kc.note, lv_obj_get_style_text_color(kc.status, LV_PART_MAIN),
++                                    LV_PART_MAIN | LV_STATE_DEFAULT);
++    }
++    lv_obj_invalidate(kc.board);
++}
++
++static void kcNextFormat(void)
++{
++    kc.key.format = (kc.key.format + 1) % kcFormatCount;
++    kcFitDepths(kc.key);
++    kc.pin = std::min(kc.pin, kcFormat().pins - 1);
++    updateKc();
++}
++
++static void kcSetDepth(int depth)
++{
++    const KcFormat &f = kcFormat();
++    if (depth < f.minDepth || depth > f.maxDepth)
++        return;
++    kc.key.depth[kc.pin] = depth;
++    updateKc();
++}
++
++static void closeKc(void)
++{
++    saveKc();
++    lv_obj_add_flag(kc.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(kc.button);
++}
++
++static void moveKcFocus(std::vector<lv_obj_t *> &chain, lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(chain.begin(), chain.end(), obj);
++    if (it == chain.end())
++        return;
++    // past the hidden ones (the unused rows of saved keys)
++    for (int32_t i = it - chain.begin() + step; i >= 0 && i < (int32_t)chain.size(); i += step) {
++        if (!lv_obj_has_flag(lv_obj_get_parent(chain[i]), LV_OBJ_FLAG_HIDDEN)) {
++            lv_group_focus_obj(chain[i]);
++            lv_obj_scroll_to_view_recursive(chain[i], LV_ANIM_OFF);
++            return;
++        }
++    }
++}
++
++// the depth a key types: 0 to 9, and the T-Deck letters with 1 to 9 printed on them (Space 0); -1 none
++static int kcDigitKey(uint32_t k)
++{
++    if (k >= '0' && k <= '9')
++        return k - '0';
++    if (k == ' ')
++        return 0;
++    const char *p = k && k < 0x80 ? strchr("wersdfzxc", (int)k) : nullptr;
++    return p ? p - "wersdfzxc" + 1 : -1;
++}
++
++/**
++ * @brief keys: on the board left and right (the trackball) choose the cut, and past the first or last
++ *        one go to the buttons; up and down make it shallower or deeper; a depth (also the T-Deck letter
++ *        it's on) sets it and goes on to the next cut, so the bitting can be typed in; T the next make,
++ *        Esc closes; on the buttons the arrows go along them, a depth or T acts on the board, Esc goes
++ *        back to it
++ */
++static void kcKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    int digit = kcDigitKey(k);
++    if (obj != kc.board && (digit >= 0 || k == 't')) {
++        obj = kc.board;
++        lv_group_focus_obj(kc.board);
++    }
++    const KcFormat &f = kcFormat();
++    if (obj == kc.board) {
++        if (digit >= 0) {
++            if (digit >= f.minDepth && digit <= f.maxDepth) {
++                kc.key.depth[kc.pin] = digit;
++                kc.pin = std::min(kc.pin + 1, f.pins - 1);
++            }
++        } else if (key == LV_KEY_UP || key == LV_KEY_DOWN) {
++            kcSetDepth(kc.key.depth[kc.pin] + (key == LV_KEY_DOWN ? 1 : -1));
++        } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++            int i = kc.pin + (key == LV_KEY_RIGHT ? 1 : -1);
++            if (i < 0 || i >= f.pins)
++                moveKcFocus(kc.chain, obj, i < 0 ? -1 : 1);
++            else
++                kc.pin = i;
++        } else if (k == 't') {
++            kcNextFormat();
++        } else if (key == LV_KEY_ESC) {
++            closeKc();
++            lv_event_stop_processing(e);
++            return;
++        } else {
++            return;
++        }
++        updateKc();
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(kc.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveKcFocus(kc.chain, obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++/**
++ * @brief the board: a touch chooses the cut nearest to it and gives it the depth nearest to it (also
++ *        while sliding); Enter (the trackball press) goes to the next cut
++ */
++static void kcBoardEvent(lv_event_t *e)
++{
++    lv_event_code_t code = lv_event_get_code(e);
++    lv_indev_t *indev = lv_indev_active();
++    bool touch = indev && lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER;
++    const KcFormat &f = kcFormat();
++    if (code == LV_EVENT_CLICKED && !touch) {
++        kc.pin = (kc.pin + 1) % f.pins;
++        updateKc();
++        return;
++    }
++    if (!touch || (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING))
++        return;
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    lv_area_t area;
++    lv_obj_get_coords(kc.board, &area);
++    int32_t shoulder, back, top;
++    kcPlace(area, shoulder, back, top);
++    int pin = lroundf(((pt.x - shoulder) / (float)kc.ppi - f.firstCut) / f.spacing);
++    kc.pin = std::min(std::max(pin, 0), f.pins - 1);
++    int depth = lroundf(f.minDepth + (f.shallowest - (back - pt.y) / (float)kc.ppi) / f.step);
++    kc.key.depth[kc.pin] = std::min(std::max(depth, (int)f.minDepth), (int)f.maxDepth);
++    updateKc();
++}
++
++static lv_obj_t *kcButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb,
++                          lv_event_cb_t keyCb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, keyCb, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++// the keys panel
++
++static void hideKcKeyboard(void)
++{
++    lv_obj_add_flag(kc.keyboard, LV_OBJ_FLAG_HIDDEN);
++    lv_keyboard_set_textarea(kc.keyboard, nullptr);
++}
++
++static void closeKcKeys(void)
++{
++    hideKcKeyboard();
++    lv_obj_add_flag(kc.keysPanel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(kc.keysButton);
++}
++
++static void updateKcSize(void)
++{
++    char buf[80];
++    lv_snprintf(buf, sizeof(buf), _("Size %d px per inch: the bar is 1 inch, 25.4 mm"), (int)kc.ppi);
++    lv_label_set_text(kc.sizeCaption, buf);
++    lv_obj_set_width(kc.bar, kc.ppi);
++    lv_obj_invalidate(kc.board);
++}
++
++static void kcKeysKey(lv_event_t *e);
++static void showKcKeys(void);
++
++// a row of the list: the key's name and bitting, which loads it, and Del
++static lv_obj_t *kcRow(void)
++{
++    lv_obj_t *row = lv_obj_create(kc.list);
++    lv_obj_remove_style_all(row);
++    lv_obj_set_size(row, LV_PCT(100), 26);
++    lv_obj_remove_flag(row, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++    int32_t w = lv_obj_get_content_width(kc.list) - 2;
++    lv_obj_t *load = kcButton(
++        row, "", 1, 1, w - 44, 24,
++        [](lv_event_t *e) {
++            int i = std::find(kc.rows.begin(), kc.rows.end(), lv_obj_get_parent(lv_event_get_target_obj(e))) - kc.rows.begin();
++            kc.key = kc.saved[i];
++            kc.key.name[0] = '\0';
++            kc.pin = 0;
++            closeKcKeys();
++            lv_group_focus_obj(kc.board);
++            updateKc();
++        },
++        kcKeysKey);
++    lv_obj_t *label = lv_obj_get_child(load, 0);
++    lv_obj_set_width(label, w - 56);
++    lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    kcButton(
++        row, _("Del"), w - 38, 1, 38, 24,
++        [](lv_event_t *e) {
++            int i = std::find(kc.rows.begin(), kc.rows.end(), lv_obj_get_parent(lv_event_get_target_obj(e))) - kc.rows.begin();
++            kc.saved.erase(kc.saved.begin() + i);
++            saveKc();
++            showKcKeys();
++            // the focus on the row that took its place, or else the one above
++            int next = std::min(i, (int)kc.saved.size() - 1);
++            lv_group_focus_obj(next >= 0 ? lv_obj_get_child(kc.rows[next], 1) : kc.name);
++        },
++        kcKeysKey);
++    for (int i = 0; i < 2; i++) {
++        lv_obj_set_style_bg_color(lv_obj_get_child(row, i), lv_color_hex(0xff3a4049), LV_PART_MAIN | LV_STATE_DEFAULT);
++        if (lv_group_t *group = lv_obj_get_group(kc.name))
++            if (!lv_obj_get_group(lv_obj_get_child(row, i)))
++                lv_group_add_obj(group, lv_obj_get_child(row, i));
++    }
++    return row;
++}
++
++// the saved keys in the list, and the focus order with them
++static void showKcKeys(void)
++{
++    while (kc.rows.size() < kc.saved.size())
++        kc.rows.push_back(kcRow());
++    kc.keysChain = {kc.name, kc.save, kc.keysClose};
++    for (size_t i = 0; i < kc.rows.size(); i++) {
++        lv_obj_t *row = kc.rows[i];
++        if (i >= kc.saved.size()) {
++            lv_obj_add_flag(row, LV_OBJ_FLAG_HIDDEN);
++            continue;
++        }
++        const KcKey &key = kc.saved[i];
++        char buf[48], depths[kcMaxPins + 1];
++        kcDepthText(key, depths);
++        lv_snprintf(buf, sizeof(buf), "%s   %s %s", key.name, kcFormats[key.format].name, depths);
++        lv_label_set_text(lv_obj_get_child(lv_obj_get_child(row, 0), 0), buf);
++        lv_obj_remove_flag(row, LV_OBJ_FLAG_HIDDEN);
++        kc.keysChain.push_back(lv_obj_get_child(row, 0));
++        kc.keysChain.push_back(lv_obj_get_child(row, 1));
++    }
++    kc.keysChain.push_back(kc.smaller);
++    kc.keysChain.push_back(kc.larger);
++}
++
++// Save: the key being copied under the name (replacing a saved key with that name)
++static void kcSaveKey(void)
++{
++    String name = lv_textarea_get_text(kc.name);
++    name.trim();
++    if (name.length() == 0) {
++        lv_group_focus_obj(kc.name);
++        return;
++    }
++    KcKey key = kc.key;
++    lv_snprintf(key.name, sizeof(key.name), "%s", name.c_str());
++    auto same = std::find_if(kc.saved.begin(), kc.saved.end(), [&key](const KcKey &k) { return !strcmp(k.name, key.name); });
++    if (same != kc.saved.end())
++        *same = key;
++    else if (kc.saved.size() < kcMaxSaved)
++        kc.saved.push_back(key);
++    else
++        return;
++    saveKc();
++    lv_textarea_set_text(kc.name, "");
++    hideKcKeyboard();
++    showKcKeys();
++    lv_obj_scroll_to_view(kc.rows[same != kc.saved.end() ? same - kc.saved.begin() : kc.saved.size() - 1], LV_ANIM_OFF);
++}
++
++static void kcSize(int32_t step)
++{
++    kc.ppi = std::min(std::max(kc.ppi + step, kcMinPpi), kcMaxPpi);
++    updateKcSize();
++    saveKc();
++}
++
++/**
++ * @brief keys in the keys panel: the arrows (the trackball) go along the controls (in the name left and
++ *        right move the cursor), Esc goes back to the key; on the size buttons left and right make it
++ *        smaller and larger
++ */
++static void kcKeysKey(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (key == LV_KEY_ESC) {
++        closeKcKeys();
++    } else if ((obj == kc.smaller || obj == kc.larger) && (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)) {
++        kcSize(key == LV_KEY_RIGHT ? 1 : -1);
++        lv_group_focus_obj(key == LV_KEY_RIGHT ? kc.larger : kc.smaller);
++    } else if (obj == kc.name && (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)) {
++        return;
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveKcFocus(kc.keysChain, obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static void openKcKeys(void)
++{
++    showKcKeys();
++    updateKcSize();
++    lv_obj_remove_flag(kc.keysPanel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(kc.keysPanel);
++    lv_obj_scroll_to_y(kc.list, 0, LV_ANIM_OFF);
++    lv_group_focus_obj(kc.name);
++}
++
++/**
++ * @brief the keys panel over the whole app: the name and Save on top, the saved keys below, and at the
++ *        bottom the size to set to the screen with a bar of 1 inch
++ */
++static void createKcKeys(int32_t w, int32_t h)
++{
++    constexpr int32_t gap = 4, bh = 28;
++    lv_obj_t *panel = kc.keysPanel = lv_obj_create(kc.panel);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
++
++    // [name] Save X
++    constexpr int32_t saveW = 56, closeW = 30;
++    lv_obj_t *name = kc.name = lv_textarea_create(panel);
++    lv_textarea_set_one_line(name, true);
++    lv_textarea_set_max_length(name, sizeof(kc.key.name) - 1);
++    lv_textarea_set_placeholder_text(name, _("Name of this key"));
++    lv_obj_set_pos(name, gap, gap);
++    lv_obj_set_size(name, w - 4 * gap - saveW - closeW, bh);
++    lv_obj_set_style_pad_ver(name, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(name, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scrollbar_mode(name, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_add_event_cb(name, kcKeysKey, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_event_cb(
++        name,
++        [](lv_event_t *e) {
++            switch (lv_event_get_code(e)) {
++            case LV_EVENT_CLICKED:
++                if (lv_indev_get_type(lv_indev_active()) == LV_INDEV_TYPE_POINTER) {
++                    lv_keyboard_set_textarea(kc.keyboard, kc.name);
++                    lv_obj_remove_flag(kc.keyboard, LV_OBJ_FLAG_HIDDEN);
++                    lv_obj_move_foreground(kc.keyboard);
++                }
++                break;
++            case LV_EVENT_READY:
++                kcSaveKey();
++                break;
++            case LV_EVENT_CANCEL:
++                hideKcKeyboard();
++                break;
++            default:
++                break;
++            }
++        },
++        LV_EVENT_ALL, NULL);
++    kc.save = kcButton(panel, _("Save"), w - 2 * gap - closeW - saveW, gap, saveW, bh, [](lv_event_t *e) { kcSaveKey(); },
++                       kcKeysKey);
++    kc.keysClose = kcButton(panel, "X", w - gap - closeW, gap, closeW, bh, [](lv_event_t *e) { closeKcKeys(); }, kcKeysKey);
++
++    // the saved keys, a list that scrolls
++    int32_t listY = gap + bh + gap, sizeY = h - gap - bh, captionY = sizeY - 16;
++    lv_obj_t *list = kc.list = lv_obj_create(panel);
++    lv_obj_remove_style_all(list);
++    lv_obj_set_pos(list, gap, listY);
++    lv_obj_set_size(list, w - 2 * gap, captionY - 2 - listY);
++    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
++    lv_obj_set_style_pad_row(list, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(list, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scroll_dir(list, LV_DIR_VER);
++    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_remove_flag(list, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM));
++    lv_obj_t *empty = lv_label_create(list);
++    lv_obj_set_width(empty, LV_PCT(100));
++    lv_label_set_long_mode(empty, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(empty, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_opa(empty, LV_OPA_70, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(empty, _("Saved keys, tap one to load it"));
++
++    // the size: - [bar of 1 inch] +
++    kc.sizeCaption = ecLabel(panel, "", gap, captionY, w - 2 * gap);
++    lv_obj_set_style_text_opa(kc.sizeCaption, LV_OPA_70, LV_PART_MAIN | LV_STATE_DEFAULT);
++    kc.smaller = kcButton(panel, "-", gap, sizeY, closeW, bh, [](lv_event_t *e) { kcSize(-1); }, kcKeysKey);
++    kc.larger = kcButton(panel, "+", w - gap - closeW, sizeY, closeW, bh, [](lv_event_t *e) { kcSize(1); },
++                         kcKeysKey);
++    lv_obj_t *bar = kc.bar = lv_obj_create(panel);
++    lv_obj_remove_style_all(bar);
++    lv_obj_set_pos(bar, gap + closeW + 4, sizeY + bh / 2 - 4);
++    lv_obj_set_height(bar, 8);
++    lv_obj_set_style_bg_color(bar, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(bar, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_remove_flag(bar, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++
++    kc.keyboard = lv_keyboard_create(panel);
++    lv_obj_set_size(kc.keyboard, LV_PCT(100), h - listY);
++    lv_obj_align(kc.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
++    lv_keyboard_set_popovers(kc.keyboard, false);
++    copyKeyboardStyle(kc.keyboard);
++    lv_obj_add_flag(kc.keyboard, LV_OBJ_FLAG_HIDDEN);
++    // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
++    lv_group_remove_obj(kc.keyboard);
++}
++
++// the icon: a key, its bow a ring at the left and its blade with cuts on top, in the 36 x 36 design
++static bool kcIconShape(float x, float y)
++{
++    float dx = x - 9, dy = y - 18, r2 = dx * dx + dy * dy;
++    if (r2 <= 64)
++        return r2 > 9;
++    if (x < 16 || x > 34 || y > 22)
++        return false;
++    float top = 15;
++    if (x >= 19 && x < 31)
++        top = 12 + fabsf(fmodf(x - 19, 4) - 2) * 1.5f;
++    else if (x >= 31)
++        top = 12 + (x - 31) * 1.5f;
++    return y >= top;
++}
++
++void TFTView_320x240::createKeyCopierButton(void)
++{
++    static lv_image_dsc_t icon;
++    kc.button = createAppTile(shapeIcon(icon, kcIconShape), _("Key copier"), ui_event_key_copier);
++}
++
++/**
++ * @brief Key copier over the whole home panel: the make (a tap goes to the next one), Keys and close on
++ *        top, the key at its real size below, and the bitting with a note under it
++ */
++void TFTView_320x240::createKeyCopier(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = lv_obj_create(home);
++    kc.panel = panel;
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, bh = 28, keysW = 56, closeW = 30;
++    kc.formatButton = kcButton(panel, "", gap, gap, w - 4 * gap - keysW - closeW, bh, [](lv_event_t *e) { kcNextFormat(); },
++                               kcKeyEvent);
++    kc.keysButton = kcButton(panel, _("Keys"), w - 2 * gap - closeW - keysW, gap, keysW, bh, [](lv_event_t *e) { openKcKeys(); },
++                             kcKeyEvent);
++    kc.close = kcButton(panel, "X", w - gap - closeW, gap, closeW, bh, [](lv_event_t *e) { closeKc(); }, kcKeyEvent);
++
++    int32_t boardY = gap + bh + gap, statusY = h - 32;
++    lv_obj_t *board = kc.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, gap, boardY);
++    lv_obj_set_size(board, w - 2 * gap, statusY - 2 - boardY);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_set_style_outline_color(board, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(board, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_add_event_cb(board, kcDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(board, kcBoardEvent, LV_EVENT_ALL, NULL);
++    lv_obj_add_event_cb(board, kcKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    kc.status = ecLabel(panel, "", gap + 2, statusY, w - 2 * gap);
++    kc.note = ecLabel(panel, "", gap + 2, statusY + 15, w - 2 * gap);
++
++    kc.chain = {kc.formatButton, kc.board, kc.keysButton, kc.close};
++    createKcKeys(w, h);
++    loadKc();
++    kc.pin = 0;
++}
++
++void TFTView_320x240::ui_event_key_copier(lv_event_t *e)
++{
++    if (!kc.panel)
++        THIS->createKeyCopier();
++    lv_obj_clear_flag(kc.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(kc.panel);
++    updateKc();
++    lv_group_focus_obj(kc.board);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -16313,6 +17113,7 @@
+     createStopwatchButton();
+     createAlarmButton();
+     createGpsLoggerButton();
++    createKeyCopierButton();
+     // the games, and the tools for cryptography, each in a folder
+     static lv_image_dsc_t gamesIcon, cryptoIcon;
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
