@@ -1,0 +1,26 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -24655,11 +24655,11 @@
+ {
+     char buf[32];
+     if (timeout >= 60 && timeout % 60)
+-        lv_snprintf(buf, sizeof(buf), _("Timeout: %dm %ds"), timeout / 60, timeout % 60);
++        lv_snprintf(buf, sizeof(buf), _("Device timeout: %dm %ds"), timeout / 60, timeout % 60);
+     else if (timeout >= 60)
+-        lv_snprintf(buf, sizeof(buf), _("Timeout: %d min"), timeout / 60);
++        lv_snprintf(buf, sizeof(buf), _("Device timeout: %d min"), timeout / 60);
+     else
+-        lv_snprintf(buf, sizeof(buf), _("Timeout: %ds"), timeout);
++        lv_snprintf(buf, sizeof(buf), _("Device timeout: %ds"), timeout);
+     lv_label_set_text(objects.basic_settings_timeout_label, buf);
+     if (screenTimeout.row) {
+         if (!screenTimeout.last)
+@@ -25506,7 +25506,7 @@
+     lv_obj_set_style_bg_color(row, lv_color_hex(0x4db270), LV_PART_MAIN | LV_STATE_PRESSED);
+     lv_obj_set_style_text_color(row, lv_color_hex(0x015114), LV_PART_MAIN | LV_STATE_PRESSED);
+     lv_obj_t *label = lv_label_create(row);
+-    lv_label_set_text(label, _("Device Timeout"));
++    lv_label_set_text(label, _("Device timeout"));
+     lv_obj_align(label, LV_ALIGN_LEFT_MID, 0, 0);
+     lv_obj_t *sw = screenTimeout.rowSwitch = lv_switch_create(row);
+     lv_obj_set_size(sw, 40, 20);
