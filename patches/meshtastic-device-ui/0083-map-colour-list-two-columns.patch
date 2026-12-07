@@ -1,0 +1,377 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -698,11 +698,11 @@
+     void endColorPick(bool pick);
+     void pickTransparentColor(int32_t px, int32_t py);
+     void setTransparentRange(int32_t step);
+-    // P: the foreground map's most common colours, each switched transparent and back with Enter
++    // P: the foreground map's most common colours beside the transparent ones, each switched with Enter
+     bool colorPaletteShown(void);
+     void openColorPalette(void);
+     bool colorPaletteKey(uint32_t key);
+-    void togglePaletteColor(int index);
++    void togglePaletteColor(int column, int row);
+     void closeColorPalette(void);
+     // O: the halo kept around the foreground's text and lines
+     void cycleTransparentHalo(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -20871,17 +20871,20 @@
+     flashMapNote(&keys);
+ }
+ 
+-// P's list of the foreground map's most common colours: a swatch for each, then the keys
+-static constexpr int PALETTE_SIZE = 8;  // rows
+-static constexpr int PALETTE_SCAN = 16; // most common colours on the screen, counted when the list opens
++// P's list: left the foreground map's eight most common colours on the screen, counted when it opens, right the
++// colours that were transparent then (they stay while it's open, to switch back on); a grid of swatches with a
++// heading over each column and the keys under them
++static constexpr int PALETTE_SIZE = 8; // rows
+ static lv_obj_t *mapPalette = nullptr;
+-static uint16_t screenColors[PALETTE_SCAN]; // RGB565
+-static uint8_t screenPercent[PALETTE_SCAN];
++static lv_obj_t *paletteCells[2][PALETTE_SIZE];
++static lv_obj_t *paletteHeadings[2];
++static lv_obj_t *paletteKeys = nullptr;
++static uint16_t screenColors[PALETTE_SIZE]; // RGB565, the most common first
++static uint8_t screenPercent[PALETTE_SIZE];
+ static int screenCount = 0;
+-static uint16_t paletteColors[PALETTE_SIZE]; // the rows' colours (RGB565)
+-static int16_t palettePercent[PALETTE_SIZE]; // -1: a transparent colour that isn't on the screen
+-static int paletteCount = 0;
+-static int paletteSelected = 0;
++static MapTile::ColorKey shownKeys[MapTile::ColorKeys::MAX]; // the transparent colours when the list opened
++static int shownCount = 0;
++static int paletteColumn = 0, paletteRow = 0; // the selected cell
+ 
+ static void rgb565To888(uint16_t px, uint8_t &r, uint8_t &g, uint8_t &b)
+ {
+@@ -20890,75 +20893,51 @@
+     b = ((px << 3) & 0xF8) | ((px >> 2) & 0x07);
+ }
+ 
+-// the transparent colour (index in MapTile::overlayKeys) that covers an RGB565 colour, -1 if none
+-static int paletteKey(uint16_t color)
++// the transparent colour (index in MapTile::overlayKeys) that is exactly key, -1 if it's not transparent now
++static int currentKey(const MapTile::ColorKey &key)
+ {
+-    uint8_t r, g, b;
+-    rgb565To888(color, r, g, b);
+-    return MapTile::overlayKeys.find(r, g, b);
++    const MapTile::ColorKeys &keys = MapTile::overlayKeys;
++    for (int i = 0; i < keys.count; i++)
++        if (keys.key[i].r == key.r && keys.key[i].g == key.g && keys.key[i].b == key.b)
++            return i;
++    return -1;
+ }
+ 
+-/**
+- * the list's rows: the screen's most common colours (one for the shades a transparent colour covers), then the
+- * transparent colours that aren't on the screen (e.g. after zooming), so each of them can be switched off here
+- */
+-static void buildColorPalette(void)
++static int paletteRows(int column)
+ {
+-    const MapTile::ColorKeys &keys = MapTile::overlayKeys;
+-    bool onScreen[MapTile::ColorKeys::MAX] = {};
+-    for (int i = 0; i < screenCount; i++) {
+-        const int k = paletteKey(screenColors[i]);
+-        if (k >= 0)
+-            onScreen[k] = true;
+-    }
+-    int offScreen = 0;
+-    for (int k = 0; k < keys.count; k++)
+-        offScreen += !onScreen[k];
+-
+-    bool listed[MapTile::ColorKeys::MAX] = {};
+-    paletteCount = 0;
+-    for (int i = 0; i < screenCount && paletteCount < PALETTE_SIZE - offScreen; i++) {
+-        const int k = paletteKey(screenColors[i]);
+-        if (k >= 0 && listed[k])
+-            continue;
+-        if (k >= 0)
+-            listed[k] = true;
+-        paletteColors[paletteCount] = screenColors[i];
+-        palettePercent[paletteCount++] = screenPercent[i];
+-    }
+-    for (int k = 0; k < keys.count && paletteCount < PALETTE_SIZE; k++) {
+-        if (onScreen[k])
+-            continue;
+-        const MapTile::ColorKey &key = keys.key[k];
+-        paletteColors[paletteCount] = ((key.r & 0xF8) << 8) | ((key.g & 0xFC) << 3) | (key.b >> 3);
+-        palettePercent[paletteCount++] = -1;
+-    }
+-    paletteSelected = LV_CLAMP(0, paletteSelected, LV_MAX(paletteCount - 1, 0));
++    return column == 0 ? screenCount : shownCount;
+ }
+ 
+-// the list's rows: [x] for a transparent colour, the selected row framed; note: the keys line's text
++// the list's cells: [x] for a transparent colour, the selected cell framed; note: the keys line's text
+ static void updateColorPalette(const char *note)
+ {
+-    for (int i = 0; i < PALETTE_SIZE; i++) {
+-        lv_obj_t *row = lv_obj_get_child(mapPalette, i);
+-        lv_obj_set_flag(row, LV_OBJ_FLAG_HIDDEN, i >= paletteCount);
+-        if (i >= paletteCount)
+-            continue;
+-        uint8_t r, g, b;
+-        rgb565To888(paletteColors[i], r, g, b);
+-        const bool transparent = MapTile::overlayKeys.find(r, g, b) >= 0;
+-        if (palettePercent[i] < 0)
+-            lv_label_set_text_fmt(row, _("%s %d   #%02X%02X%02X   not here"), transparent ? "[x]" : "[  ]", i + 1, r, g,
+-                                  b);
+-        else
+-            lv_label_set_text_fmt(row, "%s %d   #%02X%02X%02X   %d%%", transparent ? "[x]" : "[  ]", i + 1, r, g, b,
+-                                  (int)palettePercent[i]);
+-        setSwatch(row, r, g, b);
+-        lv_obj_set_style_outline_width(row, i == paletteSelected ? 2 : 1, LV_PART_MAIN);
+-        lv_obj_set_style_border_width(row, i == paletteSelected ? 2 : 1, LV_PART_MAIN);
++    for (int column = 0; column < 2; column++) {
++        for (int i = 0; i < PALETTE_SIZE; i++) {
++            lv_obj_t *cell = paletteCells[column][i];
++            lv_obj_set_flag(cell, LV_OBJ_FLAG_HIDDEN, i >= paletteRows(column));
++            if (i >= paletteRows(column))
++                continue;
++            uint8_t r, g, b;
++            if (column == 0) {
++                rgb565To888(screenColors[i], r, g, b);
++                const bool on = MapTile::overlayKeys.find(r, g, b) >= 0;
++                lv_label_set_text_fmt(cell, "%s %d  #%02X%02X%02X %d%%", on ? "[x]" : "[  ]", i + 1, r, g, b,
++                                      (int)screenPercent[i]);
++            } else {
++                const MapTile::ColorKey &key = shownKeys[i];
++                r = key.r;
++                g = key.g;
++                b = key.b;
++                lv_label_set_text_fmt(cell, "%s  #%02X%02X%02X", currentKey(key) >= 0 ? "[x]" : "[  ]", r, g, b);
++            }
++            setSwatch(cell, r, g, b);
++            const bool selected = column == paletteColumn && i == paletteRow;
++            lv_obj_set_style_outline_width(cell, selected ? 2 : 1, LV_PART_MAIN);
++            lv_obj_set_style_border_width(cell, selected ? 2 : 1, LV_PART_MAIN);
++        }
+     }
+-    lv_label_set_text(lv_obj_get_child(mapPalette, PALETTE_SIZE),
+-                      note ? note : _("W/S choose  Enter: on/off  C: clear  Del: close"));
++    lv_label_set_text_fmt(paletteHeadings[1], _("Transparent (%d)"), MapTile::overlayKeys.count);
++    lv_label_set_text(paletteKeys, note ? note : _("WASD choose  Enter: on/off  C: clear  Del: close"));
+ }
+ 
+ bool TFTView_320x240::colorPaletteShown(void)
+@@ -20967,10 +20946,10 @@
+ }
+ 
+ /**
+- * @brief P: lists the most common colours of the foreground map's tiles on the screen (schematic maps: land,
+- *        water, forest, ...) and the transparent colours that aren't there; W S (or the arrows) choose one, Enter,
+- *        T or its number makes it transparent or opaque again, C makes all opaque, O sets the halo, Del, Esc or P
+- *        closes the list
++ * @brief P: lists the eight most common colours of the foreground map's tiles on the screen (schematic maps: land,
++ *        water, forest, ...) and next to them the transparent colours; W S (or the arrows) move up and down, A D
++ *        between the columns, Enter or T makes the colour transparent or opaque again (1-8: the most common ones),
++ *        C makes all opaque, O sets the halo, Del, Esc or P closes the list
+  */
+ void TFTView_320x240::openColorPalette(void)
+ {
+@@ -20979,8 +20958,8 @@
+         flashMapNote(nullptr);
+         return;
+     }
+-    uint32_t counts[PALETTE_SCAN], total = 0;
+-    screenCount = map->overlayTopColors(screenColors, counts, PALETTE_SCAN, total);
++    uint32_t counts[PALETTE_SIZE], total = 0;
++    screenCount = map->overlayTopColors(screenColors, counts, PALETTE_SIZE, total);
+     if (!screenCount || !total) {
+         lv_label_set_text(mapOpacityLabel, _("No foreground map here"));
+         flashMapNote(nullptr);
+@@ -20988,35 +20967,56 @@
+     }
+     for (int i = 0; i < screenCount; i++)
+         screenPercent[i] = (uint64_t)counts[i] * 100 / total;
++    shownCount = MapTile::overlayKeys.count;
++    for (int i = 0; i < shownCount; i++)
++        shownKeys[i] = MapTile::overlayKeys.key[i];
++
+     if (!mapPalette) {
++        // two columns of swatches, a heading over them and the keys under them, in the map's 187 pixels
++        static const int32_t columns[] = {152, 152, LV_GRID_TEMPLATE_LAST};
++        static int32_t rows[PALETTE_SIZE + 3];
++        for (int i = 0; i < PALETTE_SIZE + 2; i++)
++            rows[i] = LV_GRID_CONTENT;
++        rows[PALETTE_SIZE + 2] = LV_GRID_TEMPLATE_LAST;
+         mapPalette = lv_obj_create(objects.map_panel);
+         lv_obj_remove_style_all(mapPalette);
+         lv_obj_set_size(mapPalette, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+-        lv_obj_set_flex_flow(mapPalette, LV_FLEX_FLOW_COLUMN);
++        lv_obj_set_grid_dsc_array(mapPalette, columns, rows);
+         lv_obj_set_style_bg_color(mapPalette, lv_color_black(), LV_PART_MAIN);
+         lv_obj_set_style_bg_opa(mapPalette, 200, LV_PART_MAIN);
+         lv_obj_set_style_radius(mapPalette, 4, LV_PART_MAIN);
+-        lv_obj_set_style_pad_all(mapPalette, 3, LV_PART_MAIN); // eight rows and the keys fit in the map's height
++        lv_obj_set_style_pad_all(mapPalette, 3, LV_PART_MAIN);
+         lv_obj_set_style_pad_row(mapPalette, 2, LV_PART_MAIN);
++        lv_obj_set_style_pad_column(mapPalette, 5, LV_PART_MAIN);
+         lv_obj_add_flag(mapPalette, lv_obj_flag_t(LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING));
+         lv_obj_remove_flag(mapPalette, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
+         lv_obj_align(mapPalette, LV_ALIGN_CENTER, 0, 0);
+-        for (int i = 0; i < PALETTE_SIZE; i++) {
+-            lv_obj_t *row = colourSwatch(mapPalette);
+-            lv_obj_set_width(row, 196);
+-            lv_obj_set_style_text_align(row, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
+-            lv_obj_set_style_pad_ver(row, 1, LV_PART_MAIN);
++        auto text = [](lv_obj_t *label) {
++            lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN);
++            lv_obj_set_style_text_color(label, lv_color_white(), LV_PART_MAIN);
++        };
++        for (int column = 0; column < 2; column++) {
++            paletteHeadings[column] = lv_label_create(mapPalette);
++            text(paletteHeadings[column]);
++            lv_obj_set_grid_cell(paletteHeadings[column], LV_GRID_ALIGN_START, column, 1, LV_GRID_ALIGN_CENTER, 0, 1);
++            for (int i = 0; i < PALETTE_SIZE; i++) {
++                lv_obj_t *cell = paletteCells[column][i] = colourSwatch(mapPalette);
++                lv_obj_set_style_text_align(cell, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
++                lv_obj_set_style_pad_ver(cell, 0, LV_PART_MAIN);
++                lv_obj_set_grid_cell(cell, LV_GRID_ALIGN_STRETCH, column, 1, LV_GRID_ALIGN_CENTER, i + 1, 1);
++            }
+         }
+-        lv_obj_t *keys = lv_label_create(mapPalette);
+-        lv_obj_set_style_text_font(keys, &ui_font_montserrat_12, LV_PART_MAIN);
+-        lv_obj_set_style_text_color(keys, lv_color_white(), LV_PART_MAIN);
++        lv_label_set_text(paletteHeadings[0], _("On screen"));
++        paletteKeys = lv_label_create(mapPalette);
++        text(paletteKeys);
++        lv_obj_set_grid_cell(paletteKeys, LV_GRID_ALIGN_CENTER, 0, 2, LV_GRID_ALIGN_CENTER, PALETTE_SIZE + 1, 1);
+     }
+     lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN); // the map menu would cover the map
+     lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
+     if (mapKeyRow)
+         lv_obj_add_flag(mapKeyRow, LV_OBJ_FLAG_HIDDEN);
+-    paletteSelected = 0;
+-    buildColorPalette();
++    paletteColumn = 0;
++    paletteRow = 0;
+     updateColorPalette(nullptr);
+     lv_obj_remove_flag(mapPalette, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_foreground(mapPalette);
+@@ -21024,6 +21024,7 @@
+ 
+ bool TFTView_320x240::colorPaletteKey(uint32_t key)
+ {
++    const int rows = paletteRows(paletteColumn);
+     switch (key) {
+     case 'w':
+     case 'W':
+@@ -21031,7 +21032,8 @@
+     case 'K':
+     case LV_KEY_UP:
+     case LV_KEY_PREV:
+-        paletteSelected = (paletteSelected + paletteCount - 1) % paletteCount;
++        if (rows)
++            paletteRow = (paletteRow + rows - 1) % rows;
+         updateColorPalette(nullptr);
+         break;
+     case 's':
+@@ -21040,15 +21042,36 @@
+     case 'J':
+     case LV_KEY_DOWN:
+     case LV_KEY_NEXT:
+-        paletteSelected = (paletteSelected + 1) % paletteCount;
++        if (rows)
++            paletteRow = (paletteRow + 1) % rows;
++        updateColorPalette(nullptr);
++        break;
++    case 'a':
++    case 'A':
++    case 'h':
++    case 'H':
++    case LV_KEY_LEFT:
++    case 'd':
++    case 'D':
++    case 'l':
++    case 'L':
++    case LV_KEY_RIGHT: {
++        // the other column, on the row nearest to this one (the right one can be empty)
++        const int other = 1 - paletteColumn;
++        if (paletteRows(other)) {
++            paletteColumn = other;
++            paletteRow = LV_MIN(paletteRow, paletteRows(other) - 1);
++        }
+         updateColorPalette(nullptr);
+         break;
++    }
+     case 't':
+     case 'T':
+     case ' ':
+     case LV_KEY_ENTER:
+     case '\r':
+-        togglePaletteColor(paletteSelected);
++        if (rows)
++            togglePaletteColor(paletteColumn, paletteRow);
+         break;
+     case 'o':
+     case 'O':
+@@ -21060,7 +21083,6 @@
+         keys.count = 0;
+         map->setOverlayColorKeys(keys);
+         storeTransparent(keys);
+-        buildColorPalette();
+         updateColorPalette(_("Transparent colours cleared"));
+         lv_obj_move_foreground(mapPalette);
+         break;
+@@ -21073,9 +21095,10 @@
+         closeColorPalette();
+         break;
+     default:
+-        if (key >= '1' && key < '1' + (uint32_t)paletteCount) {
+-            paletteSelected = key - '1';
+-            togglePaletteColor(paletteSelected);
++        if (key >= '1' && key < '1' + (uint32_t)screenCount) {
++            paletteColumn = 0;
++            paletteRow = key - '1';
++            togglePaletteColor(0, paletteRow);
+         }
+         break;
+     }
+@@ -21083,14 +21106,23 @@
+ }
+ 
+ /**
+- * @brief makes the list's colour index transparent (with its shades, at most eight colours), or opaque again
++ * @brief switches the list's colour transparent or opaque again: left a colour on the screen (with its shades
++ *        within 8, as a schematic map draws an area in slightly different shades at other zoom levels), right a
++ *        colour that was transparent when the list opened (with its own range); at most eight
+  */
+-void TFTView_320x240::togglePaletteColor(int index)
++void TFTView_320x240::togglePaletteColor(int column, int row)
+ {
+     MapTile::ColorKeys keys = MapTile::overlayKeys;
+-    uint8_t r, g, b;
+-    rgb565To888(paletteColors[index], r, g, b);
+-    const int found = keys.find(r, g, b);
++    MapTile::ColorKey key;
++    int found;
++    if (column == 0) {
++        rgb565To888(screenColors[row], key.r, key.g, key.b);
++        key.tolerance = 8;
++        found = keys.find(key.r, key.g, key.b);
++    } else {
++        key = shownKeys[row];
++        found = currentKey(key);
++    }
+     if (found >= 0) {
+         for (int i = found; i < keys.count - 1; i++)
+             keys.key[i] = keys.key[i + 1];
+@@ -21101,12 +21133,10 @@
+         updateColorPalette(full);
+         return;
+     } else {
+-        // the shades within 8 too: a schematic map draws an area in slightly different shades at other zoom levels
+-        keys.key[keys.count++] = {r, g, b, 8};
++        keys.key[keys.count++] = key;
+     }
+     map->setOverlayColorKeys(keys);
+     storeTransparent(keys);
+-    buildColorPalette();
+     updateColorPalette(nullptr);
+     lv_obj_move_foreground(mapPalette);
+ }
