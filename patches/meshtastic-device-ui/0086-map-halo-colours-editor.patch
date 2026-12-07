@@ -1,0 +1,394 @@
+--- a/include/graphics/map/MapTile.h
++++ b/include/graphics/map/MapTile.h
+@@ -47,12 +47,38 @@
+         // pixels this close (0-2) to a pixel that stays stay too: a rim around text and lines (the text of
+         // schematic maps has a halo in the land colour, so making land transparent would take it away)
+         uint8_t halo = 1;
+-        // the halo's colour: the map's own pixels, or white, black or a colour picked with the pipette over them;
+-        // a pixel painted in it gets alpha HALO_ALPHA (looks opaque), so the colour counts can leave it out
+-        enum HaloColor : uint8_t { HALO_MAP, HALO_WHITE, HALO_BLACK, HALO_PICKED, HALO_COLORS };
++        // the halo's colour: the map's own pixels, or a colour over them (a fixed one, or one set by hand); saved
++        // by number, so new ones go at the end; a pixel painted in it gets alpha
++        // HALO_ALPHA (looks opaque), so the colour counts can leave it out
++        enum HaloColor : uint8_t {
++            HALO_MAP,
++            HALO_WHITE,
++            HALO_BLACK,
++            HALO_PICKED,
++            HALO_YELLOW,
++            HALO_RED,
++            HALO_CYAN,
++            HALO_MAGENTA,
++            HALO_ORANGE,
++            HALO_COLORS
++        };
+         static constexpr uint8_t HALO_ALPHA = 254;
+         uint8_t haloColor = HALO_MAP;
+-        uint8_t haloR = 0xFF, haloG = 0xFF, haloB = 0x00; // the picked colour
++        uint8_t haloR = 0x00, haloG = 0xFF, haloB = 0x00; // the picked colour
++        // the halo's colour, false for the map's own
++        bool haloRGB(uint8_t &r, uint8_t &g, uint8_t &b) const
++        {
++            static const uint8_t fixed[HALO_COLORS][3] = {{0, 0, 0},     {255, 255, 255}, {0, 0, 0},
++                                                          {0, 0, 0},     {255, 255, 0},   {255, 0, 0},
++                                                          {0, 255, 255}, {255, 0, 255},   {255, 128, 0}};
++            if (haloColor == HALO_MAP || haloColor >= HALO_COLORS)
++                return false;
++            const bool picked = haloColor == HALO_PICKED;
++            r = picked ? haloR : fixed[haloColor][0];
++            g = picked ? haloG : fixed[haloColor][1];
++            b = picked ? haloB : fixed[haloColor][2];
++            return true;
++        }
+         // the colour whose range holds r/g/b, -1 if none
+         int find(uint8_t r, uint8_t g, uint8_t b) const
+         {
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -704,9 +704,13 @@
+     bool colorPaletteKey(uint32_t key);
+     void togglePaletteColor(int column, int row);
+     void closeColorPalette(void);
+-    // O: the halo kept around the foreground's text and lines; Shift+O or I: its colour
++    // O: the halo kept around the foreground's text and lines; Shift+O or I: its colour; U: the picked one by hand
+     void cycleTransparentHalo(void);
+     void cycleHaloColor(void);
++    bool haloEditorShown(void);
++    void openHaloEditor(void);
++    bool haloEditorKey(uint32_t key);
++    void closeHaloEditor(void);
+     static void ui_event_map_foreground_dropdown(lv_event_t *e);
+     static void ui_event_mapNodeButton(lv_event_t *e);
+     static void ui_event_chatNodeButton(lv_event_t *e);
+--- a/source/graphics/map/MapTile.cpp
++++ b/source/graphics/map/MapTile.cpp
+@@ -167,18 +167,14 @@
+     }
+     if (overlayKeys.halo) {
+         // a halo in its own colour: the pixels the halo makes (more) opaque are painted
+-        const uint8_t mode = overlayKeys.haloColor;
+-        uint8_t *before = mode != ColorKeys::HALO_MAP ? (uint8_t *)lv_malloc(n) : nullptr;
++        uint8_t hr, hg, hb;
++        uint8_t *before = overlayKeys.haloRGB(hr, hg, hb) ? (uint8_t *)lv_malloc(n) : nullptr;
+         if (before)
+             memcpy(before, alpha, n);
+         for (int pass = 0; pass < overlayKeys.halo; pass++)
+             growAlpha(alpha, w, h);
+         if (before) {
+-            const uint16_t color = mode == ColorKeys::HALO_WHITE   ? 0xFFFF
+-                                   : mode == ColorKeys::HALO_BLACK ? 0x0000
+-                                                                   : ((overlayKeys.haloR & 0xF8) << 8) |
+-                                                                         ((overlayKeys.haloG & 0xFC) << 3) |
+-                                                                         (overlayKeys.haloB >> 3);
++            const uint16_t color = ((hr & 0xF8) << 8) | ((hg & 0xFC) << 3) | (hb >> 3);
+             for (uint32_t i = 0; i < n; i++) {
+                 if (alpha[i] > before[i]) {
+                     rgb[i] = color;
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -18891,21 +18891,24 @@
+  *        the foreground map out and in, T shows a colour picker to make a foreground colour transparent (R and F
+  *        widen and narrow the range of colours), P a list of the foreground's most common colours to choose from,
+  *        O the halo kept around the foreground's text and lines (1 pixel, 2, none), Shift+O or I its colour (the
+- *        map's own, white, black, picked with I in the colour picker)
++ *        map's own, fixed ones, the picked one), U sets the picked one by hand
+  */
+ bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
+ {
+-    // T's colour picker and P's colour list take all keys while they're shown on the map
+-    if (gui && (gui->colorPicking() || gui->colorPaletteShown())) {
++    // T's colour picker, P's colour list and U's halo colour take all keys while they're shown on the map
++    if (gui && (gui->colorPicking() || gui->colorPaletteShown() || gui->haloEditorShown())) {
+         if (gui->activePanel == objects.map_panel && gui->activeSettings == eNone && !screenLocked)
+-            return gui->colorPicking() ? gui->colorPickKey(key) : gui->colorPaletteKey(key);
++            return gui->colorPicking()        ? gui->colorPickKey(key)
++                   : gui->colorPaletteShown() ? gui->colorPaletteKey(key)
++                                              : gui->haloEditorKey(key);
+         gui->endColorPick(false);
+         gui->closeColorPalette();
++        gui->closeHaloEditor();
+     }
+     if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
+         return false;
+     // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B Q E T R F P O
+-    // I do
++    // I U do
+     lv_group_t *group = lv_indev_get_group(indev);
+     lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
+     if (group == groups.mainButtons || (focused && lv_obj_has_class(focused, &lv_textarea_class)))
+@@ -18962,6 +18965,10 @@
+         gui->cycleHaloColor();
+         return true;
+     }
++    if (key == 'u' || key == 'U') {
++        gui->openHaloEditor();
++        return true;
++    }
+     if (key == 'r' || key == 'R' || key == 'f' || key == 'F') {
+         const bool wider = key == 'r' || key == 'R';
+         gui->setTransparentRange(wider ? 8 : -8);
+@@ -21258,27 +21265,23 @@
+ // the halo colour's note: what Shift+O or I changes it to
+ static const char *haloColorNote(const MapTile::ColorKeys &keys)
+ {
++    static const char *const names[MapTile::ColorKeys::HALO_COLORS] = {
++        "the map's own colours", "white", nullptr, nullptr, "yellow", "red", "cyan", "magenta", "orange"};
+     static char text[64];
+-    switch (keys.haloColor) {
+-    case MapTile::ColorKeys::HALO_WHITE:
+-        snprintf(text, sizeof(text), "%s", _("Halo: white (Shift+O)"));
+-        break;
+-    case MapTile::ColorKeys::HALO_BLACK:
++    if (keys.haloColor == MapTile::ColorKeys::HALO_PICKED)
++        snprintf(text, sizeof(text), _("Halo: #%02X%02X%02X (U: change it)"), keys.haloR, keys.haloG, keys.haloB);
++    else if (keys.haloColor == MapTile::ColorKeys::HALO_BLACK)
+         snprintf(text, sizeof(text), "%s", _("Halo: black (Shift+O)"));
+-        break;
+-    case MapTile::ColorKeys::HALO_PICKED:
+-        snprintf(text, sizeof(text), _("Halo: #%02X%02X%02X (I in the pipette)"), keys.haloR, keys.haloG, keys.haloB);
+-        break;
+-    default:
+-        snprintf(text, sizeof(text), "%s", _("Halo: the map's own colours (Shift+O)"));
+-        break;
+-    }
++    else
++        snprintf(text, sizeof(text), _("Halo: %s (Shift+O)"), _(names[keys.haloColor < MapTile::ColorKeys::HALO_COLORS
++                                                                         ? keys.haloColor
++                                                                         : MapTile::ColorKeys::HALO_MAP]));
+     return text;
+ }
+ 
+ /**
+- * @brief Shift+O or I: the halo's colour goes the map's own, white, black, the picked one (I in the colour picker);
+- *        with no halo it's set to 1 pixel, to show it
++ * @brief Shift+O or I: the halo's colour goes the map's own, white, black, yellow, red, cyan, magenta, orange, the
++ *        picked one (set with U); with no halo it's set to 1 pixel, to show it
+  */
+ void TFTView_320x240::cycleHaloColor(void)
+ {
+@@ -21287,8 +21290,15 @@
+         flashMapNote(nullptr);
+         return;
+     }
++    using K = MapTile::ColorKeys;
++    static const uint8_t cycle[] = {K::HALO_MAP,  K::HALO_WHITE,   K::HALO_BLACK,  K::HALO_YELLOW, K::HALO_RED,
++                                    K::HALO_CYAN, K::HALO_MAGENTA, K::HALO_ORANGE, K::HALO_PICKED};
++    constexpr int steps = sizeof(cycle) / sizeof(cycle[0]);
+     MapTile::ColorKeys keys = MapTile::overlayKeys;
+-    keys.haloColor = (keys.haloColor + 1) % MapTile::ColorKeys::HALO_COLORS;
++    int at = 0;
++    while (at < steps && cycle[at] != keys.haloColor)
++        at++;
++    keys.haloColor = cycle[(at + 1) % steps];
+     if (!keys.halo)
+         keys.halo = 1;
+     if (colorPaletteShown()) {
+@@ -21307,6 +21317,158 @@
+         lv_obj_add_flag(mapPalette, LV_OBJ_FLAG_HIDDEN);
+ }
+ 
++// U's halo colour: a swatch of it, its red, green and blue (the chosen one marked), and the keys
++static lv_obj_t *mapHaloEditor = nullptr;
++static lv_obj_t *haloEditorSwatch = nullptr;
++static lv_obj_t *haloEditorText = nullptr;
++static uint8_t haloEdit[3];
++static int haloChannel = 0;
++
++static void updateHaloEditor(void)
++{
++    lv_label_set_text_fmt(haloEditorSwatch, "#%02X%02X%02X", haloEdit[0], haloEdit[1], haloEdit[2]);
++    setSwatch(haloEditorSwatch, haloEdit[0], haloEdit[1], haloEdit[2]);
++    lv_label_set_text_fmt(haloEditorText, _("%s Red %d\n%s Green %d\n%s Blue %d"), haloChannel == 0 ? ">" : "  ",
++                          haloEdit[0], haloChannel == 1 ? ">" : "  ", haloEdit[1], haloChannel == 2 ? ">" : "  ",
++                          haloEdit[2]);
++}
++
++bool TFTView_320x240::haloEditorShown(void)
++{
++    return mapHaloEditor && !lv_obj_has_flag(mapHaloEditor, LV_OBJ_FLAG_HIDDEN);
++}
++
++/**
++ * @brief U: sets the halo's picked colour by hand, from the halo's colour now; W S choose red, green or blue, A D
++ *        change it by 16 (with Shift by 1), Enter makes the halo that colour, Del, Esc or U cancels
++ */
++void TFTView_320x240::openHaloEditor(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    const MapTile::ColorKeys &keys = MapTile::overlayKeys;
++    if (!keys.haloRGB(haloEdit[0], haloEdit[1], haloEdit[2])) {
++        haloEdit[0] = keys.haloR;
++        haloEdit[1] = keys.haloG;
++        haloEdit[2] = keys.haloB;
++    }
++    haloChannel = 0;
++    if (!mapHaloEditor) {
++        mapHaloEditor = lv_obj_create(objects.map_panel);
++        lv_obj_remove_style_all(mapHaloEditor);
++        lv_obj_set_size(mapHaloEditor, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++        lv_obj_set_flex_flow(mapHaloEditor, LV_FLEX_FLOW_COLUMN);
++        lv_obj_set_flex_align(mapHaloEditor, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
++        lv_obj_set_style_bg_color(mapHaloEditor, lv_color_black(), LV_PART_MAIN);
++        lv_obj_set_style_bg_opa(mapHaloEditor, 200, LV_PART_MAIN);
++        lv_obj_set_style_radius(mapHaloEditor, 4, LV_PART_MAIN);
++        lv_obj_set_style_pad_all(mapHaloEditor, 6, LV_PART_MAIN);
++        lv_obj_set_style_pad_row(mapHaloEditor, 4, LV_PART_MAIN);
++        lv_obj_add_flag(mapHaloEditor, lv_obj_flag_t(LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING));
++        lv_obj_remove_flag(mapHaloEditor, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++        lv_obj_align(mapHaloEditor, LV_ALIGN_CENTER, 0, 0);
++        lv_obj_t *title = lv_label_create(mapHaloEditor);
++        lv_obj_set_style_text_font(title, &ui_font_montserrat_12, LV_PART_MAIN);
++        lv_obj_set_style_text_color(title, lv_color_white(), LV_PART_MAIN);
++        lv_label_set_text(title, _("Halo colour"));
++        haloEditorSwatch = colourSwatch(mapHaloEditor);
++        lv_obj_set_width(haloEditorSwatch, 120);
++        haloEditorText = lv_label_create(mapHaloEditor);
++        lv_obj_set_style_text_font(haloEditorText, &ui_font_montserrat_12, LV_PART_MAIN);
++        lv_obj_set_style_text_color(haloEditorText, lv_color_white(), LV_PART_MAIN);
++        lv_obj_t *keysLine = lv_label_create(mapHaloEditor);
++        lv_obj_set_style_text_font(keysLine, &ui_font_montserrat_12, LV_PART_MAIN);
++        lv_obj_set_style_text_color(keysLine, lv_color_white(), LV_PART_MAIN);
++        lv_obj_set_style_text_align(keysLine, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
++        lv_label_set_text(keysLine, _("W/S: red green blue  A/D: -/+ 16, Shift: 1\nEnter: use it  Del: cancel"));
++    }
++    lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN); // the map menu would cover the map
++    lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++    if (mapKeyRow)
++        lv_obj_add_flag(mapKeyRow, LV_OBJ_FLAG_HIDDEN);
++    updateHaloEditor();
++    lv_obj_remove_flag(mapHaloEditor, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(mapHaloEditor);
++}
++
++bool TFTView_320x240::haloEditorKey(uint32_t key)
++{
++    int step = 0;
++    switch (key) {
++    case 'w':
++    case 'W':
++    case 'k':
++    case 'K':
++    case LV_KEY_UP:
++    case LV_KEY_PREV:
++        haloChannel = (haloChannel + 2) % 3;
++        break;
++    case 's':
++    case 'S':
++    case 'j':
++    case 'J':
++    case LV_KEY_DOWN:
++    case LV_KEY_NEXT:
++        haloChannel = (haloChannel + 1) % 3;
++        break;
++    case 'a':
++    case 'h':
++        step = -16;
++        break;
++    case 'A':
++    case 'H':
++    case LV_KEY_LEFT:
++        step = -1;
++        break;
++    case 'd':
++    case 'l':
++        step = 16;
++        break;
++    case 'D':
++    case 'L':
++    case LV_KEY_RIGHT:
++        step = 1;
++        break;
++    case 't':
++    case 'T':
++    case ' ':
++    case LV_KEY_ENTER:
++    case '\r': {
++        MapTile::ColorKeys keys = MapTile::overlayKeys;
++        keys.haloColor = MapTile::ColorKeys::HALO_PICKED;
++        keys.haloR = haloEdit[0];
++        keys.haloG = haloEdit[1];
++        keys.haloB = haloEdit[2];
++        if (!keys.halo)
++            keys.halo = 1;
++        closeHaloEditor();
++        setTransparent(map, keys, haloColorNote(keys));
++        return true;
++    }
++    case 'u':
++    case 'U':
++    case LV_KEY_ESC:
++    case LV_KEY_BACKSPACE:
++    case LV_KEY_DEL:
++        closeHaloEditor();
++        return true;
++    default:
++        return true;
++    }
++    haloEdit[haloChannel] = LV_CLAMP(0, haloEdit[haloChannel] + step, 255);
++    updateHaloEditor();
++    return true;
++}
++
++void TFTView_320x240::closeHaloEditor(void)
++{
++    if (mapHaloEditor)
++        lv_obj_add_flag(mapHaloEditor, LV_OBJ_FLAG_HIDDEN);
++}
++
+ // T's colour picker: a pipette whose tip (the bottom left pixel, PICKER_HOT_X/Y with the halo) is the picked
+ // pixel; '#' is black, '.' the white glass; drawn with a white halo so it shows on dark maps too
+ static const char *const pickerArt[] = {
+@@ -21392,7 +21554,7 @@
+ 
+     // the keys, at the bottom of the map until the picker is closed
+     lv_label_set_text(mapOpacityLabel, _("Move: WASD or HJKL, with Shift 1 pixel\nT or Enter: transparent on/off  C: clear "
+-                                         "all\nI: the halo in this colour  Del: cancel"));
++                                         "all  Del: cancel"));
+     lv_obj_set_style_text_font(mapOpacityLabel, &ui_font_montserrat_12, LV_PART_MAIN);
+     lv_obj_set_style_border_width(mapOpacityLabel, 0, LV_PART_MAIN);
+     lv_obj_align(mapOpacityLabel, LV_ALIGN_BOTTOM_MID, 0, -2);
+@@ -21404,8 +21566,8 @@
+ 
+ /**
+  * @brief the colour picker's keys: W A S D and H J K L move it 6 pixels (with Shift 1, the arrows 1 too),
+- *        T or Enter picks, C clears the transparent colours, I makes it the halo's colour, Del or Esc cancels;
+- *        other keys do nothing while it's shown
++ *        T or Enter picks, C clears the transparent colours, Del or Esc cancels; other keys do nothing while it's
++ *        shown
+  */
+ bool TFTView_320x240::colorPickKey(uint32_t key)
+ {
+@@ -21457,29 +21619,6 @@
+         endColorPick(false);
+         setTransparent(map, MapTile::ColorKeys(), _("Transparent colours cleared"));
+         break;
+-    case 'i':
+-    case 'I': {
+-        // the halo in the colour under the tip
+-        uint8_t r, g, b;
+-        const bool found = map && map->overlayColorAt(pickX, pickY, r, g, b);
+-        endColorPick(false);
+-        if (!found) {
+-            lv_label_set_text(mapOpacityLabel, _("No foreground map here"));
+-            flashMapNote(nullptr);
+-            break;
+-        }
+-        MapTile::ColorKeys keys = MapTile::overlayKeys;
+-        keys.haloColor = MapTile::ColorKeys::HALO_PICKED;
+-        keys.haloR = r;
+-        keys.haloG = g;
+-        keys.haloB = b;
+-        if (!keys.halo)
+-            keys.halo = 1;
+-        char text[48];
+-        snprintf(text, sizeof(text), _("Halo: #%02X%02X%02X"), r, g, b);
+-        setTransparent(map, keys, text);
+-        break;
+-    }
+     case LV_KEY_ESC:
+     case LV_KEY_BACKSPACE:
+     case LV_KEY_DEL:
