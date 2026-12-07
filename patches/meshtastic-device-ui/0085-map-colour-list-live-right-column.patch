@@ -1,0 +1,130 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -20890,8 +20890,9 @@
+ }
+ 
+ // P's list: left the foreground map's eight most common colours on the screen, counted when it opens, right the
+-// colours that were transparent then (they stay while it's open, to switch back on); a grid of swatches with a
+-// heading over each column and the keys under them
++// transparent colours, kept up to date (one switched off stays while it's open, to switch back on), those matching
++// a colour on the left first in the left's order; a grid of swatches with a heading over each column and the keys
++// under them
+ static constexpr int PALETTE_SIZE = 8; // rows
+ static lv_obj_t *mapPalette = nullptr;
+ static lv_obj_t *paletteCells[2][PALETTE_SIZE];
+@@ -20900,8 +20901,10 @@
+ static uint16_t screenColors[PALETTE_SIZE]; // RGB565, the most common first
+ static uint8_t screenPercent[PALETTE_SIZE];
+ static int screenCount = 0;
+-static MapTile::ColorKey shownKeys[MapTile::ColorKeys::MAX]; // the transparent colours when the list opened
++static MapTile::ColorKey shownKeys[PALETTE_SIZE]; // the right column: transparent, or switched off since it opened
+ static int shownCount = 0;
++static int shownOrder[PALETTE_SIZE]; // the right column's rows: indexes in shownKeys
++static int shownMatch[PALETTE_SIZE]; // per row: the colour on the left it covers (index), -1 if none
+ static int paletteColumn = 0, paletteRow = 0; // the selected cell
+ 
+ static void rgb565To888(uint16_t px, uint8_t &r, uint8_t &g, uint8_t &b)
+@@ -20926,9 +20929,58 @@
+     return column == 0 ? screenCount : shownCount;
+ }
+ 
++// a colour switched on joins the right column; when it's full, the first one switched off makes room
++static void rememberShown(const MapTile::ColorKey &key)
++{
++    for (int i = 0; i < shownCount; i++)
++        if (shownKeys[i].r == key.r && shownKeys[i].g == key.g && shownKeys[i].b == key.b) {
++            shownKeys[i].tolerance = key.tolerance;
++            return;
++        }
++    if (shownCount == PALETTE_SIZE) {
++        int off = 0;
++        while (off < shownCount && currentKey(shownKeys[off]) >= 0)
++            off++;
++        if (off == shownCount) // can't be: at most eight are transparent, and key wasn't one of them
++            return;
++        for (int i = off; i < shownCount - 1; i++)
++            shownKeys[i] = shownKeys[i + 1];
++        shownCount--;
++    }
++    shownKeys[shownCount++] = key;
++}
++
++// the right column's order: those covering a colour on the left first, in the left's order, then the others
++static void orderShown(void)
++{
++    int rank[PALETTE_SIZE];
++    for (int e = 0; e < shownCount; e++) {
++        rank[e] = PALETTE_SIZE + e;
++        for (int i = 0; i < screenCount; i++) {
++            uint8_t r, g, b;
++            rgb565To888(screenColors[i], r, g, b);
++            if (shownKeys[e].distance(r, g, b) <= shownKeys[e].tolerance) {
++                rank[e] = i;
++                break;
++            }
++        }
++    }
++    for (int row = 0; row < shownCount; row++) {
++        int pos = row;
++        while (pos > 0 && rank[shownOrder[pos - 1]] > rank[row]) {
++            shownOrder[pos] = shownOrder[pos - 1];
++            pos--;
++        }
++        shownOrder[pos] = row;
++    }
++    for (int row = 0; row < shownCount; row++)
++        shownMatch[row] = rank[shownOrder[row]] < PALETTE_SIZE ? rank[shownOrder[row]] : -1;
++}
++
+ // the list's cells: [x] for a transparent colour, the selected cell framed; note: the keys line's text
+ static void updateColorPalette(const char *note)
+ {
++    orderShown();
+     for (int column = 0; column < 2; column++) {
+         for (int i = 0; i < PALETTE_SIZE; i++) {
+             lv_obj_t *cell = paletteCells[column][i];
+@@ -20942,11 +20994,16 @@
+                 lv_label_set_text_fmt(cell, "%s %d  #%02X%02X%02X %d%%", on ? "[x]" : "[  ]", i + 1, r, g, b,
+                                       (int)screenPercent[i]);
+             } else {
+-                const MapTile::ColorKey &key = shownKeys[i];
++                // with the number of the colour on the left it covers
++                const MapTile::ColorKey &key = shownKeys[shownOrder[i]];
+                 r = key.r;
+                 g = key.g;
+                 b = key.b;
+-                lv_label_set_text_fmt(cell, "%s  #%02X%02X%02X", currentKey(key) >= 0 ? "[x]" : "[  ]", r, g, b);
++                const char *on = currentKey(key) >= 0 ? "[x]" : "[  ]";
++                if (shownMatch[i] >= 0)
++                    lv_label_set_text_fmt(cell, "%s %d  #%02X%02X%02X", on, shownMatch[i] + 1, r, g, b);
++                else
++                    lv_label_set_text_fmt(cell, "%s -  #%02X%02X%02X", on, r, g, b);
+             }
+             setSwatch(cell, r, g, b);
+             const bool selected = column == paletteColumn && i == paletteRow;
+@@ -21134,7 +21191,7 @@
+ /**
+  * @brief switches the list's colour transparent or opaque again: left a colour on the screen (with its shades
+  *        within 8, as a schematic map draws an area in slightly different shades at other zoom levels), right a
+- *        colour that was transparent when the list opened (with its own range); at most eight
++ *        transparent colour or one switched off since the list opened (with its own range); at most eight
+  */
+ void TFTView_320x240::togglePaletteColor(int column, int row)
+ {
+@@ -21146,7 +21203,7 @@
+         key.tolerance = 8;
+         found = keys.find(key.r, key.g, key.b);
+     } else {
+-        key = shownKeys[row];
++        key = shownKeys[shownOrder[row]];
+         found = currentKey(key);
+     }
+     if (found >= 0) {
+@@ -21160,6 +21217,7 @@
+         return;
+     } else {
+         keys.key[keys.count++] = key;
++        rememberShown(key);
+     }
+     map->setOverlayColorKeys(keys);
+     storeTransparent(keys);
