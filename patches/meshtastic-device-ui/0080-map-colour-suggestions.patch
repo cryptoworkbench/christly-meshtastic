@@ -1,0 +1,555 @@
+--- a/include/graphics/map/MapPanel.h
++++ b/include/graphics/map/MapPanel.h
+@@ -65,6 +65,8 @@
+     // the colours drawn transparent in the second map (redraws it), and the second map's colour at px/py
+     void setOverlayColorKeys(const MapTile::ColorKeys &keys);
+     bool overlayColorAt(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const;
++    // the second map's most common colours (RGB565) in its tiles, most common first; total: the pixels counted
++    int overlayTopColors(uint16_t *colors, uint32_t *counts, int max, uint32_t &total) const;
+     void forceRedraw(bool onlyObjects = false);
+     bool redrawComplete(void) { return redrawCompleted; }
+     // for debugging
+--- a/include/graphics/map/MapTile.h
++++ b/include/graphics/map/MapTile.h
+@@ -29,7 +29,8 @@
+     void setOverlayOpa(lv_opa_t opa);
+ 
+     // colours of the second map that are drawn transparent (e.g. water, forest): pixels within tolerance of one
+-    // (largest difference of the 8-bit R, G and B) get no alpha, and the next FEATHER levels fade in, for smooth edges
++    // (largest difference of the 8-bit R, G and B) get no alpha, and the next tolerance / 2 levels fade in, for smooth
++    // edges; tolerance 0 is that colour only, for maps of flat colours, which keeps the halos around their text
+     struct ColorKey {
+         uint8_t r = 0, g = 0, b = 0;
+         uint8_t tolerance = 24;
+@@ -39,10 +40,13 @@
+         }
+     };
+     struct ColorKeys {
+-        static constexpr int MAX = 3;
+-        static constexpr int FEATHER = 16;
++        static constexpr int MAX = 4;
++        static constexpr int MAX_HALO = 2;
+         ColorKey key[MAX];
+         uint8_t count = 0; // the newest last
++        // pixels this close (0-2) to a pixel that stays stay too: a rim around text and lines (the text of
++        // schematic maps has a halo in the land colour, so making land transparent would take it away)
++        uint8_t halo = 1;
+         // the colour whose range holds r/g/b, -1 if none
+         int find(uint8_t r, uint8_t g, uint8_t b) const
+         {
+@@ -53,7 +57,9 @@
+         }
+     };
+     static ColorKeys overlayKeys;
+-    // the second map's colour at px/py in the parent panel, false if no second-map tile is there
++    // the second map's decoded tile image (nullptr if none), and its colour at px/py in the parent panel (false if
++    // no second-map tile is there)
++    const lv_image_dsc_t *overlayImage(void) const;
+     bool overlayColor(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const;
+ 
+     bool isPending = false; // enqueued in AsyncTileLoader, result not yet applied
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -690,7 +690,7 @@
+     void setForegroundMap(const char *style, bool store);
+     void setForegroundOpacity(int32_t percent, bool store);
+     // T: a colour picker over the map, moved with the letter keys; the foreground map's colour under its tip is
+-    // added to the (at most three) colours drawn transparent; R and F widen and narrow the newest one's range
++    // added to the (at most four) colours drawn transparent; R and F widen and narrow the newest one's range
+     bool colorPicking(void);
+     void startColorPick(void);
+     bool colorPickKey(uint32_t key);
+@@ -698,6 +698,14 @@
+     void endColorPick(bool pick);
+     void pickTransparentColor(int32_t px, int32_t py);
+     void setTransparentRange(int32_t step);
++    // P: the foreground map's most common colours, each switched transparent and back with Enter
++    bool colorPaletteShown(void);
++    void openColorPalette(void);
++    bool colorPaletteKey(uint32_t key);
++    void togglePaletteColor(int index);
++    void closeColorPalette(void);
++    // O: the halo kept around the foreground's text and lines
++    void cycleTransparentHalo(void);
+     static void ui_event_map_foreground_dropdown(lv_event_t *e);
+     static void ui_event_mapNodeButton(lv_event_t *e);
+     static void ui_event_chatNodeButton(lv_event_t *e);
+--- a/source/graphics/map/MapPanel.cpp
++++ b/source/graphics/map/MapPanel.cpp
+@@ -600,6 +600,77 @@
+     return false;
+ }
+ 
++// the largest difference of the 8-bit R, G and B of two RGB565 colours
++static int distance565(uint16_t a, uint16_t b)
++{
++    const int dr = LV_ABS(((a >> 11) & 0x1F) - ((b >> 11) & 0x1F)) * 255 / 31;
++    const int dg = LV_ABS(((a >> 5) & 0x3F) - ((b >> 5) & 0x3F)) * 255 / 63;
++    const int db = LV_ABS((a & 0x1F) - (b & 0x1F)) * 255 / 31;
++    return LV_MAX(LV_MAX(dr, dg), db);
++}
++
++/**
++ * the second map's most common colours in its tiles, leaving out shades within 6 levels of a more common one;
++ * one pass over the pixels into a small hash table (a tile of a schematic map has a few hundred colours, runs
++ * of one colour count in one step); returns how many colours are in colors and counts
++ */
++int MapPanel::overlayTopColors(uint16_t *colors, uint32_t *counts, int max, uint32_t &total) const
++{
++    constexpr uint32_t SLOTS = 4096;
++    struct Slot {
++        uint32_t count;
++        uint16_t color;
++    };
++    total = 0;
++    Slot *slots = (Slot *)lv_malloc_zeroed(SLOTS * sizeof(Slot));
++    if (!slots)
++        return 0;
++    for (auto &it : tiles) {
++        const lv_image_dsc_t *dsc = it.second->overlayImage();
++        if (!dsc || (dsc->header.cf != LV_COLOR_FORMAT_RGB565 && dsc->header.cf != LV_COLOR_FORMAT_RGB565A8))
++            continue;
++        const uint16_t *px = (const uint16_t *)dsc->data;
++        const uint32_t n = dsc->header.w * dsc->header.h;
++        Slot *slot = nullptr;
++        for (uint32_t i = 0; i < n; i++) {
++            if (!slot || slot->color != px[i]) {
++                slot = nullptr;
++                uint32_t h = (px[i] * 2654435761u) >> 20;
++                for (int probe = 0; probe < 32 && !slot; probe++, h = (h + 1) & (SLOTS - 1)) {
++                    if (!slots[h].count)
++                        slots[h].color = px[i];
++                    if (slots[h].color == px[i])
++                        slot = &slots[h];
++                }
++                if (!slot) // the table is full around here: a rare colour
++                    continue;
++            }
++            slot->count++;
++        }
++        total += n;
++    }
++
++    int found = 0;
++    for (int tries = 0; found < max && tries < max * 4; tries++) {
++        Slot *best = nullptr;
++        for (uint32_t s = 0; s < SLOTS; s++)
++            if (slots[s].count && (!best || slots[s].count > best->count))
++                best = &slots[s];
++        if (!best)
++            break;
++        bool shade = false;
++        for (int j = 0; j < found && !shade; j++)
++            shade = distance565(best->color, colors[j]) <= 6;
++        if (!shade) {
++            colors[found] = best->color;
++            counts[found++] = best->count;
++        }
++        best->count = 0;
++    }
++    lv_free(slots);
++    return found;
++}
++
+ void MapPanel::forceRedraw(bool onlyObjects)
+ {
+     if (onlyObjects) {
+--- a/source/graphics/map/MapTile.cpp
++++ b/source/graphics/map/MapTile.cpp
+@@ -100,6 +100,37 @@
+ }
+ 
+ /**
++ * every pixel of an alpha plane gets the largest alpha of its 3x3 neighbourhood (in the tile): a row pass, then a
++ * column pass with the original rows above and below kept aside
++ */
++static void growAlpha(uint8_t *alpha, uint32_t w, uint32_t h)
++{
++    for (uint32_t y = 0; y < h; y++) {
++        uint8_t *row = alpha + y * w;
++        uint8_t prev = row[0];
++        for (uint32_t x = 0; x < w; x++) {
++            const uint8_t cur = row[x];
++            row[x] = LV_MAX(LV_MAX(prev, cur), x + 1 < w ? row[x + 1] : cur);
++            prev = cur;
++        }
++    }
++    uint8_t *above = (uint8_t *)lv_malloc(w * 2);
++    if (!above)
++        return;
++    uint8_t *cur = above + w;
++    memcpy(above, alpha, w);
++    for (uint32_t y = 0; y < h; y++) {
++        uint8_t *row = alpha + y * w;
++        const uint8_t *below = y + 1 < h ? row + w : row;
++        memcpy(cur, row, w);
++        for (uint32_t x = 0; x < w; x++)
++            row[x] = LV_MAX(LV_MAX(above[x], cur[x]), below[x]);
++        memcpy(above, cur, w);
++    }
++    lv_free(above);
++}
++
++/**
+  * make the colour keys' pixels of a decoded tile image (RGB565 or L8, owned by the tile) transparent:
+  * the image becomes RGB565A8, its colours followed by an alpha plane
+  */
+@@ -127,13 +158,15 @@
+         int a = 255;
+         for (int k = 0; k < overlayKeys.count && a; k++) {
+             const ColorKey &key = overlayKeys.key[k];
+-            const int d = key.distance(r, g, b);
+-            a = LV_MIN(a, d <= key.tolerance                         ? 0
+-                          : d >= key.tolerance + ColorKeys::FEATHER ? 255
+-                                                                     : (d - key.tolerance) * 255 / ColorKeys::FEATHER);
++            const int d = key.distance(r, g, b), feather = key.tolerance / 2;
++            a = LV_MIN(a, d <= key.tolerance             ? 0
++                          : d >= key.tolerance + feather ? 255
++                                                         : (d - key.tolerance) * 255 / feather);
+         }
+         alpha[i] = a;
+     }
++    for (int pass = 0; pass < overlayKeys.halo; pass++)
++        growAlpha(alpha, w, h);
+ 
+     // swap the pixels under the image object, so it reads the new header
+     lv_image_set_src(image, NULL);
+@@ -146,6 +179,17 @@
+     lv_image_set_src(image, dsc);
+ }
+ 
++const lv_image_dsc_t *MapTile::overlayImage(void) const
++{
++    if (!overlay)
++        return nullptr;
++    const lv_image_dsc_t *dsc = (const lv_image_dsc_t *)lv_image_get_src(overlay);
++    if (!dsc || lv_image_src_get_type(dsc) != LV_IMAGE_SRC_VARIABLE || dsc->header.magic != LV_IMAGE_HEADER_MAGIC ||
++        !dsc->data)
++        return nullptr;
++    return dsc;
++}
++
+ bool MapTile::overlayColor(int16_t px, int16_t py, uint8_t &r, uint8_t &g, uint8_t &b) const
+ {
+     if (!overlay)
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -18889,19 +18889,22 @@
+  *        (the map buttons, or nothing after a tap on the map button hid them); they also bring the buttons back;
+  *        M opens the map menu with its list of maps, B shows its brightness and contrast sliders, Q and E fade
+  *        the foreground map out and in, T shows a colour picker to make a foreground colour transparent (R and F
+- *        widen and narrow the range of colours)
++ *        widen and narrow the range of colours), P a list of the foreground's most common colours to choose from,
++ *        O the halo kept around the foreground's text and lines (1 pixel, 2, none)
+  */
+ bool TFTView_320x240::mapKey(lv_indev_t *indev, uint32_t key)
+ {
+-    // T's colour picker takes all keys while it's shown on the map
+-    if (gui && gui->colorPicking()) {
++    // T's colour picker and P's colour list take all keys while they're shown on the map
++    if (gui && (gui->colorPicking() || gui->colorPaletteShown())) {
+         if (gui->activePanel == objects.map_panel && gui->activeSettings == eNone && !screenLocked)
+-            return gui->colorPickKey(key);
++            return gui->colorPicking() ? gui->colorPickKey(key) : gui->colorPaletteKey(key);
+         gui->endColorPick(false);
++        gui->closeColorPalette();
+     }
+     if (!gui || !gui->map || gui->activePanel != objects.map_panel || gui->activeSettings != eNone || screenLocked)
+         return false;
+-    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B Q E T R F do
++    // the keys stay letters in the button menu and the map's URL field, and in the map menu all but M B Q E T R F P O
++    // do
+     lv_group_t *group = lv_indev_get_group(indev);
+     lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
+     if (group == groups.mainButtons || (focused && lv_obj_has_class(focused, &lv_textarea_class)))
+@@ -18945,6 +18948,15 @@
+         gui->startColorPick();
+         return true;
+     }
++    // P lists the foreground map's most common colours, to make them transparent; O sets the halo around what stays
++    if (key == 'p' || key == 'P') {
++        gui->openColorPalette();
++        return true;
++    }
++    if (key == 'o' || key == 'O') {
++        gui->cycleTransparentHalo();
++        return true;
++    }
+     if (key == 'r' || key == 'R' || key == 'f' || key == 'F') {
+         const bool wider = key == 'r' || key == 'R';
+         gui->setTransparentRange(wider ? 8 : -8);
+@@ -20512,8 +20524,8 @@
+ static lv_obj_t *mapOpacityLabel = nullptr;       // the foreground's opacity, shown for a moment after Q or E
+ static lv_timer_t *mapOpacityTimer = nullptr;
+ static const char *foregroundFile = "/prefs/mapfore.dat"; // foreground opacity (one byte, percent), then its map
+-// foreground's transparent colours: 0x80 + their number, then R, G, B and range of each (the newest last);
+-// the first version held one colour: on, R, G, B, range
++// foreground's transparent colours: 0x80 + (halo + 1) * 16 + their number, then R, G, B and range of each (the
++// newest last); the first version held one colour: on, R, G, B, range
+ static const char *transparentFile = "/prefs/mapkey.dat";
+ static lv_obj_t *mapKeyRow = nullptr; // the transparent colours' swatches, under the map note
+ 
+@@ -20525,7 +20537,7 @@
+         ILOG_ERROR("cannot write %s", transparentFile);
+         return;
+     }
+-    uint8_t data[1 + 4 * MapTile::ColorKeys::MAX] = {(uint8_t)(0x80 | keys.count)};
++    uint8_t data[1 + 4 * MapTile::ColorKeys::MAX] = {(uint8_t)(0x80 | (keys.halo + 1) << 4 | keys.count)};
+     for (int i = 0; i < keys.count; i++) {
+         const MapTile::ColorKey &key = keys.key[i];
+         uint8_t *p = data + 1 + 4 * i;
+@@ -20549,7 +20561,10 @@
+     if (len < 1)
+         return;
+     const bool single = !(data[0] & 0x80); // the first version
+-    const int count = single ? (len == 5 && data[0]) : LV_MIN(data[0] & 0x7F, MapTile::ColorKeys::MAX);
++    const int count = single ? (len == 5 && data[0]) : LV_MIN(data[0] & 0x0F, MapTile::ColorKeys::MAX);
++    const int halo = single ? 0 : (data[0] >> 4) & 0x07;
++    if (halo)
++        keys.halo = LV_MIN(halo - 1, MapTile::ColorKeys::MAX_HALO);
+     keys.count = 0;
+     for (int i = 0; i < count && 1 + 4 * (i + 1) <= len; i++) {
+         const uint8_t *p = data + 1 + 4 * i;
+@@ -20853,6 +20868,211 @@
+     flashMapNote(&keys);
+ }
+ 
++// P's list of the foreground map's most common colours: a swatch for each, then the keys
++static constexpr int PALETTE_SIZE = 8;
++static lv_obj_t *mapPalette = nullptr;
++static uint16_t paletteColors[PALETTE_SIZE]; // RGB565
++static uint8_t palettePercent[PALETTE_SIZE];
++static int paletteCount = 0;
++static int paletteSelected = 0;
++
++static void rgb565To888(uint16_t px, uint8_t &r, uint8_t &g, uint8_t &b)
++{
++    r = ((px >> 8) & 0xF8) | (px >> 13);
++    g = ((px >> 3) & 0xFC) | ((px >> 9) & 0x03);
++    b = ((px << 3) & 0xF8) | ((px >> 2) & 0x07);
++}
++
++// the list's rows: [x] for a transparent colour, the selected row framed; note: the keys line's text
++static void updateColorPalette(const char *note)
++{
++    for (int i = 0; i < PALETTE_SIZE; i++) {
++        lv_obj_t *row = lv_obj_get_child(mapPalette, i);
++        lv_obj_set_flag(row, LV_OBJ_FLAG_HIDDEN, i >= paletteCount);
++        if (i >= paletteCount)
++            continue;
++        uint8_t r, g, b;
++        rgb565To888(paletteColors[i], r, g, b);
++        const bool transparent = MapTile::overlayKeys.find(r, g, b) >= 0;
++        lv_label_set_text_fmt(row, "%s %d   #%02X%02X%02X   %d%%", transparent ? "[x]" : "[  ]", i + 1, r, g, b,
++                              (int)palettePercent[i]);
++        setSwatch(row, r, g, b);
++        lv_obj_set_style_outline_width(row, i == paletteSelected ? 2 : 1, LV_PART_MAIN);
++        lv_obj_set_style_border_width(row, i == paletteSelected ? 2 : 1, LV_PART_MAIN);
++    }
++    lv_label_set_text(lv_obj_get_child(mapPalette, PALETTE_SIZE),
++                      note ? note : _("W/S choose  Enter: transparent  Del: close"));
++}
++
++bool TFTView_320x240::colorPaletteShown(void)
++{
++    return mapPalette && !lv_obj_has_flag(mapPalette, LV_OBJ_FLAG_HIDDEN);
++}
++
++/**
++ * @brief P: lists the most common colours of the foreground map's tiles on the screen (schematic maps: land,
++ *        water, forest, ...); W S (or the arrows) choose one, Enter, T or its number makes it transparent or opaque
++ *        again, O sets the halo, Del, Esc or P closes the list
++ */
++void TFTView_320x240::openColorPalette(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    uint32_t counts[PALETTE_SIZE], total = 0;
++    paletteCount = map->overlayTopColors(paletteColors, counts, PALETTE_SIZE, total);
++    if (!paletteCount || !total) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map here"));
++        flashMapNote(nullptr);
++        return;
++    }
++    for (int i = 0; i < paletteCount; i++)
++        palettePercent[i] = (uint64_t)counts[i] * 100 / total;
++    if (!mapPalette) {
++        mapPalette = lv_obj_create(objects.map_panel);
++        lv_obj_remove_style_all(mapPalette);
++        lv_obj_set_size(mapPalette, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
++        lv_obj_set_flex_flow(mapPalette, LV_FLEX_FLOW_COLUMN);
++        lv_obj_set_style_bg_color(mapPalette, lv_color_black(), LV_PART_MAIN);
++        lv_obj_set_style_bg_opa(mapPalette, 200, LV_PART_MAIN);
++        lv_obj_set_style_radius(mapPalette, 4, LV_PART_MAIN);
++        lv_obj_set_style_pad_all(mapPalette, 3, LV_PART_MAIN); // eight rows and the keys fit in the map's height
++        lv_obj_set_style_pad_row(mapPalette, 2, LV_PART_MAIN);
++        lv_obj_add_flag(mapPalette, lv_obj_flag_t(LV_OBJ_FLAG_IGNORE_LAYOUT | LV_OBJ_FLAG_FLOATING));
++        lv_obj_remove_flag(mapPalette, lv_obj_flag_t(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++        lv_obj_align(mapPalette, LV_ALIGN_CENTER, 0, 0);
++        for (int i = 0; i < PALETTE_SIZE; i++) {
++            lv_obj_t *row = colourSwatch(mapPalette);
++            lv_obj_set_width(row, 196);
++            lv_obj_set_style_text_align(row, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
++            lv_obj_set_style_pad_ver(row, 1, LV_PART_MAIN);
++        }
++        lv_obj_t *keys = lv_label_create(mapPalette);
++        lv_obj_set_style_text_font(keys, &ui_font_montserrat_12, LV_PART_MAIN);
++        lv_obj_set_style_text_color(keys, lv_color_white(), LV_PART_MAIN);
++    }
++    lv_obj_add_flag(objects.map_osd_panel, LV_OBJ_FLAG_HIDDEN); // the map menu would cover the map
++    lv_obj_add_flag(mapOpacityLabel, LV_OBJ_FLAG_HIDDEN);
++    if (mapKeyRow)
++        lv_obj_add_flag(mapKeyRow, LV_OBJ_FLAG_HIDDEN);
++    paletteSelected = 0;
++    updateColorPalette(nullptr);
++    lv_obj_remove_flag(mapPalette, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(mapPalette);
++}
++
++bool TFTView_320x240::colorPaletteKey(uint32_t key)
++{
++    switch (key) {
++    case 'w':
++    case 'W':
++    case 'k':
++    case 'K':
++    case LV_KEY_UP:
++    case LV_KEY_PREV:
++        paletteSelected = (paletteSelected + paletteCount - 1) % paletteCount;
++        updateColorPalette(nullptr);
++        break;
++    case 's':
++    case 'S':
++    case 'j':
++    case 'J':
++    case LV_KEY_DOWN:
++    case LV_KEY_NEXT:
++        paletteSelected = (paletteSelected + 1) % paletteCount;
++        updateColorPalette(nullptr);
++        break;
++    case 't':
++    case 'T':
++    case ' ':
++    case LV_KEY_ENTER:
++    case '\r':
++        togglePaletteColor(paletteSelected);
++        break;
++    case 'o':
++    case 'O':
++        cycleTransparentHalo();
++        break;
++    case 'p':
++    case 'P':
++    case LV_KEY_ESC:
++    case LV_KEY_BACKSPACE:
++    case LV_KEY_DEL:
++        closeColorPalette();
++        break;
++    default:
++        if (key >= '1' && key < '1' + (uint32_t)paletteCount) {
++            paletteSelected = key - '1';
++            togglePaletteColor(paletteSelected);
++        }
++        break;
++    }
++    return true;
++}
++
++/**
++ * @brief makes the list's colour index transparent (that colour only, at most four), or opaque again
++ */
++void TFTView_320x240::togglePaletteColor(int index)
++{
++    MapTile::ColorKeys keys = MapTile::overlayKeys;
++    uint8_t r, g, b;
++    rgb565To888(paletteColors[index], r, g, b);
++    const int found = keys.find(r, g, b);
++    if (found >= 0) {
++        for (int i = found; i < keys.count - 1; i++)
++            keys.key[i] = keys.key[i + 1];
++        keys.count--;
++    } else if (keys.count >= MapTile::ColorKeys::MAX) {
++        updateColorPalette(_("4 transparent already: remove one"));
++        return;
++    } else {
++        keys.key[keys.count++] = {r, g, b, 0};
++    }
++    map->setOverlayColorKeys(keys);
++    storeTransparent(keys);
++    updateColorPalette(nullptr);
++    lv_obj_move_foreground(mapPalette);
++}
++
++// the halo's note: what O changes it to
++static const char *haloNote(int halo)
++{
++    return halo == 0 ? _("No halo around text and lines (O)")
++           : halo == 1 ? _("Halo around text and lines: 1 pixel (O)")
++                       : _("Halo around text and lines: 2 pixels (O)");
++}
++
++/**
++ * @brief O: the halo kept around the foreground's text and lines goes 1 pixel, 2 pixels, none
++ */
++void TFTView_320x240::cycleTransparentHalo(void)
++{
++    if (foregroundStyle.empty() || !map) {
++        lv_label_set_text(mapOpacityLabel, _("No foreground map"));
++        flashMapNote(nullptr);
++        return;
++    }
++    MapTile::ColorKeys keys = MapTile::overlayKeys;
++    keys.halo = (keys.halo + 1) % (MapTile::ColorKeys::MAX_HALO + 1);
++    if (colorPaletteShown()) {
++        map->setOverlayColorKeys(keys);
++        storeTransparent(keys);
++        updateColorPalette(haloNote(keys.halo));
++        lv_obj_move_foreground(mapPalette);
++    } else {
++        setTransparent(map, keys, haloNote(keys.halo));
++    }
++}
++
++void TFTView_320x240::closeColorPalette(void)
++{
++    if (mapPalette)
++        lv_obj_add_flag(mapPalette, LV_OBJ_FLAG_HIDDEN);
++}
++
+ // T's colour picker: a pipette whose tip (the bottom left pixel, PICKER_HOT_X/Y with the halo) is the picked
+ // pixel; '#' is black, '.' the white glass; drawn with a white halo so it shows on dark maps too
+ static const char *const pickerArt[] = {
+@@ -21027,7 +21247,7 @@
+     if (map && map->overlayColorAt(pickX, pickY, r, g, b)) {
+         const MapTile::ColorKeys &keys = MapTile::overlayKeys;
+         const char *action = keys.find(r, g, b) >= 0                ? _("\nT: remove")
+-                             : keys.count >= MapTile::ColorKeys::MAX ? _("\nmax 3")
++                             : keys.count >= MapTile::ColorKeys::MAX ? _("\nmax 4")
+                                                                       : "";
+         lv_label_set_text_fmt(mapPickerSwatch, "#%02X%02X%02X%s", r, g, b, action);
+         setSwatch(mapPickerSwatch, r, g, b);
+@@ -21068,7 +21288,7 @@
+ }
+ 
+ /**
+- * @brief adds the foreground map's colour at px/py in the map to the transparent ones (at most three); when it's
++ * @brief adds the foreground map's colour at px/py in the map to the transparent ones (at most four); when it's
+  *        already transparent, that transparent colour is removed
+  */
+ void TFTView_320x240::pickTransparentColor(int32_t px, int32_t py)
+@@ -21092,10 +21312,10 @@
+         keys.count--;
+         setTransparent(map, keys, keys.count ? _("Transparent colour removed") : _("No transparent colours"));
+     } else if (keys.count >= MapTile::ColorKeys::MAX) {
+-        lv_label_set_text(mapOpacityLabel, _("3 transparent colours already:\npick one of them to remove it"));
++        lv_label_set_text(mapOpacityLabel, _("4 transparent colours already:\npick one of them to remove it"));
+         flashMapNote(&keys);
+     } else {
+-        keys.key[keys.count++] = {r, g, b, 24};
++        keys.key[keys.count++] = {r, g, b, 0}; // that colour only (R widens it)
+         char text[48];
+         snprintf(text, sizeof(text), _("Transparent colour %d of %d"), keys.count, MapTile::ColorKeys::MAX);
+         setTransparent(map, keys, text);
