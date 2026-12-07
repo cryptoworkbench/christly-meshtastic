@@ -1,0 +1,32 @@
+--- a/source/input/I2CKeyboardInputDriver.cpp
++++ b/source/input/I2CKeyboardInputDriver.cpp
+@@ -88,8 +88,29 @@
+     LV_KEY_END       = 3,   // 0x03, ETX
+ *******************************************************************/
+ 
++/**
++ * @brief the keyboard light is on while the focus is in a text field and off everywhere else, so also
++ *        while the screen is off or locked (the blank screen has no text field); Alt+B still toggles it
++ *        until the focus moves to or from a text field again
++ */
++static void updateTDeckKeyboardLight(uint8_t address, lv_indev_t *indev)
++{
++    static int lit = -1; // not known at boot
++    lv_group_t *group = lv_indev_get_group(indev);
++    lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
++    const int want = focused && lv_obj_has_class(focused, &lv_textarea_class) && lv_obj_is_visible(focused);
++    if (want == lit)
++        return;
++    lit = want;
++    Wire.beginTransmission(address);
++    Wire.write(0x01);           // set the brightness (keyboard firmware: LILYGO_KB_BRIGHTNESS_CMD)
++    Wire.write(want ? 127 : 0); // 127: the keyboard's own Alt+B brightness
++    Wire.endTransmission();
++}
++
+ void TDeckKeyboardInputDriver::readKeyboard(uint8_t address, lv_indev_t *indev, lv_indev_data_t *data)
+ {
++    updateTDeckKeyboardLight(address, indev);
+     uint32_t keyValue = 0;
+     uint8_t bytes = Wire.requestFrom(address, (uint8_t)1);
+     if (Wire.available() > 0 && bytes > 0) {
