@@ -1,0 +1,628 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -27294,6 +27294,617 @@
+ 
+ #undef pn
+ 
++// "Blocks": pieces of four squares fall into a well ten wide and twenty deep; move and turn them so that
++// they fill whole rows, which then disappear. Each ten rows go a level up, and the pieces fall faster.
++// The game is kept while the app is closed, and the best score is saved
++
++static const char *bkFile = "/prefs/uiblocks.dat";
++constexpr int bkCols = 10, bkRows = 20;
++constexpr uint32_t bkLockMs = 450; // a piece that lands can still be moved this long
++constexpr int bkMaxResets = 15;     // how often moving it on the ground starts that time again
++
++// the seven pieces in their box (n x n), as x, y of their squares, y downwards
++static const struct {
++    uint8_t n;
++    int8_t x[4], y[4];
++} bkPieces[7] = {
++    {4, {0, 1, 2, 3}, {1, 1, 1, 1}}, // the bar
++    {2, {0, 1, 0, 1}, {0, 0, 1, 1}}, // the square
++    {3, {1, 0, 1, 2}, {0, 1, 1, 1}}, // the T
++    {3, {1, 2, 0, 1}, {0, 0, 1, 1}}, // the S
++    {3, {0, 1, 1, 2}, {0, 0, 1, 1}}, // the Z
++    {3, {0, 0, 1, 2}, {0, 1, 1, 1}}, // the J
++    {3, {2, 0, 1, 2}, {0, 1, 1, 1}}, // the L
++};
++static const uint32_t bkColors[7] = {0xff5ab8c8, 0xffd9b648, 0xffa778d8, 0xff74c26a,
++                                     0xffd8695e, 0xff5b84d6, 0xffe39350};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct BlocksState {
++    uint8_t well[bkRows][bkCols]; // 0 empty, else the piece + 1
++    int8_t piece, rot, px, py;    // the falling piece: which, turned how often, its box's top left
++    int8_t next;
++    uint8_t bag[7], bagLeft;      // the pieces still to come in this round of seven
++    uint8_t phase;                // 0 ready, 1 playing, 2 paused, 3 over
++    uint32_t score, lines, best;
++    uint32_t lastFall;            // lv_tick of the last step down
++    uint32_t groundSince;         // lv_tick when the piece came to lie on something, 0 while it falls
++    int resets;
++    uint32_t overAt;              // lv_tick when the game ended
++    lv_timer_t *timer;            // paused while the game is closed
++    lv_obj_t *panel, *board, *preview, *status, *close, *startButton, *newButton;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t cell;
++};
++static lv_obj_t *bkTile; // the app tile
++static BlocksState *bkStatePtr;
++#define bk (psramState(bkStatePtr))
++
++static void bkCellOf(int piece, int rot, int i, int &x, int &y)
++{
++    int n = bkPieces[piece].n;
++    x = bkPieces[piece].x[i];
++    y = bkPieces[piece].y[i];
++    for (int r = 0; r < (rot & 3); r++) { // a quarter turn clockwise in the box
++        int t = x;
++        x = n - 1 - y;
++        y = t;
++    }
++}
++
++// whether the piece fits there: inside the well (above it is allowed) and on empty squares
++static bool bkFits(int piece, int rot, int px, int py)
++{
++    for (int i = 0; i < 4; i++) {
++        int x, y;
++        bkCellOf(piece, rot, i, x, y);
++        x += px;
++        y += py;
++        if (x < 0 || x >= bkCols || y >= bkRows)
++            return false;
++        if (y >= 0 && bk.well[y][x])
++            return false;
++    }
++    return true;
++}
++
++static void loadBk(void)
++{
++    File file = fileSystem.open(bkFile, "r");
++    if (file) {
++        String head = file.readStringUntil('\n');
++        file.close();
++        unsigned best;
++        if (sscanf(head.c_str(), "%u", &best) == 1)
++            bk.best = best;
++    }
++}
++
++static void saveBk(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(bkFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", bkFile);
++        return;
++    }
++    char buf[16];
++    size_t len = lv_snprintf(buf, sizeof(buf), "%u\n", (unsigned)bk.best);
++    file.write((const uint8_t *)buf, len);
++    file.close();
++}
++
++// the next piece from the round of seven: each piece once in a round, in a random order
++static int bkDraw(void)
++{
++    if (!bk.bagLeft) {
++        for (int i = 0; i < 7; i++)
++            bk.bag[i] = i;
++        bk.bagLeft = 7;
++    }
++    int i = lv_rand(0, bk.bagLeft - 1);
++    int piece = bk.bag[i];
++    bk.bag[i] = bk.bag[--bk.bagLeft];
++    return piece;
++}
++
++static int bkLevel(void)
++{
++    return bk.lines / 10;
++}
++
++// ms per row down: 800 at level 0, a sixth faster each level, never under 50
++static uint32_t bkFallMs(void)
++{
++    float ms = 800;
++    for (int l = 0; l < bkLevel() && ms > 50; l++)
++        ms *= 0.83f;
++    return std::max((uint32_t)50, (uint32_t)ms);
++}
++
++static void bkShowStatus(void)
++{
++    if (!bk.panel)
++        return;
++    static const char *phaseNames[] = {"Ready", "", "Paused", "Game over"};
++    char buf[96];
++    lv_snprintf(buf, sizeof(buf), _("Score %u\nLines %u\nLevel %d\nBest %u\n%s"), (unsigned)bk.score, (unsigned)bk.lines,
++                bkLevel(), (unsigned)bk.best, _(phaseNames[bk.phase]));
++    lv_label_set_text(bk.status, buf);
++    lv_label_set_text(lv_obj_get_child(bk.startButton, 0), bk.phase == 1 ? _("Pause") : bk.phase == 3 ? _("Again") : _("Start"));
++    lv_obj_invalidate(bk.board);
++    lv_obj_invalidate(bk.preview);
++}
++
++// the next piece comes in at the top; when it doesn't fit there the game is over
++static void bkSpawn(void)
++{
++    bk.piece = bk.next;
++    bk.next = bkDraw();
++    bk.rot = 0;
++    bk.px = (bkCols - bkPieces[bk.piece].n) / 2;
++    bk.py = bk.piece == 0 ? -1 : 0;
++    bk.groundSince = 0;
++    bk.resets = 0;
++    bk.lastFall = lv_tick_get();
++    if (!bkFits(bk.piece, bk.rot, bk.px, bk.py)) {
++        bk.phase = 3;
++        bk.overAt = lv_tick_get();
++        if (bk.score > bk.best) {
++            bk.best = bk.score;
++            saveBk();
++        }
++    }
++}
++
++static void resetBk(void)
++{
++    if (bk.score > bk.best) {
++        bk.best = bk.score;
++        saveBk();
++    }
++    memset(bk.well, 0, sizeof(bk.well));
++    bk.score = bk.lines = 0;
++    bk.bagLeft = 0;
++    bk.next = bkDraw();
++    bkSpawn();
++    bk.phase = 0;
++}
++
++// the piece stays where it is; full rows go, and the rows above come down
++static void bkLock(void)
++{
++    for (int i = 0; i < 4; i++) {
++        int x, y;
++        bkCellOf(bk.piece, bk.rot, i, x, y);
++        x += bk.px;
++        y += bk.py;
++        if (y >= 0)
++            bk.well[y][x] = bk.piece + 1;
++    }
++    int cleared = 0;
++    for (int y = bkRows - 1; y >= 0;) {
++        bool full = true;
++        for (int x = 0; x < bkCols && full; x++)
++            full = bk.well[y][x];
++        if (!full) {
++            y--;
++            continue;
++        }
++        memmove(bk.well[1], bk.well[0], y * bkCols);
++        memset(bk.well[0], 0, bkCols);
++        cleared++;
++    }
++    static const uint16_t points[5] = {0, 100, 300, 500, 800};
++    bk.score += points[cleared] * (bkLevel() + 1);
++    bk.lines += cleared;
++    bkSpawn();
++    bkShowStatus();
++}
++
++static bool bkGrounded(void)
++{
++    return !bkFits(bk.piece, bk.rot, bk.px, bk.py + 1);
++}
++
++// after a move or a turn: on the ground the time to lock starts again, a limited number of times
++static void bkMoved(void)
++{
++    if (bkGrounded()) {
++        if (bk.resets < bkMaxResets) {
++            bk.groundSince = lv_tick_get();
++            bk.resets++;
++        }
++    } else {
++        bk.groundSince = 0;
++    }
++    lv_obj_invalidate(bk.board);
++}
++
++static void bkShift(int dx)
++{
++    if (bk.phase == 1 && bkFits(bk.piece, bk.rot, bk.px + dx, bk.py)) {
++        bk.px += dx;
++        bkMoved();
++    }
++}
++
++// a quarter turn; where it doesn't fit it is tried a square or two to the side, or one up
++static void bkTurn(int dir)
++{
++    if (bk.phase != 1)
++        return;
++    static const int8_t kicks[][2] = {{0, 0}, {-1, 0}, {1, 0}, {-2, 0}, {2, 0}, {0, -1}};
++    int rot = (bk.rot + dir) & 3;
++    for (auto &k : kicks)
++        if (bkFits(bk.piece, rot, bk.px + k[0], bk.py + k[1])) {
++            bk.rot = rot;
++            bk.px += k[0];
++            bk.py += k[1];
++            bkMoved();
++            return;
++        }
++}
++
++// one row down, a point for it
++static void bkSoftDrop(void)
++{
++    if (bk.phase != 1)
++        return;
++    if (bkFits(bk.piece, bk.rot, bk.px, bk.py + 1)) {
++        bk.py++;
++        bk.score++;
++        bk.lastFall = lv_tick_get();
++        bkMoved();
++        bkShowStatus();
++    } else {
++        bkLock();
++    }
++}
++
++// straight down and locked, two points a row
++static void bkHardDrop(void)
++{
++    if (bk.phase != 1)
++        return;
++    while (bkFits(bk.piece, bk.rot, bk.px, bk.py + 1)) {
++        bk.py++;
++        bk.score += 2;
++    }
++    bkLock();
++}
++
++static void bkStartPause(void)
++{
++    // not straight away after the end: Space may still be pressed from dropping
++    if (bk.phase == 3 && lv_tick_elaps(bk.overAt) < 800)
++        return;
++    if (bk.phase == 3)
++        resetBk();
++    bk.phase = bk.phase == 1 ? 2 : 1;
++    bk.lastFall = lv_tick_get();
++    if (bk.groundSince)
++        bk.groundSince = lv_tick_get();
++    bkShowStatus();
++}
++
++static void bkTick(lv_timer_t *timer)
++{
++    if (bk.phase != 1)
++        return;
++    uint32_t now = lv_tick_get();
++    if (bkGrounded()) {
++        if (!bk.groundSince)
++            bk.groundSince = now;
++        else if (now - bk.groundSince >= bkLockMs)
++            bkLock();
++        return;
++    }
++    bk.groundSince = 0;
++    if (now - bk.lastFall >= bkFallMs()) {
++        bk.py++;
++        bk.lastFall = now;
++        lv_obj_invalidate(bk.board);
++    }
++}
++
++static void closeBk(void)
++{
++    if (bk.phase == 1)
++        bk.phase = 2;
++    lv_timer_pause(bk.timer);
++    lv_obj_add_flag(bk.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(bkTile);
++}
++
++static void bkSquare(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const lv_area_t &area, int x, int y, uint32_t color, bool ghost)
++{
++    int32_t c = bk.cell;
++    lv_area_t a = {area.x1 + x * c, area.y1 + y * c, area.x1 + (x + 1) * c - 2, area.y1 + (y + 1) * c - 2};
++    rect->bg_color = lv_color_hex(color);
++    rect->bg_opa = ghost ? LV_OPA_TRANSP : LV_OPA_COVER;
++    rect->border_color = lv_color_hex(color);
++    rect->border_width = ghost ? 1 : 0;
++    lv_draw_rect(layer, rect, &a);
++}
++
++/**
++ * @brief draws the well: the squares lying in it, where the falling piece would land (an outline), and the
++ *        falling piece
++ */
++static void bkDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(bk.board, &area);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff1d2128);
++    rect.border_color = lv_color_hex(0xff4a5260);
++    rect.border_width = 1;
++    lv_area_t frame = {area.x1 - 2, area.y1 - 2, area.x2 + 1, area.y2 + 1};
++    lv_draw_rect(layer, &rect, &frame);
++    rect.radius = 2;
++    for (int y = 0; y < bkRows; y++)
++        for (int x = 0; x < bkCols; x++)
++            if (bk.well[y][x])
++                bkSquare(layer, &rect, area, x, y, bkColors[bk.well[y][x] - 1], false);
++    if (bk.phase == 0 || bk.phase == 3)
++        return;
++    int ghost = bk.py;
++    while (bkFits(bk.piece, bk.rot, bk.px, ghost + 1))
++        ghost++;
++    for (int pass = 0; pass < 2; pass++)
++        for (int i = 0; i < 4; i++) {
++            int x, y;
++            bkCellOf(bk.piece, bk.rot, i, x, y);
++            y += pass ? bk.py : ghost;
++            if (y >= 0)
++                bkSquare(layer, &rect, area, x + bk.px, y, bkColors[bk.piece], !pass);
++        }
++}
++
++// the next piece, in the middle of its box
++static void bkDrawPreview(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(bk.preview, &area);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.radius = 2;
++    int minX = 4, maxX = 0, minY = 4, maxY = 0;
++    for (int i = 0; i < 4; i++) {
++        int x, y;
++        bkCellOf(bk.next, 0, i, x, y);
++        minX = std::min(minX, x), maxX = std::max(maxX, x), minY = std::min(minY, y), maxY = std::max(maxY, y);
++    }
++    int32_t c = bk.cell;
++    lv_area_t box = area;
++    box.x1 += (lv_area_get_width(&area) - (maxX - minX + 1) * c) / 2 - minX * c;
++    box.y1 += (lv_area_get_height(&area) - (maxY - minY + 1) * c) / 2 - minY * c;
++    for (int i = 0; i < 4; i++) {
++        int x, y;
++        bkCellOf(bk.next, 0, i, x, y);
++        bkSquare(layer, &rect, box, x, y, bkColors[bk.next], false);
++    }
++}
++
++/**
++ * @brief keys: A D (H L, the trackball left and right) move, W (K, up) turns clockwise, Q turns the other way,
++ *        S (J, down) one row down, Space or Enter (the trackball press) drops (or starts), P pauses, Esc
++ *        closes; while no game runs the trackball goes to the buttons, on them the arrows go along them, Esc
++ *        goes back
++ */
++static void bkKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the well also when one of the buttons has the focus
++    if (obj != bk.board && k && k < 0x80 && strchr("adwsqp ", (int)k)) {
++        obj = bk.board;
++        lv_group_focus_obj(bk.board);
++    }
++    if (obj == bk.board) {
++        if (bk.phase != 1 && (k == ' ' || k == LV_KEY_ENTER || k == 'p'))
++            bkStartPause();
++        else if (bk.phase != 1 && (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN))
++            lv_group_focus_obj(bk.close); // the trackball goes to the buttons while no game runs
++        else if (k == LV_KEY_LEFT || k == 'a')
++            bkShift(-1);
++        else if (k == LV_KEY_RIGHT || k == 'd')
++            bkShift(1);
++        else if (k == LV_KEY_UP || k == 'w')
++            bkTurn(1);
++        else if (k == 'q')
++            bkTurn(-1);
++        else if (k == LV_KEY_DOWN || k == 's')
++            bkSoftDrop();
++        else if (k == ' ' || k == LV_KEY_ENTER)
++            bkHardDrop();
++        else if (k == 'p')
++            bkStartPause();
++        else if (k == LV_KEY_ESC)
++            closeBk();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(bk.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        auto it = std::find(bk.chain.begin(), bk.chain.end(), obj);
++        if (it != bk.chain.end()) {
++            int32_t i = it - bk.chain.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)bk.chain.size())
++                lv_group_focus_obj(bk.chain[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *bkButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, bkKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++/**
++ * @brief Blocks over the whole home panel: the next piece and the score on the left, the well in the middle,
++ *        the buttons and the keys on the right
++ */
++static void createBlocks(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = bk.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, bh = 28;
++    bk.cell = std::max((int32_t)4, (h - 2 * gap - 4) / bkRows);
++    int32_t bw = bkCols * bk.cell, bhgt = bkRows * bk.cell;
++    int32_t side = (w - bw - 4 - 4 * gap) / 2;
++    int32_t bx = gap + side + gap + 2, by = (h - bhgt) / 2;
++
++    // the well, with room for its frame around it
++    lv_obj_t *board = bk.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, bx, by);
++    lv_obj_set_size(board, bw, bhgt);
++    lv_obj_set_ext_draw_size(board, 2);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(board, bkDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            // a touch: the left or right third moves, the middle turns (upper half) or drops (lower half)
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return; // Enter comes as a key
++            if (bk.phase != 1) {
++                bkStartPause();
++                return;
++            }
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(bk.board, &a);
++            int32_t third = lv_area_get_width(&a) / 3;
++            if (pt.x < a.x1 + third)
++                bkShift(-1);
++            else if (pt.x >= a.x2 - third)
++                bkShift(1);
++            else if (pt.y < a.y1 + lv_area_get_height(&a) / 2)
++                bkTurn(1);
++            else
++                bkHardDrop();
++        },
++        LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(board, bkKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    // left: the next piece and the score
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("Next"));
++    lv_obj_set_style_text_font(title, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(title, gap + 2, gap + 2);
++    lv_obj_t *preview = bk.preview = lv_obj_create(panel);
++    lv_obj_remove_style_all(preview);
++    lv_obj_set_pos(preview, gap, gap + 18);
++    lv_obj_set_size(preview, side, 3 * bk.cell + 6);
++    lv_obj_add_event_cb(preview, bkDrawPreview, LV_EVENT_DRAW_MAIN_END, NULL);
++    bk.status = lv_label_create(panel);
++    lv_obj_set_width(bk.status, side);
++    lv_label_set_long_mode(bk.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(bk.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(bk.status, gap + 2, gap + 18 + 3 * bk.cell + 12);
++
++    // right: close, the keys, start / pause and a new game
++    int32_t rx = bx + bw + 2 + gap;
++    int32_t rw = w - rx - gap;
++    bk.close = bkButton(panel, "X", rx, gap, rw, bh, [](lv_event_t *e) { closeBk(); });
++    lv_obj_t *help = lv_label_create(panel);
++    lv_obj_set_width(help, rw);
++    lv_label_set_long_mode(help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(help, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(help, lv_color_hex(0xff9aa3ad), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(help, _("A D  move\nW Q  turn\nS  down\nSpace  drop\nP  pause"));
++    lv_obj_set_pos(help, rx + 2, gap + bh + 6);
++    bk.startButton = bkButton(panel, "", rx, h - gap - 2 * bh - 6, rw, bh, [](lv_event_t *e) {
++        bkStartPause();
++        lv_group_focus_obj(bk.board);
++    });
++    bk.newButton = bkButton(panel, _("New"), rx, h - gap - bh, rw, bh, [](lv_event_t *e) {
++        resetBk();
++        bkStartPause();
++        lv_group_focus_obj(bk.board);
++    });
++
++    bk.chain = {board, bk.close, bk.startButton, bk.newButton};
++    loadBk();
++    resetBk();
++    bk.timer = lv_timer_create(bkTick, 20, NULL);
++    lv_timer_pause(bk.timer);
++}
++
++static void openBlocks(void)
++{
++    if (!bk.panel)
++        createBlocks();
++    lv_obj_clear_flag(bk.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(bk.panel);
++    lv_timer_resume(bk.timer);
++    bkShowStatus();
++    lv_group_focus_obj(bk.board);
++}
++
++// the icon: four squares stepping down, an S lying on its side, in a 36 x 36 design
++static bool bkIconShape(float x, float y)
++{
++    constexpr float s = 10, left = 3, top = 8;
++    int col = std::floor((x - left) / s), row = std::floor((y - top) / s);
++    if (col < 0 || row < 0 || row > 1 || (row == 0 ? col < 1 || col > 2 : col > 1))
++        return false;
++    float fx = x - left - col * s, fy = y - top - row * s;
++    return fx >= 0.8f && fx < s - 0.8f && fy >= 0.8f && fy < s - 0.8f;
++}
++
++static void createBlocksTile(void)
++{
++    static lv_image_dsc_t icon;
++    bkTile = createAppTile(shapeIcon(icon, bkIconShape), _("Blocks"), [](lv_event_t *e) { openBlocks(); });
++}
++
++#undef bk
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -27333,6 +27944,7 @@
+     createTrexButton();
+     createSolitaireButton();
+     createHalmaButton();
++    createBlocksTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
+     createModExpButton();
+     createModInvButton();
