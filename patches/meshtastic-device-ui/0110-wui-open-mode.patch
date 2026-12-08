@@ -1,0 +1,219 @@
+--- a/include/comms/WuiServer.h
++++ b/include/comms/WuiServer.h
+@@ -19,7 +19,7 @@
+ 
+ // true when WiFi was on before we started it (the firmware's, or the computer in the simulator)
+ bool wifiShared(void);
+-// WiFi as a hotspot (WPA2, psk of 8 characters or more); false when it can't
++// WiFi as a hotspot (WPA2, psk of 8 characters or more; open without a psk); false when it can't
+ bool startHotspot(const char *ssid, const char *psk);
+ // WiFi off again, if it was us who started it
+ void stopWifi(void);
+@@ -28,6 +28,7 @@
+ std::string ip(void);
+ int stations(void);
+ 
++// with code "" everyone gets in, without logging in
+ bool start(IStorage *(*storage)(void), const std::string &code);
+ void stop(void);
+ bool running(void);
+--- a/source/comms/WuiServer.cpp
++++ b/source/comms/WuiServer.cpp
+@@ -390,6 +390,8 @@
+ 
+ bool authorized(const std::string &query, const std::string &auth, const std::string &cookie)
+ {
++    if (code.empty())
++        return true; // no password: everyone may
+     if (param(query, "k") == code)
+         return true;
+     if (cookie.find("wui=" + code) != std::string::npos)
+@@ -722,7 +724,7 @@
+         return false;
+     ownWifi = true;
+     WiFi.setSleep(false);
+-    if (!WiFi.softAP(ssid, psk)) {
++    if (!WiFi.softAP(ssid, psk && *psk ? psk : nullptr)) { // no psk: an open hotspot
+         stopWifi();
+         return false;
+     }
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -25648,18 +25648,21 @@
+ // RAM next to Bluetooth, so Bluetooth goes off first, and closing the WUI restarts the T-Deck to bring it
+ // back; a first page says so before anything happens. The password, made at the first start, is the
+ // hotspot's and the page's; the QR code joins the hotspot, and once someone is on it opens the page logged
+-// in. WiFi the firmware has on already (and the simulator's computer) is used as it is, without all that
++// in. WiFi the firmware has on already (and the simulator's computer) is used as it is, without all that.
++// The first page asks how: secure (the password as above) or without passwords at all (an open hotspot,
++// and the page lets everyone in)
+ bool wuiBluetoothOffDone(void) __attribute__((weak)); // asks for Bluetooth off, true once it is (firmware)
+ void wuiRestart(void) __attribute__((weak));          // restarts the T-Deck (firmware)
+ 
+ enum WuiStage { eWuiAsk, eWuiBluetoothOff, eWuiOn };
+ 
+ static struct {
+-    lv_obj_t *button, *panel, *startBtn, *net, *codeTitle, *code, *help, *url, *act, *keys, *qr;
++    lv_obj_t *button, *panel, *secureBtn, *openBtn, *net, *codeTitle, *code, *help, *url, *act, *keys, *qr;
+     lv_timer_t *timer;
+     std::string password, apSsid, qrText, error;
+     WuiStage stage;
+     bool shared;     // on WiFi that was on already: no hotspot of our own, no restart
++    bool open;       // no passwords: an open hotspot, no login
+     bool restarting; // closed, waiting for the restart
+     uint32_t lastRefresh;
+ } wuiApp;
+@@ -25701,9 +25704,15 @@
+     if (wuiApp.restarting) {
+         net = _("Restarting...");
+     } else if (wuiApp.stage == eWuiAsk) {
+-        net = _("The WUI makes its own WiFi hotspot and shows the SD card in a web browser. Bluetooth goes off "
+-                "for it, and the T-Deck restarts when you close the WUI.");
+-        keys = _("Enter starts, Esc goes back");
++        net = wuiApp.shared ? _("The WUI shows the SD card in a web browser, on the WiFi that is on already.")
++                            : _("The WUI makes its own WiFi hotspot and shows the SD card in a web browser. "
++                                "Bluetooth goes off for it, and the T-Deck restarts when you close the WUI.");
++        net += "\n";
++        net += wuiApp.shared ? _("Secure: the page asks for a password. No passwords: anyone on the network can "
++                                 "use the SD card.")
++                             : _("Secure: WiFi and page need a password. No passwords: anyone nearby can use "
++                                 "the SD card.");
++        keys = _("Enter/S secure, N no passwords, Esc back");
+     } else if (wuiApp.stage == eWuiBluetoothOff) {
+         net = _("Turning Bluetooth off...");
+         keys = _("Esc closes and restarts the T-Deck");
+@@ -25717,7 +25726,8 @@
+             net = ip.empty() ? _("Meshtastic's WiFi, not connected yet") : _("On Meshtastic's WiFi");
+ #endif
+         } else {
+-            lv_snprintf(text, sizeof(text), _("Hotspot %s"), wuiApp.apSsid.c_str());
++            lv_snprintf(text, sizeof(text), wuiApp.open ? _("Open hotspot %s") : _("Hotspot %s"),
++                        wuiApp.apSsid.c_str());
+             net = text;
+         }
+         keys = wuiApp.shared || !wuiRestart ? _("Esc closes") : _("Esc closes and restarts the T-Deck");
+@@ -25728,26 +25738,36 @@
+             url += ":" + std::to_string(wui::port());
+     }
+     if (on && !wuiApp.shared && wui::stations() == 0) {
+-        qr = "WIFI:T:WPA;S:" + wuiApp.apSsid + ";P:" + wuiApp.password + ";;";
++        qr = wuiApp.open ? "WIFI:T:nopass;S:" + wuiApp.apSsid + ";;"
++                         : "WIFI:T:WPA;S:" + wuiApp.apSsid + ";P:" + wuiApp.password + ";;";
+         help = _("Scan the code to join the hotspot, then open the address below");
+     } else if (!url.empty()) {
+-        qr = url + "/?k=" + wuiApp.password;
++        qr = wuiApp.open ? url + "/" : url + "/?k=" + wuiApp.password;
+         help = _("Scan the code, or open the address below in a browser");
+     }
+     wuiSetText(wuiApp.net, net);
+     wuiSetText(wuiApp.help, help);
+     wuiSetText(wuiApp.url, url);
+     wuiSetText(wuiApp.keys, keys);
+-    wuiSetText(wuiApp.codeTitle,
+-               on ? (wuiApp.shared ? _("Login password (any user name):") : _("Hotspot and login password:")) : "");
+-    wuiSetText(wuiApp.code, on ? wuiApp.password : "");
++    wuiSetText(wuiApp.codeTitle, !on               ? ""
++                                 : wuiApp.open     ? _("No passwords at all")
++                                 : wuiApp.shared   ? _("Password, any user name:")
++                                                   : _("WiFi and login password:"));
++    wuiSetText(wuiApp.code, on && !wuiApp.open ? wuiApp.password : "");
++    // the text of the first page takes the whole width, as there's no QR code next to it yet
++    lv_obj_t *panel = wuiApp.panel;
++    int32_t netW = wuiApp.stage == eWuiAsk ? lv_obj_get_width(panel) - 16 : lv_obj_get_x(wuiApp.qr) - 14;
++    if (lv_obj_get_width(wuiApp.net) != netW)
++        lv_obj_set_width(wuiApp.net, netW);
+     if (qr != wuiApp.qrText) {
+         wuiApp.qrText = qr;
+         if (!qr.empty())
+             lv_qrcode_update(wuiApp.qr, qr.c_str(), qr.size());
+         lv_obj_set_flag(wuiApp.qr, LV_OBJ_FLAG_HIDDEN, qr.empty());
+     }
+-    lv_obj_set_flag(wuiApp.startBtn, LV_OBJ_FLAG_HIDDEN, wuiApp.stage != eWuiAsk || wuiApp.restarting);
++    bool asking = wuiApp.stage == eWuiAsk && !wuiApp.restarting;
++    lv_obj_set_flag(wuiApp.secureBtn, LV_OBJ_FLAG_HIDDEN, !asking);
++    lv_obj_set_flag(wuiApp.openBtn, LV_OBJ_FLAG_HIDDEN, !asking);
+ }
+ 
+ // the hotspot (unless WiFi was on already), then the server
+@@ -25755,20 +25775,25 @@
+ {
+     wuiApp.stage = eWuiOn;
+     wuiApp.error.clear();
+-    if (!wuiApp.shared && !wui::startHotspot(wuiApp.apSsid.c_str(), wuiApp.password.c_str()))
++    std::string password = wuiApp.open ? "" : wuiApp.password;
++    if (!wuiApp.shared && !wui::startHotspot(wuiApp.apSsid.c_str(), password.c_str()))
+         wuiApp.error = _("The WiFi hotspot can't start");
+-    else if (!wui::start(sdCard, wuiApp.password))
++    else if (!wui::start(sdCard, password))
+         wuiApp.error = _("The web server can't start");
+     wuiSetText(wuiApp.act, "");
+     wuiRefresh();
+ }
+ 
+-// the first page answered: Bluetooth off (where the firmware can do that), then the hotspot
+-static void wuiStart(void)
++// the first page answered (open: without passwords): Bluetooth off (where the firmware can do that), then the
++// hotspot
++static void wuiStart(bool open)
+ {
+-    if (wuiApp.stage != eWuiAsk)
++    if (wuiApp.stage != eWuiAsk || wuiApp.restarting)
+         return;
+-    if (wuiBluetoothOffDone && !wuiBluetoothOffDone()) {
++    wuiApp.open = open;
++    if (wuiApp.shared)
++        wuiServe();
++    else if (wuiBluetoothOffDone && !wuiBluetoothOffDone()) {
+         wuiApp.stage = eWuiBluetoothOff;
+         wuiRefresh();
+     } else {
+@@ -25807,15 +25832,17 @@
+ }
+ 
+ /**
+- * @brief keys: Enter (Space, the trackball pressed) starts, Esc (Q) closes
++ * @brief keys: Enter (Space, S, the trackball pressed) starts it secure, N without passwords, Esc (Q) closes
+  */
+ static void wuiInput(uint32_t key)
+ {
+     uint32_t k = key < 0x80 ? tolower(key) : key;
+     if (k == 'q' || key == LV_KEY_ESC)
+         wuiClose();
+-    else if (key == LV_KEY_ENTER || k == ' ' || k == '\r' || k == '\n')
+-        wuiStart();
++    else if (key == LV_KEY_ENTER || k == ' ' || k == '\r' || k == '\n' || k == 's')
++        wuiStart(false);
++    else if (k == 'n')
++        wuiStart(true);
+ }
+ 
+ static bool wuiActive(bool locked)
+@@ -25906,7 +25933,10 @@
+ 
+     wuiApp.net = ecLabel(panel, "", gap + 2, 42, textW);
+     lv_label_set_long_mode(wuiApp.net, LV_LABEL_LONG_WRAP);
+-    wuiApp.startBtn = kcButton(panel, _("Start"), gap, 130, 90, bh, [](lv_event_t *e) { wuiStart(); }, noKeys);
++    wuiApp.secureBtn =
++        kcButton(panel, _("Secure"), gap, 160, 100, bh, [](lv_event_t *e) { wuiStart(false); }, noKeys);
++    wuiApp.openBtn =
++        kcButton(panel, _("No passwords"), 2 * gap + 100, 160, 130, bh, [](lv_event_t *e) { wuiStart(true); }, noKeys);
+     wuiApp.codeTitle = ecLabel(panel, "", gap + 2, 76, textW);
+     wuiApp.code = ecLabel(panel, "", gap + 2, 90, textW);
+     lv_obj_set_style_text_font(wuiApp.code, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
+@@ -25948,13 +25978,9 @@
+     lv_obj_clear_flag(wuiApp.panel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_foreground(wuiApp.panel);
+     wuiApp.shared = wui::wifiShared();
+-    if (wuiApp.shared) {
+-        wuiServe(); // WiFi is on already: nothing to ask
+-    } else {
+-        wuiApp.stage = eWuiAsk;
+-        wuiSetText(wuiApp.act, wuiLastRestart());
+-        wuiRefresh();
+-    }
++    wuiApp.stage = eWuiAsk; // secure or without passwords
++    wuiSetText(wuiApp.act, wuiApp.shared ? "" : wuiLastRestart());
++    wuiRefresh();
+     lv_timer_resume(wuiApp.timer);
+ }
+ 
