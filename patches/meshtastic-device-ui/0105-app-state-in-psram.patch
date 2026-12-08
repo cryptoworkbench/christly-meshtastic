@@ -1,0 +1,203 @@
+--- a/include/util/Packet.h
++++ b/include/util/Packet.h
+@@ -1,6 +1,36 @@
+ #pragma once
+ 
++#include <cstdlib>
+ #include <memory>
++#include <new>
++#ifdef ESP_PLATFORM
++#include <esp_heap_caps.h>
++#endif
++
++/**
++ * A packet's data lives in PSRAM where there is PSRAM: the packets the phone API sends while the UI is busy
++ * (all the config at startup) pile up in the queue, and in internal RAM they'd use it up
++ */
++struct PacketDataDeleter {
++    template <typename T> void operator()(T *p) const
++    {
++        p->~T();
++        free(p);
++    }
++};
++
++template <typename T, typename... Args> T *newPacketData(Args &&...args)
++{
++    void *mem = nullptr;
++#ifdef ESP_PLATFORM
++    mem = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM);
++#endif
++    if (!mem)
++        mem = malloc(sizeof(T));
++    if (!mem)
++        abort();
++    return new (mem) T(std::forward<Args>(args)...);
++}
+ 
+ /**
+  * Polymorphic packets that can be moved into and out of packet queues.
+@@ -38,7 +68,8 @@
+ template <typename PacketType> class DataPacket : public Packet
+ {
+   public:
+-    template <typename... Args> DataPacket(int id, Args &&...args) : Packet(id), data(new PacketType(std::forward<Args>(args)...))
++    template <typename... Args>
++    DataPacket(int id, Args &&...args) : Packet(id), data(newPacketData<PacketType>(std::forward<Args>(args)...))
+     {
+     }
+ 
+@@ -58,5 +89,5 @@
+     DataPacket &operator=(DataPacket &&) = default;
+ 
+   private:
+-    std::unique_ptr<PacketType> data;
++    std::unique_ptr<PacketType, PacketDataDeleter> data;
+ };
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -52,6 +52,10 @@
+ #include <list>
+ #include <locale>
+ #include <array>
++#include <new>
++#ifdef ESP_PLATFORM
++#include <esp_heap_caps.h>
++#endif
+ #include <climits>
+ #include <map>
+ #include <random>
+@@ -11025,6 +11029,25 @@
+     }, c4.button[0]);
+ }
+ 
++/**
++ * @brief an app's state, made on first use in PSRAM where there is PSRAM: the internal RAM is kept for what
++ *        has to be there (the radio, Bluetooth, the tasks), it runs short while the screens are built
++ */
++template <typename T> static T &psramState(T *&state)
++{
++    if (!state) {
++        void *mem = nullptr;
++#ifdef ESP_PLATFORM
++        mem = heap_caps_malloc(sizeof(T), MALLOC_CAP_SPIRAM);
++#endif
++        if (!mem)
++            mem = malloc(sizeof(T));
++        memset(mem, 0, sizeof(T));
++        state = new (mem) T();
++    }
++    return *state;
++}
++
+ // "Solitaire": Klondike. Build the four foundations up by suit from the ace to the king; in the seven
+ // columns cards go on one a rank higher in the other colour, a king on an empty column; the stock is
+ // turned one or three cards at a time, as often as you like. The game is kept, and undo goes back
+@@ -11034,7 +11057,7 @@
+ enum { eSolStock = 0, eSolWaste = 1, eSolFound = 2, eSolTab = 6 };
+ constexpr uint8_t solUp = 0x80; // a card's face is up; the card is suit * 13 + rank (0 the ace)
+ 
+-static struct {
++struct SolState {
+     std::vector<uint8_t> pile[solPiles];
+     uint8_t draw;             // 1 or 3
+     uint32_t moves;
+@@ -11047,7 +11070,9 @@
+     std::vector<lv_obj_t *> chain;
+     int32_t cw, ch, colW, tabY;  // card size, column pitch, where the columns start
+     lv_image_dsc_t suit[2][4];   // small and big
+-} sol;
++};
++static SolState *solStatePtr;
++#define sol (psramState(solStatePtr))
+ 
+ static int solSuit(uint8_t c)
+ {
+@@ -11856,7 +11881,7 @@
+ static const uint32_t hmColors[6] = {0xffe03030, 0xff3070f0, 0xff30b040, 0xfff0c020, 0xffb050e0, 0xfff08020};
+ static const char *hmColorNames[6] = {"Red", "Blue", "Green", "Yellow", "Purple", "Orange"};
+ 
+-static struct {
++struct HmState {
+     uint8_t dirs;      // 6 star, 8 square; 0 no game yet
+     uint8_t players;   // the seats in turn order, the humans first
+     uint8_t humans;
+@@ -11881,7 +11906,9 @@
+     std::vector<lv_obj_t *> chain;
+     float cellPx;               // a cell's pitch in pixels
+     float minX, minY;
+-} hm;
++};
++static HmState *hmStatePtr;
++#define hm (psramState(hmStatePtr))
+ 
+ // the opposite camp
+ static int hmOpposite(int camp)
+@@ -12605,6 +12632,9 @@
+     });
+ }
+ 
++#undef sol
++#undef hm
++
+ // "Sudoku": fill the 9 x 9 grid so that every row, column and 3 x 3 box holds 1 to 9 once; a new puzzle
+ // is made at random, with a single solution, and fewer numbers given the harder the level
+ 
+--- a/source/qrencode/config.h
++++ b/source/qrencode/config.h
+@@ -6,3 +6,10 @@
+ #define VERSION "4.1.1"
+ #define HAVE_STRDUP 1
+ #define STATIC_IN_RELEASE static
++/* the Reed-Solomon tables (1.4 KB) in PSRAM where there is PSRAM, so they don't take internal RAM */
++#ifdef ESP_PLATFORM
++#include <esp_heap_caps.h>
++#define QR_TABLES_ALLOC(size) (heap_caps_malloc(size, MALLOC_CAP_SPIRAM) ? : malloc(size))
++#else
++#define QR_TABLES_ALLOC(size) malloc(size)
++#endif
+--- a/source/qrencode/rsecc.c
++++ b/source/qrencode/rsecc.c
+@@ -49,10 +49,17 @@
+ #define max_length (30)
+ #define max_generatorSize (max_length)
+ 
+-static unsigned char alpha[symbols + 1];
+-static unsigned char aindex[symbols + 1];
+-static unsigned char generator[max_length - min_length + 1][max_generatorSize + 1];
+-static unsigned char generatorInitialized[max_length - min_length + 1];
++/* the tables are allocated on first use (QR_TABLES_ALLOC, see config.h) rather than kept as static data */
++static struct RSECC_tables {
++	unsigned char alpha[symbols + 1];
++	unsigned char aindex[symbols + 1];
++	unsigned char generator[max_length - min_length + 1][max_generatorSize + 1];
++	unsigned char generatorInitialized[max_length - min_length + 1];
++} *tables;
++#define alpha (tables->alpha)
++#define aindex (tables->aindex)
++#define generator (tables->generator)
++#define generatorInitialized (tables->generatorInitialized)
+ 
+ static void RSECC_initLookupTable(void)
+ {
+@@ -75,6 +82,8 @@
+ 
+ static void RSECC_init(void)
+ {
++	if(tables == NULL) tables = (struct RSECC_tables *)QR_TABLES_ALLOC(sizeof(struct RSECC_tables));
++	if(tables == NULL) return;
+ 	RSECC_initLookupTable();
+ 	memset(generatorInitialized, 0, (max_length - min_length + 1));
+ 	initialized = 1;
+@@ -118,7 +127,10 @@
+ 	pthread_mutex_unlock(&RSECC_mutex);
+ #endif
+ 
+-	if(ecc_length > max_length) return -1;
++	if(ecc_length > max_length || !initialized) {
++		memset(ecc, 0, ecc_length);
++		return -1;
++	}
+ 
+ 	memset(ecc, 0, ecc_length);
+ #if HAVE_LIBPTHREAD
