@@ -1,0 +1,1595 @@
+--- a/include/storage/IStorage.h
++++ b/include/storage/IStorage.h
+@@ -3,6 +3,7 @@
+ #include <cstdint>
+ #include <functional>
+ #include <memory>
++#include <string>
+ 
+ namespace fs
+ {
+@@ -70,6 +71,13 @@
+     virtual bool format(void) { return false; }
+     // false when the card or the link to it is gone
+     virtual bool info(StorageInfo &out) = 0;
++    // starts or stops what brings the volume in (the USB host for a USB stick); stopping releases it
++    virtual void setActive(bool on) {}
++    // false when the medium is known to be gone (a USB stick pulled out)
++    virtual bool attached(void) { return true; }
++    // what the volume's link sees right now, in a few words for the screen (the USB host: device found,
++    // what it is, where it stopped); empty when there is nothing to say
++    virtual std::string detail(void) { return ""; }
+ 
+     virtual std::unique_ptr<IFile> open(const char *path, OpenMode mode) = 0;
+     virtual bool exists(const char *path) = 0;
+@@ -107,3 +115,5 @@
+ 
+ // the storage backend of this platform; the only place that selects one
+ std::unique_ptr<IStorage> createStorage(void);
++// a USB stick on the USB port (simulator: the folder usb-stick beside the SD card's folder), or NullStorage
++std::unique_ptr<IStorage> createUsbStorage(void);
+--- a/include/storage/FatFsStorage.h
++++ b/include/storage/FatFsStorage.h
+@@ -21,12 +21,17 @@
+     virtual uint8_t drive(void) const = 0;
+     virtual StorageInfo::CardType cardType(void) = 0;
+     virtual fs::FS *arduinoFS(void) = 0;
++    // see IStorage
++    virtual void setActive(bool on) {}
++    virtual bool attached(void) { return true; }
++    virtual std::string detail(void) { return ""; }
+ };
+ 
+ // one per card interface, defined only on boards that have it
+ std::unique_ptr<ISdBus> createSdmmcBus(void);
+ std::unique_ptr<ISdBus> createSpiBus(void);
+ std::unique_ptr<ISdBus> createSoftSpiBus(void);
++std::unique_ptr<ISdBus> createUsbMscBus(void);
+ 
+ class FatFsFile;
+ 
+@@ -44,6 +49,9 @@
+     bool eject(void) override;
+     bool format(void) override;
+     bool info(StorageInfo &out) override;
++    void setActive(bool on) override;
++    bool attached(void) override { return bus->attached(); }
++    std::string detail(void) override { return bus->detail(); }
+ 
+     std::unique_ptr<IFile> open(const char *path, OpenMode mode) override;
+     bool exists(const char *path) override;
+--- a/include/storage/PosixStorage.h
++++ b/include/storage/PosixStorage.h
+@@ -14,6 +14,7 @@
+     bool hasSlot(void) const override { return false; }
+     Status mount(void) override;
+     bool info(StorageInfo &out) override;
++    bool attached(void) override;
+ 
+     std::unique_ptr<IFile> open(const char *path, OpenMode mode) override;
+     bool exists(const char *path) override;
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -70,6 +70,9 @@
+     // Notes (the little Vim) takes every key and the trackball while it's open; true when it did
+     static bool notesKey(lv_indev_t *indev, uint32_t key);
+     static bool notesEncoder(lv_indev_t *indev, lv_indev_data_t *data);
++    // USB copy takes every key and the trackball while it's open; true when it did
++    static bool usbCopyKey(lv_indev_t *indev, uint32_t key);
++    static bool usbCopyEncoder(lv_indev_t *indev, lv_indev_data_t *data);
+ 
+     // methods to update view
+     void setMyInfo(uint32_t nodeNum, meshtastic_MyNodeInfo_device_id_t device_id) override;
+@@ -568,6 +571,9 @@
+     void createKeyCopierButton(void);
+     void createKeyCopier(void);
+     static void ui_event_key_copier(lv_event_t *e);
++    void createUsbCopyButton(void);
++    void createUsbCopy(void);
++    static void ui_event_usb_copy(lv_event_t *e);
+     void createChessButton(void);
+     void createChess(void);
+     static void ui_event_chess(lv_event_t *e);
+--- a/source/storage/FatFsStorage.cpp
++++ b/source/storage/FatFsStorage.cpp
+@@ -134,6 +134,13 @@
+     return mounted;
+ }
+ 
++void FatFsStorage::setActive(bool on)
++{
++    if (!on)
++        eject();
++    bus->setActive(on);
++}
++
+ bool FatFsStorage::info(StorageInfo &out)
+ {
+     ISpiLock::Guard guard;
+--- a/source/storage/PosixStorage.cpp
++++ b/source/storage/PosixStorage.cpp
+@@ -63,6 +63,12 @@
+     return stat(full("/").c_str(), &st) == 0 && S_ISDIR(st.st_mode) ? Status::Ok : Status::SlotEmpty;
+ }
+ 
++bool PosixStorage::attached(void)
++{
++    struct stat st;
++    return stat(full("/").c_str(), &st) == 0 && S_ISDIR(st.st_mode);
++}
++
+ bool PosixStorage::info(StorageInfo &out)
+ {
+     struct statvfs vfs;
+--- a/source/storage/StorageFactory.cpp
++++ b/source/storage/StorageFactory.cpp
+@@ -1,5 +1,12 @@
+ #include "storage/IStorage.h"
+ 
++#if defined(ARDUINO_ARCH_ESP32)
++#include "soc/soc_caps.h"
++#endif
++#if defined(ARDUINO_ARCH_ESP32) && SOC_USB_OTG_SUPPORTED
++#include "storage/FatFsStorage.h"
++#endif
++
+ #if defined(SENSECAP_INDICATOR)
+ #include "storage/RemoteStorage.h"
+ #elif defined(ARCH_PORTDUINO)
+@@ -29,4 +36,19 @@
+ #else
+     return std::unique_ptr<IStorage>(new NullStorage);
+ #endif
++}
++
++std::unique_ptr<IStorage> createUsbStorage(void)
++{
++#if defined(ARCH_PORTDUINO)
++    std::string root = portduinoVFS->mountpoint();
++    while (root.size() > 1 && root.back() == '/')
++        root.pop_back();
++    root = root.substr(0, root.find_last_of('/') + 1) + "usb-stick";
++    return std::unique_ptr<IStorage>(new PosixStorage(root.c_str()));
++#elif defined(ARDUINO_ARCH_ESP32) && SOC_USB_OTG_SUPPORTED && !defined(SENSECAP_INDICATOR)
++    return std::unique_ptr<IStorage>(new FatFsStorage(createUsbMscBus()));
++#else
++    return std::unique_ptr<IStorage>(new NullStorage);
++#endif
+ }
+--- /dev/null
++++ b/source/storage/UsbMscBus.cpp
+@@ -0,0 +1,710 @@
++#if defined(ARDUINO_ARCH_ESP32)
++#include "soc/soc_caps.h"
++#endif
++#if defined(ARDUINO_ARCH_ESP32) && SOC_USB_OTG_SUPPORTED
++
++#include "diskio_impl.h"
++#include "esp_log.h"
++#include "ff.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "freertos/task.h"
++#include "hal/usb_serial_jtag_ll.h"
++#include "soc/rtc_cntl_struct.h"
++#include "soc/usb_dwc_struct.h"
++#include "soc/usb_wrap_struct.h"
++#include "storage/FatFsStorage.h"
++#include "usb/usb_host.h"
++#include "util/ILog.h"
++#include <algorithm>
++#include <atomic>
++#include <cstdarg>
++#include <cstdio>
++#include <cstring>
++#include <mutex>
++#include <string>
++
++/**
++ * USB stick on the USB-C port (the ESP32-S3's USB OTG in host mode), spoken to with SCSI commands over
++ * USB mass storage Bulk-Only Transport and registered as a FatFs disk. While the host runs the port is
++ * no USB serial port; it goes back to the USB serial/JTAG controller when the host stops.
++ */
++namespace
++{
++constexpr uint32_t XFER_SIZE = 16384; // the most one READ(10) or WRITE(10) moves
++constexpr uint32_t CMD_SIZE = 64;     // a CBW, a CSW, sense data or the capacity
++constexpr uint32_t TIMEOUT_MS = 5000;
++constexpr uint32_t CBW_SIGNATURE = 0x43425355, CSW_SIGNATURE = 0x53425355;
++
++struct __attribute__((packed)) Cbw {
++    uint32_t signature, tag, length;
++    uint8_t flags, lun, cbLength, cb[16];
++};
++struct __attribute__((packed)) Csw {
++    uint32_t signature, tag, residue;
++    uint8_t status;
++};
++
++struct {
++    std::atomic<bool> running{false}, stopping{false};
++    // the host library is installed; it stays so (and is used again) when it couldn't be uninstalled
++    std::atomic<bool> installed{false};
++    std::atomic<bool> clientGone{false};
++    usb_host_client_handle_t client = nullptr;
++    TaskHandle_t libTask = nullptr, clientTask = nullptr;
++    SemaphoreHandle_t done = nullptr;    // a transfer has come back
++    SemaphoreHandle_t clientEnded = nullptr, libEnded = nullptr; // the steps of stopping
++    usb_transfer_t *cmd = nullptr, *data = nullptr, *ctrl = nullptr;
++
++    // the stick: set up and torn down by the client task, used by the UI task; devLock keeps the handle
++    // from going away during a submit
++    std::mutex devLock;
++    uint8_t newAddress[8] = {}; // devices that came in, kept by clientEvent (in the client task)
++    uint8_t newCount = 0;
++    std::atomic<bool> gone{false}, attached{false};
++    std::atomic<int> inFlight{0};
++    usb_device_handle_t dev = nullptr;
++    uint8_t intf = 0, epIn = 0, epOut = 0;
++    uint16_t mpsIn = 64;
++
++    // the disk: ready once the stick answered READ CAPACITY
++    std::recursive_mutex io;
++    std::atomic<bool> ready{false};
++    uint32_t tag = 0, blocks = 0, blockSize = 512;
++
++    // what the host sees, for the screen
++    std::mutex infoLock;
++    std::string info;
++    char port[80] = "";   // the root port's state, read from the controller while the host runs
++    char logLine[96] = ""; // the last error the USB host stack logged
++} usb;
++
++// ESP-IDF's error log lines are kept when they come from the USB host stack, for the screen
++vprintf_like_t prevLog = nullptr;
++int logHook(const char *fmt, va_list args)
++{
++    va_list copy;
++    va_copy(copy, args);
++    char line[96];
++    vsnprintf(line, sizeof(line), fmt, copy);
++    va_end(copy);
++    // "E (1234) TAG: text"
++    const char *tag = strchr(line, ')');
++    if (line[0] == 'E' && tag &&
++        (strstr(tag, "USB") || strstr(tag, "HUB") || strstr(tag, "ENUM") || strstr(tag, "HCD") || strstr(tag, "PHY"))) {
++        size_t n = strcspn(line, "\r\n");
++        line[n] = '\0';
++        memcpy(usb.logLine, line, n + 1);
++    }
++    return prevLog ? prevLog(fmt, args) : vprintf(fmt, args);
++}
++
++// the root port: powered, something connected (the D+/D- pull-up of a device seen), the line levels
++void readPort(void)
++{
++    usb_dwc_hprt_reg_t h;
++    h.val = USB_DWC.hprt_reg.val;
++    snprintf(usb.port, sizeof(usb.port), "Port: power %s, %s, D+ %u D- %u%s. PHY %08lx/%08lx",
++             h.prtpwr ? "on" : "OFF", h.prtconnsts ? "CONNECTED" : "nothing connected", (unsigned)(h.prtlnsts & 1),
++             (unsigned)(h.prtlnsts >> 1), h.prtena ? ", enabled" : "", (unsigned long)RTCCNTL.usb_conf.val,
++             (unsigned long)USB_WRAP.otg_conf.val);
++}
++
++void setInfo(const char *fmt, ...)
++{
++    char text[112];
++    va_list args;
++    va_start(args, fmt);
++    vsnprintf(text, sizeof(text), fmt, args);
++    va_end(args);
++    ILOG_INFO("USB: %s", text);
++    std::lock_guard<std::mutex> lock(usb.infoLock);
++    usb.info = text;
++}
++
++const char *const NOTHING_SEEN = "USB host on, no device seen yet (the port needs 5 V from a powered hub).";
++
++// called while a device is enumerated, so a device shows up even when it isn't opened afterwards
++bool enumFilter(const usb_device_desc_t *desc, uint8_t *config)
++{
++    setInfo("Device %04x:%04x answers (class %02x), setting it up", desc->idVendor, desc->idProduct, desc->bDeviceClass);
++    return true;
++}
++
++void transferDone(usb_transfer_t *t)
++{
++    usb.inFlight--;
++    xSemaphoreGive(usb.done);
++}
++
++void clientEvent(const usb_host_client_event_msg_t *msg, void *)
++{
++    if (msg->event == USB_HOST_CLIENT_EVENT_NEW_DEV) {
++        // several can come in one round of events (a hub and the stick behind it)
++        if (usb.newCount < sizeof(usb.newAddress))
++            usb.newAddress[usb.newCount++] = msg->new_dev.address;
++    } else if (msg->event == USB_HOST_CLIENT_EVENT_DEV_GONE && msg->dev_gone.dev_hdl == usb.dev) {
++        usb.gone = true;
++    }
++}
++
++// opens a new device and claims its mass storage interface (SCSI over Bulk-Only); false if it has none
++bool attach(uint8_t address)
++{
++    usb_device_handle_t dev;
++    if (usb_host_device_open(usb.client, address, &dev) != ESP_OK) {
++        setInfo("Device %u came in but can't be opened", address);
++        return false;
++    }
++    const usb_device_desc_t *desc = nullptr;
++    uint16_t vid = 0, pid = 0;
++    if (usb_host_get_device_descriptor(dev, &desc) == ESP_OK && desc) {
++        vid = desc->idVendor;
++        pid = desc->idProduct;
++    }
++    const usb_config_desc_t *config;
++    if (usb_host_get_active_config_descriptor(dev, &config) == ESP_OK) {
++        const uint8_t *p = (const uint8_t *)config;
++        bool inMsc = false;
++        uint8_t intf = 0, alt = 0, epIn = 0, epOut = 0;
++        uint16_t mpsIn = 64;
++        for (uint16_t i = 0; i + 5 < config->wTotalLength && p[i] && !(epIn && epOut); i += p[i]) {
++            if (p[i + 1] == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
++                inMsc = p[i + 5] == USB_CLASS_MASS_STORAGE && p[i + 6] == 0x06 && p[i + 7] == 0x50;
++                if (inMsc) {
++                    intf = p[i + 2];
++                    alt = p[i + 3];
++                    epIn = epOut = 0;
++                }
++            } else if (p[i + 1] == USB_B_DESCRIPTOR_TYPE_ENDPOINT && inMsc && (p[i + 3] & 0x03) == USB_BM_ATTRIBUTES_XFER_BULK) {
++                if (p[i + 2] & 0x80) {
++                    epIn = p[i + 2];
++                    mpsIn = p[i + 4] | (p[i + 5] << 8);
++                } else {
++                    epOut = p[i + 2];
++                }
++            }
++        }
++        if (epIn && epOut && usb_host_interface_claim(usb.client, dev, intf, alt) == ESP_OK) {
++            std::lock_guard<std::mutex> lock(usb.devLock);
++            usb.dev = dev;
++            usb.intf = intf;
++            usb.epIn = epIn;
++            usb.epOut = epOut;
++            usb.mpsIn = mpsIn ? mpsIn : 64;
++            usb.gone = false;
++            usb.attached = true;
++            setInfo("Stick %04x:%04x found, reading it", vid, pid);
++            return true;
++        }
++    }
++    if (desc && desc->bDeviceClass == USB_CLASS_HUB)
++        setInfo("Hub %04x:%04x found; plug the stick into it", vid, pid);
++    else
++        setInfo("Device %04x:%04x is no USB stick (no mass storage interface)", vid, pid);
++    usb_host_device_close(usb.client, dev);
++    return false;
++}
++
++void detach(void)
++{
++    {
++        std::lock_guard<std::mutex> lock(usb.devLock);
++        usb.gone = true;
++        usb.attached = false;
++        usb.ready = false;
++    }
++    // transfers still out come back (failed) through the event handling
++    while (usb.inFlight > 0)
++        usb_host_client_handle_events(usb.client, pdMS_TO_TICKS(10));
++    usb_host_interface_release(usb.client, usb.dev, usb.intf);
++    usb_host_device_close(usb.client, usb.dev);
++    usb.dev = nullptr;
++    setInfo("%s", NOTHING_SEEN);
++}
++
++void clientTask(void *)
++{
++    while (!usb.stopping) {
++        usb_host_client_handle_events(usb.client, pdMS_TO_TICKS(500));
++        if (!usb.stopping)
++            readPort();
++        for (uint8_t i = 0; i < usb.newCount; i++)
++            if (!usb.dev)
++                attach(usb.newAddress[i]);
++        usb.newCount = 0;
++        if (usb.gone && usb.dev)
++            detach();
++    }
++    if (usb.dev)
++        detach();
++    usb_host_client_deregister(usb.client);
++    usb.client = nullptr;
++    usb.clientGone = true;
++    usb_host_lib_unblock(); // the library task frees the devices now
++    xSemaphoreGive(usb.clientEnded);
++    vTaskDelete(nullptr);
++}
++
++/**
++ * @brief runs the host library's events; when stopping, once our client is gone: frees all devices (a
++ *        hub too), keeps handling events until they are freed and then uninstalls the library, all from
++ *        this task, as the library wants it (it can't be uninstalled while events are being handled)
++ */
++void libTask(void *)
++{
++    bool freeing = false;
++    TickType_t since = 0;
++    for (;;) {
++        uint32_t flags = 0;
++        usb_host_lib_handle_events(usb.stopping ? pdMS_TO_TICKS(50) : portMAX_DELAY, &flags);
++        if (!usb.stopping || !usb.clientGone)
++            continue;
++        if (!freeing) {
++            freeing = true;
++            since = xTaskGetTickCount();
++            if (usb_host_device_free_all() == ESP_OK)
++                break; // there were none
++        } else if (flags & USB_HOST_LIB_EVENT_FLAGS_ALL_FREE) {
++            break;
++        } else if (xTaskGetTickCount() - since > pdMS_TO_TICKS(2000)) {
++            ILOG_WARN("USB host: devices not freed in time");
++            break;
++        }
++    }
++    // let the library finish what the freeing started
++    uint32_t flags = 0;
++    usb_host_lib_handle_events(0, &flags);
++    esp_err_t err = usb_host_uninstall();
++    if (err == ESP_OK)
++        usb.installed = false;
++    else
++        ILOG_WARN("USB host uninstall failed: %s", esp_err_to_name(err));
++    xSemaphoreGive(usb.libEnded);
++    vTaskDelete(nullptr);
++}
++
++/**
++ * @brief one transfer on an endpoint of the stick (ctrl: on its default pipe), waiting for it to come
++ *        back; one that takes too long is cancelled
++ */
++bool transfer(usb_transfer_t *t, uint8_t ep, size_t len)
++{
++    {
++        std::lock_guard<std::mutex> lock(usb.devLock);
++        if (usb.gone || !usb.dev)
++            return false;
++        t->device_handle = usb.dev;
++        t->bEndpointAddress = ep;
++        // an IN transfer is a whole number of packets
++        t->num_bytes = (ep & 0x80) && t != usb.ctrl ? (len + usb.mpsIn - 1) / usb.mpsIn * usb.mpsIn : len;
++        t->callback = transferDone;
++        t->timeout_ms = TIMEOUT_MS;
++        xSemaphoreTake(usb.done, 0);
++        usb.inFlight++;
++        esp_err_t err = t == usb.ctrl ? usb_host_transfer_submit_control(usb.client, t) : usb_host_transfer_submit(t);
++        if (err != ESP_OK) {
++            usb.inFlight--;
++            return false;
++        }
++    }
++    if (xSemaphoreTake(usb.done, pdMS_TO_TICKS(TIMEOUT_MS)) != pdTRUE) {
++        {
++            std::lock_guard<std::mutex> lock(usb.devLock);
++            if (!usb.gone && t != usb.ctrl) {
++                usb_host_endpoint_halt(usb.dev, ep);
++                usb_host_endpoint_flush(usb.dev, ep);
++            }
++        }
++        xSemaphoreTake(usb.done, pdMS_TO_TICKS(1000));
++        std::lock_guard<std::mutex> lock(usb.devLock);
++        if (!usb.gone && t != usb.ctrl)
++            usb_host_endpoint_clear(usb.dev, ep);
++        return false;
++    }
++    return t->status == USB_TRANSFER_STATUS_COMPLETED;
++}
++
++bool control(uint8_t requestType, uint8_t request, uint16_t value, uint16_t index)
++{
++    usb_setup_packet_t *setup = (usb_setup_packet_t *)usb.ctrl->data_buffer;
++    setup->bmRequestType = requestType;
++    setup->bRequest = request;
++    setup->wValue = value;
++    setup->wIndex = index;
++    setup->wLength = 0;
++    return transfer(usb.ctrl, 0, sizeof(usb_setup_packet_t));
++}
++
++// a stalled endpoint going again, on the stick's side and on ours
++void clearHalt(uint8_t ep)
++{
++    control(USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_STANDARD | USB_BM_REQUEST_TYPE_RECIP_ENDPOINT,
++            USB_B_REQUEST_CLEAR_FEATURE, 0 /* ENDPOINT_HALT */, ep);
++    std::lock_guard<std::mutex> lock(usb.devLock);
++    if (!usb.gone)
++        usb_host_endpoint_clear(usb.dev, ep);
++}
++
++// Bulk-Only Mass Storage Reset, and both endpoints going again
++void resetRecovery(void)
++{
++    control(USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_CLASS | USB_BM_REQUEST_TYPE_RECIP_INTERFACE, 0xFF, 0,
++            usb.intf);
++    clearHalt(usb.epIn);
++    clearHalt(usb.epOut);
++}
++
++enum class Result { Ok, Failed, Error };
++
++/**
++ * @brief a SCSI command: the command block, then len bytes (at most XFER_SIZE) from or into data, then
++ *        the status; Failed when the stick says the command failed (its sense data tells why)
++ */
++Result scsi(const uint8_t *cb, uint8_t cbLength, void *data, uint32_t len, bool in)
++{
++    Cbw *cbw = (Cbw *)usb.cmd->data_buffer;
++    memset(cbw, 0, sizeof(Cbw));
++    cbw->signature = CBW_SIGNATURE;
++    cbw->tag = ++usb.tag;
++    cbw->length = len;
++    cbw->flags = in ? 0x80 : 0;
++    cbw->cbLength = cbLength;
++    memcpy(cbw->cb, cb, cbLength);
++    if (!transfer(usb.cmd, usb.epOut, sizeof(Cbw))) {
++        resetRecovery();
++        return Result::Error;
++    }
++    if (len) {
++        if (!in)
++            memcpy(usb.data->data_buffer, data, len);
++        bool ok = transfer(usb.data, in ? usb.epIn : usb.epOut, len);
++        if (!ok && usb.data->status != USB_TRANSFER_STATUS_STALL) {
++            resetRecovery();
++            return Result::Error;
++        }
++        if (!ok)
++            clearHalt(in ? usb.epIn : usb.epOut);
++        else if (in)
++            memcpy(data, usb.data->data_buffer, std::min((uint32_t)usb.data->actual_num_bytes, len));
++    }
++    bool ok = transfer(usb.cmd, usb.epIn, sizeof(Csw));
++    if (!ok && usb.cmd->status == USB_TRANSFER_STATUS_STALL) {
++        clearHalt(usb.epIn);
++        ok = transfer(usb.cmd, usb.epIn, sizeof(Csw));
++    }
++    const Csw *csw = (const Csw *)usb.cmd->data_buffer;
++    if (!ok || usb.cmd->actual_num_bytes < (int)sizeof(Csw) || csw->signature != CSW_SIGNATURE || csw->tag != usb.tag ||
++        csw->status > 1) {
++        resetRecovery();
++        return Result::Error;
++    }
++    return csw->status == 0 ? Result::Ok : Result::Failed;
++}
++
++void requestSense(void)
++{
++    uint8_t cb[6] = {0x03, 0, 0, 0, 18, 0}, sense[18] = {};
++    if (scsi(cb, sizeof(cb), sense, sizeof(sense), true) == Result::Ok)
++        ILOG_DEBUG("USB stick sense key %x, ASC %02x/%02x", sense[2] & 0x0F, sense[12], sense[13]);
++}
++
++// a command once more after the stick said it failed (a stick may report that it changed first)
++Result scsiRetry(const uint8_t *cb, uint8_t cbLength, void *data, uint32_t len, bool in)
++{
++    Result r = scsi(cb, cbLength, data, len, in);
++    if (r == Result::Failed) {
++        requestSense();
++        r = scsi(cb, cbLength, data, len, in);
++    }
++    return r;
++}
++
++uint32_t be32(const uint8_t *p)
++{
++    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
++}
++
++// the stick ready to use: INQUIRY, TEST UNIT READY until it is (that can take a stick a few seconds),
++// READ CAPACITY
++bool startDisk(void)
++{
++    std::lock_guard<std::recursive_mutex> lock(usb.io);
++    usb.ready = false;
++    uint8_t inquiry[6] = {0x12, 0, 0, 0, 36, 0}, info[36] = {};
++    if (scsi(inquiry, sizeof(inquiry), info, sizeof(info), true) == Result::Error) {
++        setInfo("The stick doesn't answer SCSI INQUIRY");
++        return false;
++    }
++    char name[26];
++    snprintf(name, sizeof(name), "%.8s %.16s", (const char *)info + 8, (const char *)info + 16);
++    ILOG_INFO("USB stick: %s", name);
++    uint8_t tur[6] = {};
++    for (int i = 0;; i++) {
++        Result r = scsi(tur, sizeof(tur), nullptr, 0, false);
++        if (r == Result::Ok)
++            break;
++        if (r == Result::Error || i == 30) {
++            setInfo("%s: not ready (%s)", name, r == Result::Error ? "no answer" : "still busy after 3 s");
++            return false;
++        }
++        requestSense();
++        vTaskDelay(pdMS_TO_TICKS(100));
++    }
++    uint8_t capacity[10] = {0x25}, answer[8] = {};
++    if (scsiRetry(capacity, sizeof(capacity), answer, sizeof(answer), true) != Result::Ok) {
++        setInfo("%s: its size can't be read", name);
++        return false;
++    }
++    uint32_t last = be32(answer), size = be32(answer + 4);
++    if (size < FF_MIN_SS || size > FF_MAX_SS || (size & (size - 1))) {
++        setInfo("%s: blocks of %u bytes are not supported", name, (unsigned)size);
++        return false;
++    }
++    usb.blockSize = size;
++    usb.blocks = last == 0xFFFFFFFF ? last : last + 1; // a stick beyond 2 TiB: its first 2 TiB
++    usb.ready = true;
++    setInfo("%s: %u blocks of %u bytes", name, (unsigned)usb.blocks, (unsigned)usb.blockSize);
++    return true;
++}
++
++DSTATUS diskStatus(unsigned char)
++{
++    return usb.ready && usb.attached ? 0 : STA_NOINIT;
++}
++
++DSTATUS diskInitialize(unsigned char pdrv)
++{
++    return diskStatus(pdrv);
++}
++
++DRESULT diskReadWrite(uint8_t *buf, uint32_t sector, unsigned count, bool in)
++{
++    std::lock_guard<std::recursive_mutex> lock(usb.io);
++    if (!usb.ready || !usb.attached)
++        return RES_NOTRDY;
++    uint32_t most = XFER_SIZE / usb.blockSize;
++    while (count) {
++        uint32_t n = std::min((uint32_t)count, most), len = n * usb.blockSize;
++        uint8_t cb[10] = {(uint8_t)(in ? 0x28 : 0x2A), 0, (uint8_t)(sector >> 24), (uint8_t)(sector >> 16),
++                          (uint8_t)(sector >> 8), (uint8_t)sector, 0, (uint8_t)(n >> 8), (uint8_t)n, 0};
++        if (scsiRetry(cb, sizeof(cb), buf, len, in) != Result::Ok)
++            return RES_ERROR;
++        buf += len;
++        sector += n;
++        count -= n;
++    }
++    return RES_OK;
++}
++
++DRESULT diskRead(unsigned char, unsigned char *buf, uint32_t sector, unsigned count)
++{
++    return diskReadWrite(buf, sector, count, true);
++}
++
++DRESULT diskWrite(unsigned char, const unsigned char *buf, uint32_t sector, unsigned count)
++{
++    return diskReadWrite((uint8_t *)buf, sector, count, false);
++}
++
++DRESULT diskIoctl(unsigned char, unsigned char cmd, void *buff)
++{
++    std::lock_guard<std::recursive_mutex> lock(usb.io);
++    if (!usb.ready || !usb.attached)
++        return RES_NOTRDY;
++    switch (cmd) {
++    case CTRL_SYNC: {
++        // SYNCHRONIZE CACHE; a stick without a cache may not know it
++        uint8_t cb[10] = {0x35};
++        return scsi(cb, sizeof(cb), nullptr, 0, false) == Result::Error ? RES_ERROR : RES_OK;
++    }
++    case GET_SECTOR_COUNT:
++        *(LBA_t *)buff = usb.blocks;
++        return RES_OK;
++    case GET_SECTOR_SIZE:
++        *(WORD *)buff = usb.blockSize;
++        return RES_OK;
++    case GET_BLOCK_SIZE:
++        *(DWORD *)buff = 1; // erase block size unknown
++        return RES_OK;
++    case CTRL_TRIM:
++        return RES_OK;
++    default:
++        return RES_PARERR;
++    }
++}
++
++const ff_diskio_impl_t usbDisk = {&diskInitialize, &diskStatus, &diskRead, &diskWrite, &diskIoctl};
++
++void freeTransfers(void)
++{
++    for (usb_transfer_t **t : {&usb.cmd, &usb.data, &usb.ctrl}) {
++        if (*t)
++            usb_host_transfer_free(*t);
++        *t = nullptr;
++    }
++}
++
++bool startHost(void)
++{
++    if (usb.running)
++        return true;
++    if (!usb.done) {
++        usb.done = xSemaphoreCreateBinary();
++        usb.clientEnded = xSemaphoreCreateBinary();
++        usb.libEnded = xSemaphoreCreateBinary();
++    }
++    usb_host_config_t config = {};
++    config.intr_flags = ESP_INTR_FLAG_LEVEL1;
++    config.enum_filter_cb = enumFilter;
++    // still installed when the last stop couldn't uninstall it: then it is used as it is
++    esp_err_t err = usb.installed ? ESP_OK : usb_host_install(&config);
++    if (err != ESP_OK) {
++        setInfo("The USB host can't start (%s)", esp_err_to_name(err));
++        return false;
++    }
++    usb.installed = true;
++    usb_host_client_config_t client = {};
++    client.is_synchronous = false;
++    client.max_num_event_msg = 5;
++    client.async.client_event_callback = clientEvent;
++    if (usb_host_client_register(&client, &usb.client) != ESP_OK || usb_host_transfer_alloc(CMD_SIZE, 0, &usb.cmd) != ESP_OK ||
++        usb_host_transfer_alloc(XFER_SIZE, 0, &usb.data) != ESP_OK ||
++        usb_host_transfer_alloc(sizeof(usb_setup_packet_t) + 8, 0, &usb.ctrl) != ESP_OK) {
++        setInfo("The USB host can't start (client setup failed)");
++        if (usb.client)
++            usb_host_client_deregister(usb.client);
++        usb.client = nullptr;
++        freeTransfers();
++        if (usb_host_uninstall() == ESP_OK)
++            usb.installed = false;
++        return false;
++    }
++    for (SemaphoreHandle_t s : {usb.clientEnded, usb.libEnded})
++        xSemaphoreTake(s, 0);
++    usb.newCount = 0;
++    usb.port[0] = usb.logLine[0] = '\0';
++    if (!prevLog)
++        prevLog = esp_log_set_vprintf(logHook);
++    usb.clientGone = false;
++    usb.stopping = false;
++    usb.running = true;
++    setInfo("%s", NOTHING_SEEN);
++    xTaskCreate(clientTask, "usbHostClient", 6144, nullptr, 3, &usb.clientTask);
++    xTaskCreate(libTask, "usbHostLib", 6144, nullptr, 2, &usb.libTask);
++    return true;
++}
++
++void stopHost(void)
++{
++    if (!usb.running)
++        return;
++    usb.ready = false;
++    usb.stopping = true;
++    // the client task lets go of the stick and deregisters, then the library task frees the devices and
++    // uninstalls the library
++    usb_host_client_unblock(usb.client);
++    xSemaphoreTake(usb.clientEnded, pdMS_TO_TICKS(3000));
++    usb.clientTask = nullptr;
++    usb_host_lib_unblock();
++    xSemaphoreTake(usb.libEnded, pdMS_TO_TICKS(4000));
++    usb.libTask = nullptr;
++    freeTransfers();
++    if (!usb.installed) {
++        // the port back to the USB serial/JTAG controller
++        usb_serial_jtag_ll_phy_enable_external(false);
++        usb_serial_jtag_ll_phy_enable_pad(true);
++    }
++    usb.running = false;
++    ILOG_INFO("USB host stopped");
++}
++
++class UsbMscBus : public ISdBus
++{
++  public:
++    IStorage::Status mount(bool formatIfNeeded) override
++    {
++        if (!usb.running || !usb.attached)
++            return IStorage::Status::SlotEmpty;
++        if (!startDisk())
++            return IStorage::Status::CardError;
++        BYTE drv = 0xFF;
++        if (ff_diskio_get_drive(&drv) != ESP_OK || drv == 0xFF) {
++            ILOG_WARN("no FatFs drive left for the USB stick");
++            return IStorage::Status::CardError;
++        }
++        ff_diskio_register(drv, &usbDisk);
++        char path[3] = {(char)('0' + drv), ':', '\0'};
++        FRESULT res = f_mount(&fat, path, 1);
++        if (res == FR_NO_FILESYSTEM && formatIfNeeded) {
++            void *work = malloc(FF_MAX_SS);
++            if (work) {
++                const MKFS_PARM opt = {(BYTE)FM_ANY, 0, 0, 0, 0};
++                res = f_mkfs(path, &opt, work, FF_MAX_SS);
++                free(work);
++                if (res == FR_OK)
++                    res = f_mount(&fat, path, 1);
++            }
++        }
++        if (res != FR_OK) {
++            if (res == FR_NO_FILESYSTEM)
++                setInfo("The stick has no FAT32 or exFAT file system");
++            else
++                setInfo("The stick's file system can't be read (FatFs error %d)", (int)res);
++            f_mount(nullptr, path, 0);
++            ff_diskio_unregister(drv);
++            return res == FR_NO_FILESYSTEM ? IStorage::Status::NoFilesystem : IStorage::Status::CardError;
++        }
++        pdrv = drv;
++        return IStorage::Status::Ok;
++    }
++
++    void unmount(void) override
++    {
++        if (pdrv == 0xFF)
++            return;
++        char path[3] = {(char)('0' + pdrv), ':', '\0'};
++        f_mount(nullptr, path, 0);
++        ff_diskio_unregister(pdrv);
++        pdrv = 0xFF;
++    }
++
++    uint8_t drive(void) const override { return pdrv; }
++
++    StorageInfo::CardType cardType(void) override { return StorageInfo::eUnknown; }
++
++    fs::FS *arduinoFS(void) override { return nullptr; }
++
++    void setActive(bool on) override
++    {
++        if (on)
++            startHost();
++        else
++            stopHost();
++    }
++
++    bool attached(void) override { return usb.running && usb.attached; }
++
++    std::string detail(void) override
++    {
++        std::lock_guard<std::mutex> lock(usb.infoLock);
++        std::string text = usb.info;
++        if (usb.running && usb.port[0])
++            text += std::string("\n") + usb.port;
++        if (usb.logLine[0])
++            text += std::string("\n") + usb.logLine;
++        return text;
++    }
++
++  private:
++    uint8_t pdrv = 0xFF;
++    FATFS fat = {};
++};
++} // namespace
++
++std::unique_ptr<ISdBus> createUsbMscBus(void)
++{
++    return std::unique_ptr<ISdBus>(new UsbMscBus);
++}
++
++#endif
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -186,7 +186,7 @@
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+     if (TFTView_320x240::mapKey(indev, key) || TFTView_320x240::lovedOnesKey(indev, key) ||
+-        TFTView_320x240::notesKey(indev, key))
++        TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key))
+         return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+     bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
+@@ -226,13 +226,14 @@
+     }
+ }
+ 
+-// the trackball (an encoder) goes to Notes while it's open
++// the trackball (an encoder) goes to Notes or USB copy while it's open
+ static std::map<lv_indev_t *, lv_indev_read_cb_t> encoderHooks;
+ 
+ static void encoderRead(lv_indev_t *indev, lv_indev_data_t *data)
+ {
+     encoderHooks[indev](indev, data);
+     TFTView_320x240::notesEncoder(indev, data);
++    TFTView_320x240::usbCopyEncoder(indev, data);
+ }
+ 
+ // puts keypadRead in front of every keyboard (also one plugged in later), encoderRead in front of every encoder
+@@ -21976,6 +21977,688 @@
+     lv_group_focus_obj(kc.board);
+ }
+ 
++// "USB copy": files and folders copied between the SD card and a USB stick on the USB-C port, in two
++// panes side by side (the SD card on the left, the stick on the right), each showing a folder; C copies
++// what's chosen in the pane in use (a folder with all in it) into the folder of the other pane. The
++// copying is done in slices on the UI task, as the SD card shares its SPI bus with the screen and the
++// radio. In the simulator the stick is the folder usb-stick beside the SD card's folder
++struct UcEntry {
++    std::string name;
++    bool isDir;
++};
++
++struct UcPane {
++    std::string dir = "/";
++    std::vector<UcEntry> entries; // ".." first when not at the top, then the folders, then the files
++    int cursor = 0, top = 0;
++    std::string note;     // shown instead of an empty list (no card, no stick, empty folder)
++    std::string freeText; // the free space, for the status line when copying to it
++};
++
++struct UcJob {
++    std::string src, dst;
++    bool isDir;
++};
++
++constexpr int32_t ucRowH = 15;
++constexpr uint32_t ucChunk = 16384, ucSliceMs = 40;
++
++static struct {
++    UcPane pane[2];
++    int active; // the pane in use: 0 the SD card, 1 the stick
++    std::unique_ptr<IStorage> usb;
++    bool usbMounted, usbFailed, sdShown;
++    std::string usbDetail; // the USB host's last detail shown in the stick's pane
++    lv_obj_t *button, *panel, *path[2], *list[2], *copy, *close, *status, *info;
++    lv_timer_t *poll, *work;
++    int32_t pressY, pressTop; // where a touch on a list started, and its first row then
++    bool dragged;
++    // the copy under way: the jobs (folders add theirs as they're reached), the file being copied
++    bool copying;
++    std::vector<UcJob> jobs;
++    size_t next;
++    IStorage *from, *to;
++    SdFileT in, out;
++    std::string outPath, current;
++    std::vector<uint8_t> buf;
++    uint64_t bytes, fileBytes, fileSize;
++    int files;
++    std::string confirm; // the copy that replaces what's there, waiting for C a second time
++} uc;
++
++static IStorage *ucStorage(int i)
++{
++    return i == 0 ? sdCard() : uc.usbMounted ? uc.usb.get() : nullptr;
++}
++
++static std::string ucJoin(const std::string &dir, const std::string &name)
++{
++    return dir == "/" ? "/" + name : dir + "/" + name;
++}
++
++static void ucSize(uint64_t n, char *buf, size_t len)
++{
++    static const char *units[] = {"KB", "MB", "GB", "TB"};
++    if (n < 1024) {
++        lv_snprintf(buf, len, "%u B", (unsigned)n);
++        return;
++    }
++    int u = 0;
++    uint64_t div = 1024;
++    while (u < 3 && n >= div * 1024) {
++        div *= 1024;
++        u++;
++    }
++    uint32_t tenths = (uint32_t)(n * 10 / div);
++    lv_snprintf(buf, len, "%u.%u %s", (unsigned)(tenths / 10), (unsigned)(tenths % 10), units[u]);
++}
++
++static int ucRows(void)
++{
++    return std::max((int)((lv_obj_get_height(uc.list[0]) - 4) / ucRowH), 1);
++}
++
++// the first row shown such that the cursor is in sight
++static void ucScroll(UcPane &p)
++{
++    int rows = ucRows(), n = p.entries.size();
++    p.cursor = std::min(std::max(p.cursor, 0), std::max(n - 1, 0));
++    if (p.cursor < p.top)
++        p.top = p.cursor;
++    else if (p.cursor >= p.top + rows)
++        p.top = p.cursor - rows + 1;
++    p.top = std::min(std::max(p.top, 0), std::max(n - rows, 0));
++}
++
++static void ucShowPath(int i)
++{
++    const char *volume = i == 0 ? "SD " : "USB ";
++    std::string dir = uc.pane[i].dir;
++    if (dir.size() > 20) {
++        size_t cut = dir.size() - 18;
++        while (cut < dir.size() && (dir[cut] & 0xC0) == 0x80) // not in the middle of a character
++            cut++;
++        dir = "..." + dir.substr(cut);
++    }
++    lv_label_set_text(uc.path[i], (volume + dir).c_str());
++}
++
++static void ucFreeText(int i)
++{
++    StorageInfo info;
++    IStorage *s = ucStorage(i);
++    uc.pane[i].freeText.clear();
++    if (s && s->info(info)) {
++        char size[16], text[64];
++        ucSize(info.free, size, sizeof(size));
++        lv_snprintf(text, sizeof(text), i == 0 ? _("SD card: %s free") : _("USB stick: %s free"), size);
++        uc.pane[i].freeText = text;
++    }
++}
++
++// the copy button's arrow points to the other pane; the line below the status: the free space there
++static void ucShowActive(void)
++{
++    if (!uc.copying) {
++        lv_label_set_text(lv_obj_get_child(uc.copy, 0), uc.active == 0 ? _("Copy " LV_SYMBOL_RIGHT) : _(LV_SYMBOL_LEFT " Copy"));
++        lv_label_set_text(uc.info, uc.pane[1 - uc.active].freeText.c_str());
++    }
++    lv_obj_invalidate(uc.list[0]);
++    lv_obj_invalidate(uc.list[1]);
++}
++
++/**
++ * @brief the folder of a pane read again, the cursor kept on the entry named select if there is one
++ *        (else where it was); a folder that's gone goes back to the top
++ */
++static void ucLoad(int i, const std::string &select = "")
++{
++    UcPane &p = uc.pane[i];
++    std::string keep = select;
++    if (keep.empty() && p.cursor < (int)p.entries.size())
++        keep = p.entries[p.cursor].name;
++    p.entries.clear();
++    IStorage *s = ucStorage(i);
++    if (!s) {
++        p.dir = "/";
++        if (i == 0) {
++            p.note = _("No SD card");
++        } else {
++            // what the USB host sees (device found, what it is, where it stopped), under the general note
++            uc.usbDetail = uc.usb ? uc.usb->detail() : "";
++            p.note = uc.usbFailed ? _("The USB stick can't be read: is it FAT32 or exFAT?") : _("Plug in a USB stick");
++            if (!uc.usbDetail.empty())
++                p.note += "\n\n" + uc.usbDetail;
++        }
++    } else {
++        std::vector<UcEntry> found;
++        auto add = [&found](const char *name, bool isDir) { found.push_back({name, isDir}); };
++        if (!s->list(p.dir.c_str(), add) && p.dir != "/") {
++            p.dir = "/";
++            found.clear();
++            s->list("/", add);
++        }
++        std::sort(found.begin(), found.end(), [](const UcEntry &a, const UcEntry &b) {
++            return a.isDir != b.isDir ? a.isDir : strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
++        });
++        if (p.dir != "/")
++            p.entries.push_back({"..", true});
++        p.entries.insert(p.entries.end(), found.begin(), found.end());
++        p.note = p.entries.empty() ? _("Empty") : "";
++    }
++    auto it = std::find_if(p.entries.begin(), p.entries.end(), [&keep](const UcEntry &e) { return e.name == keep; });
++    if (it != p.entries.end())
++        p.cursor = it - p.entries.begin();
++    ucScroll(p);
++    ucShowPath(i);
++    lv_obj_invalidate(uc.list[i]);
++}
++
++static void ucStatus(const char *text)
++{
++    lv_label_set_text(uc.status, text);
++}
++
++static void ucDrawList(lv_event_t *e)
++{
++    int i = (int)(intptr_t)lv_event_get_user_data(e);
++    const UcPane &p = uc.pane[i];
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(uc.list[i], &area);
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff23272e);
++    rect.radius = 4;
++    rect.border_width = 1;
++    rect.border_color = lv_color_hex(i == uc.active ? 0xff67ea94 : 0xff3a4049);
++    lv_draw_rect(layer, &rect, &area);
++
++    lv_draw_label_dsc_t label;
++    lv_draw_label_dsc_init(&label);
++    label.font = &ui_font_montserrat_12;
++    label.text_local = 1;
++    lv_area_t clip = layer->_clip_area;
++    if (p.entries.empty()) {
++        label.color = lv_color_hex(0xffa0a0a0);
++        label.text = p.note.c_str();
++        lv_area_t t = {area.x1 + 5, area.y1 + 4, area.x2 - 5, area.y2 - 4};
++        lv_draw_label(layer, &label, &t);
++        return;
++    }
++    label.flag = LV_TEXT_FLAG_EXPAND;
++    rect.radius = 0;
++    rect.border_width = 0;
++    rect.bg_color = lv_color_hex(i == uc.active ? 0xff216ad8 : 0xff3a4049);
++    int rows = ucRows();
++    for (int r = 0; r < rows && p.top + r < (int)p.entries.size(); r++) {
++        const UcEntry &entry = p.entries[p.top + r];
++        int32_t y = area.y1 + 2 + r * ucRowH;
++        lv_area_t row = {area.x1 + 2, y, area.x2 - 2, y + ucRowH - 1};
++        if (p.top + r == p.cursor)
++            lv_draw_rect(layer, &rect, &row);
++        // the folders in yellow, with a slash; the name cut off at the pane's edge
++        label.color = lv_color_hex(entry.isDir ? 0xffffd75e : 0xffffffff);
++        std::string text = entry.isDir && entry.name != ".." ? entry.name + "/" : entry.name;
++        label.text = text.c_str();
++        lv_area_t t = {area.x1 + 5, y, area.x2 - 4, y + ucRowH - 1};
++        if (lv_area_intersect(&layer->_clip_area, &clip, &t))
++            lv_draw_label(layer, &label, &t);
++        layer->_clip_area = clip;
++    }
++}
++
++static void ucSetActive(int i)
++{
++    uc.active = i;
++    uc.confirm.clear();
++    ucShowActive();
++}
++
++// into the folder at the cursor, or up for ".."
++static void ucOpen(void)
++{
++    UcPane &p = uc.pane[uc.active];
++    if (p.entries.empty())
++        return;
++    const UcEntry &entry = p.entries[p.cursor];
++    if (entry.name == "..") {
++        size_t slash = p.dir.find_last_of('/');
++        std::string name = p.dir.substr(slash + 1);
++        p.dir = slash ? p.dir.substr(0, slash) : "/";
++        ucLoad(uc.active, name);
++    } else if (entry.isDir) {
++        p.dir = ucJoin(p.dir, entry.name);
++        p.cursor = p.top = 0;
++        ucLoad(uc.active, "..");
++    } else if (IStorage *s = ucStorage(uc.active)) {
++        SdFileT file = s->open(ucJoin(p.dir, entry.name).c_str(), OpenMode::Read);
++        char size[16], text[300];
++        ucSize(file ? file->size() : 0, size, sizeof(size));
++        lv_snprintf(text, sizeof(text), "%s: %s", entry.name.c_str(), size);
++        ucStatus(text);
++    }
++}
++
++static void ucUp(void)
++{
++    UcPane &p = uc.pane[uc.active];
++    if (p.dir == "/")
++        return;
++    p.cursor = 0;
++    ucOpen(); // the ".." row
++}
++
++static void ucShowProgress(void)
++{
++    char text[300], bytes[16];
++    size_t slash = uc.current.find_last_of('/');
++    unsigned pct = uc.fileSize ? (unsigned)(uc.fileBytes * 100 / uc.fileSize) : 100;
++    lv_snprintf(text, sizeof(text), "%u%%  %s", pct, uc.current.substr(slash + 1).c_str());
++    ucStatus(text);
++    ucSize(uc.bytes, bytes, sizeof(bytes));
++    lv_snprintf(text, sizeof(text), _("%d files, %s copied"), uc.files, bytes);
++    lv_label_set_text(uc.info, text);
++}
++
++/**
++ * @brief the end of a copy: a file half copied is removed, the panes read again (the destination's
++ *        cursor on what was copied), and what happened in the status line
++ */
++static void ucFinish(const char *error)
++{
++    if (!uc.copying)
++        return;
++    bool partial = uc.out != nullptr;
++    uc.in.reset();
++    uc.out.reset();
++    if (partial)
++        uc.to->remove(uc.outPath.c_str());
++    lv_timer_pause(uc.work);
++    uc.copying = false;
++    std::string copied = uc.jobs.empty() ? "" : uc.jobs[0].dst.substr(uc.jobs[0].dst.find_last_of('/') + 1);
++    std::vector<UcJob>().swap(uc.jobs);
++    std::vector<uint8_t>().swap(uc.buf);
++    int dest = uc.to == uc.usb.get() ? 1 : 0;
++    char text[300], bytes[16];
++    ucSize(uc.bytes, bytes, sizeof(bytes));
++    if (error) {
++        ucStatus(error);
++    } else {
++        lv_snprintf(text, sizeof(text), _("Copied: %d files, %s"), uc.files, bytes);
++        ucStatus(text);
++    }
++    lv_obj_remove_state(uc.close, LV_STATE_DISABLED);
++    ucFreeText(dest);
++    ucLoad(dest, copied);
++    ucLoad(1 - dest);
++    ucShowActive();
++    if (!error && dest == 1)
++        lv_label_set_text(uc.info, _("Close (X) before pulling the stick out"));
++}
++
++// a slice of the copy: files in chunks, folders made and their contents added to the jobs
++static void ucWork(lv_timer_t *timer)
++{
++    uint32_t start = lv_tick_get();
++    lv_display_trigger_activity(lv_display_get_default());
++    char text[300];
++    while (lv_tick_elaps(start) < ucSliceMs) {
++        if (uc.in) {
++            int32_t n = uc.in->read(uc.buf.data(), ucChunk);
++            if (n > 0 && uc.out->write(uc.buf.data(), n) == n) {
++                uc.bytes += n;
++                uc.fileBytes += n;
++                continue;
++            }
++            if (n == 0) {
++                uc.in.reset();
++                uc.out.reset();
++                uc.files++;
++                continue;
++            }
++            lv_snprintf(text, sizeof(text), _("Copy failed: %s"), uc.current.c_str());
++            ucFinish(text);
++            return;
++        }
++        if (uc.next == uc.jobs.size()) {
++            ucFinish(nullptr);
++            return;
++        }
++        UcJob job = uc.jobs[uc.next++];
++        uc.current = job.src;
++        if (job.isDir) {
++            std::vector<UcEntry> children;
++            if (!uc.to->mkdir(job.dst.c_str()) ||
++                !uc.from->list(job.src.c_str(), [&children](const char *name, bool isDir) { children.push_back({name, isDir}); })) {
++                lv_snprintf(text, sizeof(text), _("Copy failed: %s"), job.src.c_str());
++                ucFinish(text);
++                return;
++            }
++            for (const UcEntry &c : children)
++                uc.jobs.push_back({ucJoin(job.src, c.name), ucJoin(job.dst, c.name), c.isDir});
++        } else {
++            uc.in = uc.from->open(job.src.c_str(), OpenMode::Read);
++            uc.out = uc.in ? uc.to->open(job.dst.c_str(), OpenMode::Write) : nullptr;
++            if (!uc.in || !uc.out) {
++                uc.in.reset();
++                lv_snprintf(text, sizeof(text), _("Copy failed: %s"), job.src.c_str());
++                ucFinish(text);
++                return;
++            }
++            uc.outPath = job.dst;
++            uc.fileSize = uc.in->size();
++            uc.fileBytes = 0;
++        }
++    }
++    ucShowProgress();
++}
++
++// C: what's at the cursor copied into the other pane's folder; something there with that name is only
++// replaced when C is pressed a second time
++static void ucCopy(void)
++{
++    if (uc.copying) {
++        ucFinish(_("Stopped"));
++        return;
++    }
++    int a = uc.active, b = 1 - a;
++    UcPane &p = uc.pane[a];
++    IStorage *from = ucStorage(a), *to = ucStorage(b);
++    if (!from || p.entries.empty() || p.entries[p.cursor].name == "..")
++        return;
++    if (!to) {
++        ucStatus(b == 1 ? _("Plug in a USB stick first") : _("No SD card"));
++        return;
++    }
++    const UcEntry &entry = p.entries[p.cursor];
++    std::string src = ucJoin(p.dir, entry.name), dst = ucJoin(uc.pane[b].dir, entry.name);
++    char text[300];
++    if (to->exists(dst.c_str()) && uc.confirm != dst) {
++        uc.confirm = dst;
++        lv_snprintf(text, sizeof(text), _("%s is there already: C again replaces it"), entry.name.c_str());
++        ucStatus(text);
++        return;
++    }
++    uc.confirm.clear();
++    uc.from = from;
++    uc.to = to;
++    uc.jobs = {{src, dst, entry.isDir}};
++    uc.next = 0;
++    uc.bytes = uc.fileBytes = uc.fileSize = 0;
++    uc.files = 0;
++    uc.buf.resize(ucChunk);
++    uc.copying = true;
++    lv_label_set_text(lv_obj_get_child(uc.copy, 0), _("Stop"));
++    lv_obj_add_state(uc.close, LV_STATE_DISABLED);
++    ucShowProgress();
++    lv_timer_resume(uc.work);
++}
++
++static void ucClose(void)
++{
++    ucFinish(_("Stopped"));
++    lv_timer_pause(uc.poll);
++    uc.usb->setActive(false); // ejects the stick
++    uc.usbMounted = false;
++    lv_obj_add_flag(uc.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(uc.button);
++}
++
++/**
++ * @brief keys: up and down (the trackball, W S, K J) move the cursor, left and right (A D, H L) choose
++ *        the pane, Enter (Space) opens a folder or shows a file's size, Backspace goes up, C copies
++ *        (while copying: stops), R reads both panes again, Esc (Q) closes
++ */
++static void ucInput(uint32_t key)
++{
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    if (k != 'c')
++        uc.confirm.clear();
++    if (uc.copying) {
++        if (k == 'c' || k == 'q' || key == LV_KEY_ESC)
++            ucFinish(_("Stopped"));
++        return;
++    }
++    UcPane &p = uc.pane[uc.active];
++    if (key == LV_KEY_UP || k == 'w' || k == 'k' || key == LV_KEY_DOWN || k == 's' || k == 'j') {
++        p.cursor += key == LV_KEY_UP || k == 'w' || k == 'k' ? -1 : 1;
++        ucScroll(p);
++        lv_obj_invalidate(uc.list[uc.active]);
++    } else if (key == LV_KEY_LEFT || k == 'a' || k == 'h') {
++        ucSetActive(0);
++    } else if (key == LV_KEY_RIGHT || k == 'd' || k == 'l') {
++        ucSetActive(1);
++    } else if (key == LV_KEY_ENTER || k == ' ' || k == '\r' || k == '\n') {
++        ucOpen();
++    } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL) {
++        ucUp();
++    } else if (k == 'c') {
++        ucCopy();
++    } else if (k == 'r') {
++        ucLoad(0);
++        ucLoad(1);
++    } else if (k == 'q' || key == LV_KEY_ESC) {
++        ucClose();
++    }
++}
++
++static bool ucActive(bool locked)
++{
++    return uc.panel && !lv_obj_has_flag(uc.panel, LV_OBJ_FLAG_HIDDEN) && !locked;
++}
++
++bool TFTView_320x240::usbCopyKey(lv_indev_t *indev, uint32_t key)
++{
++    if (!ucActive(screenLocked))
++        return false;
++    ucInput(key);
++    return true;
++}
++
++// the trackball: up and down turned into the arrow keys, left and right too (the driver sends them as
++// down and up, for sliders), pressed it's Enter
++bool TFTView_320x240::usbCopyEncoder(lv_indev_t *indev, lv_indev_data_t *data)
++{
++    if (!ucActive(screenLocked))
++        return false;
++    if (data->enc_diff)
++        for (int k = 0; k < std::abs(data->enc_diff); k++)
++            ucInput(data->enc_diff < 0 ? LV_KEY_UP : LV_KEY_DOWN);
++    if (data->state == LV_INDEV_STATE_PRESSED && data->key)
++        ucInput(data->key == LV_KEY_DOWN ? LV_KEY_LEFT : data->key == LV_KEY_UP ? LV_KEY_RIGHT : data->key);
++    if (data->enc_diff || data->state == LV_INDEV_STATE_PRESSED)
++        lv_display_trigger_activity(lv_display_get_default());
++    data->enc_diff = 0;
++    data->state = LV_INDEV_STATE_RELEASED;
++    data->key = 0;
++    return true;
++}
++
++/**
++ * @brief a list touched: a tap chooses the pane and the row, a tap on the chosen row opens it; sliding
++ *        scrolls the list
++ */
++static void ucListEvent(lv_event_t *e)
++{
++    int i = (int)(intptr_t)lv_event_get_user_data(e);
++    lv_event_code_t code = lv_event_get_code(e);
++    lv_indev_t *indev = lv_indev_active();
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER || uc.copying)
++        return;
++    UcPane &p = uc.pane[i];
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    if (code == LV_EVENT_PRESSED) {
++        uc.pressY = pt.y;
++        uc.pressTop = p.top;
++        uc.dragged = false;
++    } else if (code == LV_EVENT_PRESSING) {
++        int32_t rows = (uc.pressY - pt.y) / ucRowH;
++        if (rows || uc.dragged) {
++            uc.dragged = true;
++            p.top = std::min(std::max(uc.pressTop + rows, (int32_t)0), std::max((int32_t)p.entries.size() - ucRows(), (int32_t)0));
++            p.cursor = std::min(std::max(p.cursor, p.top), p.top + ucRows() - 1);
++            lv_obj_invalidate(uc.list[i]);
++        }
++    } else if (code == LV_EVENT_CLICKED && !uc.dragged) {
++        lv_area_t area;
++        lv_obj_get_coords(uc.list[i], &area);
++        int row = p.top + (pt.y - area.y1 - 2) / ucRowH;
++        bool again = i == uc.active && row == p.cursor;
++        ucSetActive(i);
++        if (row >= (int)p.entries.size())
++            return;
++        p.cursor = row;
++        if (again)
++            ucOpen();
++        lv_obj_invalidate(uc.list[i]);
++    }
++}
++
++/**
++ * @brief twice a second while open: a stick that came in is mounted (one that can't be read only again
++ *        after it was pulled out), one that was pulled out is let go; the SD card's pane follows the card
++ */
++static void ucPoll(lv_timer_t *timer)
++{
++    bool attached = uc.usb->attached();
++    if (uc.usbMounted && !attached) {
++        if (uc.copying && (uc.from == uc.usb.get() || uc.to == uc.usb.get()))
++            ucFinish(_("The USB stick was pulled out"));
++        uc.usb->eject();
++        uc.usbMounted = false;
++        uc.pane[1].freeText.clear();
++        ucLoad(1);
++        ucShowActive();
++    } else if (!uc.usbMounted && attached && !uc.usbFailed && !uc.copying) {
++        IStorage::Status status = uc.usb->mount();
++        uc.usbMounted = status == IStorage::Status::Ok;
++        uc.usbFailed = !uc.usbMounted;
++        uc.pane[1].dir = "/";
++        ucFreeText(1);
++        ucLoad(1);
++        ucShowActive();
++    } else if (!attached && uc.usbFailed) {
++        uc.usbFailed = false;
++        ucLoad(1);
++    } else if (!uc.usbMounted && uc.usb->detail() != uc.usbDetail) {
++        ucLoad(1);
++    }
++    if (!uc.copying && (sdCard() != nullptr) != uc.sdShown) {
++        uc.sdShown = sdCard() != nullptr;
++        ucFreeText(0);
++        ucLoad(0);
++        ucShowActive();
++    }
++}
++
++// the icon: the USB trident, an arrow head on top, a ball at the bottom, a branch with a ring on the
++// left and one with a square on the right, in the 36 x 36 design
++static float ucSegmentDistance(float x, float y, float x1, float y1, float x2, float y2)
++{
++    float dx = x2 - x1, dy = y2 - y1;
++    float t = std::min(std::max(((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy), 0.0f), 1.0f);
++    float px = x1 + t * dx - x, py = y1 + t * dy - y;
++    return sqrtf(px * px + py * py);
++}
++
++static bool ucIconShape(float x, float y)
++{
++    constexpr float line = 1.5f;
++    if (ucSegmentDistance(x, y, 18, 9, 18, 28) < line)
++        return true;
++    if (y >= 3 && y <= 10 && fabsf(x - 18) <= (y - 3) * 0.65f)
++        return true;
++    float dx = x - 18, dy = y - 29.5f;
++    if (dx * dx + dy * dy <= 12.5f)
++        return true;
++    if (ucSegmentDistance(x, y, 18, 24, 10, 18.5f) < line || ucSegmentDistance(x, y, 10, 18.5f, 10, 14) < line)
++        return true;
++    dx = x - 10;
++    dy = y - 12;
++    float r2 = dx * dx + dy * dy;
++    if (r2 <= 9 && r2 >= 2.2f)
++        return true;
++    if (ucSegmentDistance(x, y, 18, 20, 26, 15) < line || ucSegmentDistance(x, y, 26, 15, 26, 12) < line)
++        return true;
++    return x >= 23.5f && x <= 28.5f && y >= 7.5f && y <= 12.5f;
++}
++
++void TFTView_320x240::createUsbCopyButton(void)
++{
++    static lv_image_dsc_t icon;
++    uc.button = createAppTile(shapeIcon(icon, ucIconShape), _("USB copy"), ui_event_usb_copy);
++}
++
++/**
++ * @brief USB copy over the whole screen: the two panes' folders on top, the panes below them, and at the
++ *        bottom the status, the free space at the destination (while copying: how far it got), Copy and close
++ */
++void TFTView_320x240::createUsbCopy(void)
++{
++    lv_obj_t *panel = uc.panel = lv_obj_create(objects.main_screen);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_update_layout(panel);
++    int32_t w = lv_obj_get_width(panel), h = lv_obj_get_height(panel);
++
++    constexpr int32_t gap = 4, bh = 28, copyW = 70, closeW = 30, listY = 20;
++    int32_t paneW = (w - 3 * gap) / 2, bottomY = h - gap - bh;
++    for (int i = 0; i < 2; i++) {
++        int32_t x = gap + i * (paneW + gap);
++        uc.path[i] = ecLabel(panel, "", x + 3, 3, paneW - 6);
++        lv_obj_t *list = uc.list[i] = lv_obj_create(panel);
++        lv_obj_remove_style_all(list);
++        lv_obj_set_pos(list, x, listY);
++        lv_obj_set_size(list, paneW, bottomY - gap - listY);
++        lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_add_flag(list, LV_OBJ_FLAG_CLICKABLE);
++        lv_obj_add_event_cb(list, ucDrawList, LV_EVENT_DRAW_MAIN_END, (void *)(intptr_t)i);
++        lv_obj_add_event_cb(list, ucListEvent, LV_EVENT_ALL, (void *)(intptr_t)i);
++    }
++    auto noKeys = [](lv_event_t *e) {}; // the keys go to ucInput (usbCopyKey)
++    uc.copy = kcButton(panel, "", w - 2 * gap - closeW - copyW, bottomY, copyW, bh, [](lv_event_t *e) { ucCopy(); }, noKeys);
++    uc.close = kcButton(panel, "X", w - gap - closeW, bottomY, closeW, bh, [](lv_event_t *e) { ucClose(); }, noKeys);
++    lv_obj_set_style_bg_opa(uc.close, LV_OPA_40, LV_PART_MAIN | LV_STATE_DISABLED);
++    int32_t textW = w - 4 * gap - closeW - copyW;
++    uc.status = ecLabel(panel, "", gap + 2, bottomY - 1, textW);
++    uc.info = ecLabel(panel, "", gap + 2, bottomY + 14, textW);
++    lv_obj_set_style_text_color(uc.info, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    uc.work = lv_timer_create(ucWork, 1, NULL);
++    lv_timer_pause(uc.work);
++    uc.poll = lv_timer_create(ucPoll, 500, NULL);
++    lv_timer_pause(uc.poll);
++}
++
++void TFTView_320x240::ui_event_usb_copy(lv_event_t *e)
++{
++    if (!uc.panel)
++        THIS->createUsbCopy();
++    if (!uc.usb)
++        uc.usb = createUsbStorage();
++    uc.usb->setActive(true);
++    uc.usbMounted = uc.usbFailed = false;
++    uc.sdShown = sdCard() != nullptr;
++    uc.pane[1].dir = "/";
++    uc.pane[1].freeText.clear();
++    lv_obj_clear_flag(uc.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(uc.panel);
++    ucFreeText(0);
++    ucLoad(0);
++    ucLoad(1);
++    ucSetActive(0);
++    ucStatus(_("C copies, Enter opens, Backspace goes up"));
++    lv_timer_resume(uc.poll);
++    ucPoll(uc.poll); // the simulator's stick is there at once
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -22997,6 +23680,7 @@
+     createAlarmButton();
+     createGpsLoggerButton();
+     createKeyCopierButton();
++    createUsbCopyButton();
+     // the games, and the tools for cryptography, each in a folder
+     static lv_image_dsc_t gamesIcon, cryptoIcon;
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
