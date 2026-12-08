@@ -1,0 +1,13 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -2027,7 +2027,9 @@
+     lv_obj_set_style_pad_row(grid, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_scroll_dir(grid, LV_DIR_VER);
+     lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_OFF);
+-    lv_obj_remove_flag(grid, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM));
++    // clickable (but not focusable), like the apps' container, so a finger or the mouse drags the tiles
++    // from anywhere in the grid, also from the names and the gaps between the tiles, not just from an icon
++    lv_obj_remove_flag(grid, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICK_FOCUSABLE | LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM));
+     appGrids.push_back(grid);
+     appFolderTarget = folder;
+ }
