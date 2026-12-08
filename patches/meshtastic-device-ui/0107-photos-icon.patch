@@ -1,0 +1,70 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -2095,44 +2095,20 @@
+ 
+ static AppFolder gamesFolder, cryptoFolder;
+ 
+-// RGB565A8 heart icon, drawn once with 4x4 supersampling
+-static const lv_image_dsc_t *heartIcon(void)
++// the Photos icon: a picture in a rounded frame, a sun at the top right and two mountains at the bottom
++static bool photoIconShape(float x, float y)
+ {
+-    constexpr int size = appIconSize;
+-    static uint8_t *data;
+-    static lv_image_dsc_t dsc;
+-    if (dsc.data)
+-        return &dsc;
+-    data = (uint8_t *)lv_malloc(size * size * 3);
+-
+-    // white, so the theme can recolor it like the other home button images
+-    const uint16_t white = 0xffff;
+-    uint16_t *rgb = (uint16_t *)data;
+-    uint8_t *alpha = data + size * size * 2;
+-    for (int y = 0; y < size; y++) {
+-        for (int x = 0; x < size; x++) {
+-            int inside = 0;
+-            for (int sy = 0; sy < 4; sy++) {
+-                for (int sx = 0; sx < 4; sx++) {
+-                    // heart curve (x^2 + y^2 - 1)^3 - x^2 y^3 <= 0, about 26 pixels wide
+-                    float fx = ((x + (sx + 0.5f) / 4) * iconScale - 18) / 11.5f;
+-                    float fy = (18 - (y + (sy + 0.5f) / 4) * iconScale + 1.5f) / 11.5f;
+-                    float a = fx * fx + fy * fy - 1;
+-                    inside += (a * a * a - fx * fx * fy * fy * fy) <= 0;
+-                }
+-            }
+-            rgb[y * size + x] = white;
+-            alpha[y * size + x] = inside * 255 / 16;
+-        }
+-    }
+-    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
+-    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
+-    dsc.header.w = size;
+-    dsc.header.h = size;
+-    dsc.header.stride = size * 2;
+-    dsc.data_size = size * size * 3;
+-    dsc.data = data;
+-    return &dsc;
++    constexpr float left = 3, right = 33, top = 7, bottom = 29, radius = 4, frame = 2.4f;
++    // the distance into the frame's rounded rectangle, from its edge
++    float cx = std::min(std::max(x, left + radius), right - radius), cy = std::min(std::max(y, top + radius), bottom - radius);
++    float d = radius - std::hypot(x - cx, y - cy);
++    if (x < left || x >= right || y < top || y >= bottom || d < 0)
++        return false;
++    if (d < frame)
++        return true; // the frame
++    if (std::hypot(x - 24.5f, y - 14) < 2.9f)
++        return true; // the sun
++    return y >= 14.5f + std::fabs(x - 13) * 1.1f || y >= 19 + std::fabs(x - 24.5f); // the mountains
+ }
+ 
+ static inline uint16_t rgb565(uint8_t r, uint8_t g, uint8_t b)
+@@ -2303,7 +2279,8 @@
+ 
+ void TFTView_320x240::createLovedOnesButton(void)
+ {
+-    lovedOnes.button = createAppTile(heartIcon(), _("Photos"), ui_event_loved_ones);
++    static lv_image_dsc_t photoIcon;
++    lovedOnes.button = createAppTile(shapeIcon(photoIcon, photoIconShape), _("Photos"), ui_event_loved_ones);
+ }
+ 
+ // 16x16 white fullscreen icon (outward corners to enter, inward corners to exit)
