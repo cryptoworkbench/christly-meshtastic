@@ -1,0 +1,59 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -59,6 +59,8 @@
+     bool hasSdCard(void) const { return cardDetected; }
+     // the SD card (or the sim's folder) for the apps, nullptr while there's none
+     static IStorage *sdStorage(void);
++    // the keys (and the simulator's mouse wheel) go to the panel's widgets rather than the buttons on the right
++    static void focusPanelGroup(void);
+     static void storeScreenTimeout(uint32_t timeout);
+     const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
+     void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1715,6 +1715,11 @@
+ static const char *lovedOnesOldDir = "/LOVED ONES"; // where the photos were before
+ using SdFileT = std::unique_ptr<IFile>;
+ 
++void TFTView_320x240::focusPanelGroup(void)
++{
++    THIS->setInputGroup(THIS->defaultPanelGroup, false);
++}
++
+ IStorage *TFTView_320x240::sdStorage(void)
+ {
+     return THIS->cardDetected ? THIS->storage : nullptr;
+@@ -1887,6 +1892,9 @@
+     lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
+     lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
+     lv_obj_set_style_outline_pad(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    // a click (also with the mouse or a finger) brings the keys into the panel first, so they work in
++    // what the tile opens rather than in the buttons on the right
++    lv_obj_add_event_cb(btn, [](lv_event_t *e) { TFTView_320x240::focusPanelGroup(); }, LV_EVENT_CLICKED, NULL);
+     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+     if (appFolderTarget) {
+         // Esc on a tile in a folder closes the folder
+@@ -1913,6 +1921,7 @@
+ 
+ static void openAppFolder(AppFolder *folder)
+ {
++    TFTView_320x240::focusPanelGroup();
+     lv_obj_remove_flag(folder->panel, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_move_foreground(folder->panel);
+     lv_obj_scroll_to_y(folder->grid, 0, LV_ANIM_OFF);
+@@ -37018,11 +37027,12 @@
+         lv_indev_set_group(inputdriver->getEncoder(), inputGroup);
+ 
+ #ifdef USE_X11
+-    // the simulator's keyboard: LVGL's keypad of the X11 window, which isn't one of the input driver
++    // the simulator's keyboard and mouse wheel: LVGL's keypad and encoder of the X11 window, which aren't the input driver's
+     if (inputGroup) {
+         for (lv_indev_t *indev = lv_indev_get_next(nullptr); indev; indev = lv_indev_get_next(indev))
+-            if (lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD && indev != inputdriver->getKeyboard())
+-                lv_indev_set_group(indev, inputGroup);
++            if ((lv_indev_get_type(indev) == LV_INDEV_TYPE_KEYPAD && indev != inputdriver->getKeyboard()) ||
++                (lv_indev_get_type(indev) == LV_INDEV_TYPE_ENCODER && indev != inputdriver->getEncoder()))
++                lv_indev_set_group(indev, inputGroup); // and its mouse wheel, which goes along the group like the trackball
+     }
+ #endif
+ 
