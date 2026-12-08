@@ -1,0 +1,287 @@
+--- a/include/storage/FatFsStorage.h
++++ b/include/storage/FatFsStorage.h
+@@ -57,6 +57,8 @@
+     bool exists(const char *path) override;
+     bool mkdir(const char *path) override;
+     bool remove(const char *path) override;
++    bool rename(const char *from, const char *to) override;
++    bool hide(const char *path) override;
+     bool list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb) override;
+ 
+     fs::FS *arduinoFS(void) override;
+--- a/include/storage/IStorage.h
++++ b/include/storage/IStorage.h
+@@ -84,6 +84,10 @@
+     // creates missing parent directories as well
+     virtual bool mkdir(const char *path) = 0;
+     virtual bool remove(const char *path) = 0;
++    // moves a file or directory (to must not exist yet); false where the volume can't
++    virtual bool rename(const char *from, const char *to) { return false; }
++    // gives a file or directory the hidden attribute where the filesystem has one (FAT)
++    virtual bool hide(const char *path) { return false; }
+     // cb must not call methods on this storage object while list is active.
+     virtual bool list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb) = 0;
+ 
+--- a/include/storage/PosixStorage.h
++++ b/include/storage/PosixStorage.h
+@@ -20,6 +20,7 @@
+     bool exists(const char *path) override;
+     bool mkdir(const char *path) override;
+     bool remove(const char *path) override;
++    bool rename(const char *from, const char *to) override;
+     bool list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb) override;
+ 
+   private:
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1703,10 +1703,13 @@
+     lv_timer_resume(colorEditor.applyTimer);
+ }
+ 
+-// "Loved ones": photo viewer for the JPEG/PNG images in /LOVED ONES on the SD card
++// "Photos": photo viewer for the JPEG/PNG images in /.WSHTF-app-DATA/Photos on the SD card
+ // lodepng.h of lvgl can't be included from C++; lvgl's version returns an RGBA lv_draw_buf_t in out
+ extern "C" unsigned lodepng_decode32(unsigned char **out, unsigned *w, unsigned *h, const unsigned char *in, size_t insize);
+-static const char *lovedOnesDir = "/LOVED ONES";
++// the apps keep their files on the SD card in the hidden folder /.WSHTF-app-DATA, a folder per app
++static const char *appDataDir = "/.WSHTF-app-DATA";
++static const char *lovedOnesDir = "/.WSHTF-app-DATA/Photos";
++static const char *lovedOnesOldDir = "/LOVED ONES"; // where the photos were before
+ using SdFileT = std::unique_ptr<IFile>;
+ 
+ IStorage *TFTView_320x240::sdStorage(void)
+@@ -1733,6 +1736,26 @@
+ {
+     return sdCard() && sdCard()->exists(path);
+ }
++
++/**
++ * @brief makes an app's folder in /.WSHTF-app-DATA (made hidden when it's new); the app's folder from
++ *        before (oldDir) is moved there when the app's folder isn't there yet
++ */
++static bool sdAppDir(const char *dir, const char *oldDir)
++{
++    IStorage *sd = sdCard();
++    if (!sd)
++        return false;
++    if (!sd->exists(appDataDir) && sd->mkdir(appDataDir))
++        sd->hide(appDataDir);
++    if (oldDir && !sd->exists(dir) && sd->exists(oldDir)) {
++        if (sd->rename(oldDir, dir))
++            ILOG_INFO("moved %s to %s", oldDir, dir);
++        else
++            ILOG_WARN("cannot move %s to %s", oldDir, dir);
++    }
++    return sd->mkdir(dir);
++}
+ constexpr int32_t lovedOnesBarHeight = 48;
+ constexpr size_t lovedOnesMaxPngFile = 2 * 1024 * 1024;
+ constexpr uint32_t lovedOnesMaxPngPixels = 1024 * 1024;
+@@ -1779,6 +1802,7 @@
+     IStorage *sd = sdCard();
+     if (!sd)
+         return files;
++    sdAppDir(lovedOnesDir, lovedOnesOldDir);
+     sd->list(lovedOnesDir, [&files](const char *name, bool isDir) {
+         std::string ext = lowercaseExtension(name);
+         if (!isDir && name[0] != '.' && (ext == "jpg" || ext == "jpeg" || ext == "png"))
+@@ -1788,7 +1812,7 @@
+     return files;
+ }
+ 
+-// the apps (Loved ones, Calculator, ...) are tiles in a grid of 3 columns at the end of the home tab,
++// the apps (Photos, Calculator, ...) are tiles in a grid of 3 columns at the end of the home tab,
+ // in a fixed order, with icons drawn at appIconSize from their 36x36 design
+ constexpr int appIconSize = 44;
+ constexpr int appTileSize = 60;
+@@ -2235,7 +2259,7 @@
+ 
+ void TFTView_320x240::createLovedOnesButton(void)
+ {
+-    lovedOnes.button = createAppTile(heartIcon(), _("Loved ones"), ui_event_loved_ones);
++    lovedOnes.button = createAppTile(heartIcon(), _("Photos"), ui_event_loved_ones);
+ }
+ 
+ // 16x16 white fullscreen icon (outward corners to enter, inward corners to exit)
+@@ -2416,7 +2440,7 @@
+ #endif
+     lovedOnes.files = listLovedOnes();
+     if (lovedOnes.files.empty()) {
+-        showLovedOnesPhoto(-1, _("No photos in /LOVED ONES"));
++        showLovedOnesPhoto(-1, _("No photos in .WSHTF-app-DATA/Photos"));
+         lv_group_focus_obj(lovedOnes.close);
+         return;
+     }
+@@ -2548,7 +2572,7 @@
+     lovedOnes.zoom = zoom;
+     const char *error = lovedOnesLoad();
+     if (error) { // probably out of memory: back to the zoom it had
+-        ILOG_WARN("Loved ones: zoom %d: %s", zoom, error);
++        ILOG_WARN("Photos: zoom %d: %s", zoom, error);
+         lovedOnes.zoom = old;
+         if (lovedOnesLoad()) {
+             lovedOnes.zoom = 1;
+@@ -2596,12 +2620,12 @@
+             lovedOnesFit(lovedOnes.srcW, lovedOnes.srcH, lovedOnes.viewW, lovedOnes.viewH, lovedOnes.fitW, lovedOnes.fitH);
+             const char *error = lovedOnesLoad();
+             if (error && lovedOnes.zoom > 1) {
+-                ILOG_WARN("Loved ones: fullscreen: %s", error);
++                ILOG_WARN("Photos: fullscreen: %s", error);
+                 lovedOnes.zoom = 1;
+                 error = lovedOnesLoad();
+             }
+             if (error) {
+-                ILOG_WARN("Loved ones: fullscreen: %s", error);
++                ILOG_WARN("Photos: fullscreen: %s", error);
+                 showLovedOnesOverlay(true);
+                 lv_label_set_text(lovedOnes.caption, error);
+                 return;
+@@ -2636,7 +2660,7 @@
+ 
+     const char *error = lovedOnesLoad();
+     if (error) {
+-        ILOG_WARN("Loved ones: %s: %s", name.c_str(), error);
++        ILOG_WARN("Photos: %s: %s", name.c_str(), error);
+         if (lovedOnes.fullscreen && !lovedOnes.overlay)
+             showLovedOnesOverlay(true);
+         else
+@@ -16250,17 +16274,18 @@
+     showBipPage(eBipChoice);
+ }
+ 
+-// "Notes": a little Vim for the text files in /NOTES on the SD card. Normal, Insert, Replace, Visual and
++// "Notes": a little Vim for the text files in /.WSHTF-app-DATA/Notes on the SD card. Normal, Insert, Replace, Visual and
+ // Visual line mode; operators with motions and text objects, counts, registers, undo and redo, the dot
+ // command, macros, marks, searching with a small Vim regular expression; Ex commands with ranges (:w :q
+-// :e :s :g :sort :normal ... :tabnew :tabn :tabclose ...), mappings, and the settings of /NOTES/.vimrc,
++// :e :s :g :sort :normal ... :tabnew :tabn :tabclose ...), mappings, and the settings of Notes/.vimrc,
+ // which is made with hybrid line numbers when it's missing. There's no shell, so no :!. The T-Deck has
+ // neither Esc nor Ctrl: Esc is jk (mapped in the .vimrc) or Shift+$, and U redoes (as :redo does)
+ 
+ extern "C" const lv_font_t notes_font_mono_12;
+ 
+-static const char *notesDir = "/NOTES";
+-static const char *notesVimrc = "/NOTES/.vimrc";
++static const char *notesDir = "/.WSHTF-app-DATA/Notes";
++static const char *notesVimrc = "/.WSHTF-app-DATA/Notes/.vimrc";
++static const char *notesOldDir = "/NOTES"; // where the notes were before
+ static const char *notesWelcome = "welcome.txt";
+ static const char *const notesDefaultWelcome =
+     "Welcome to Notes, a little Vim.\n"
+@@ -16275,8 +16300,8 @@
+     "The trackball moves the cursor; pressed\n"
+     "it's Enter.\n"
+     "\n"
+-    "Your notes are the files in /NOTES on\n"
+-    "the SD card:\n"
++    "Your notes are the files in the folder\n"
++    "/.WSHTF-app-DATA/Notes on the SD card:\n"
+     "  :e name.txt   open or start a note\n"
+     "  :w            save it\n"
+     "  :e .          list the notes\n"
+@@ -16314,7 +16339,7 @@
+ 
+ // a tab page with its own buffer
+ struct NotesTab {
+-    std::string name; // below /NOTES ("" for no name); the explorer's directory
++    std::string name; // below the notes folder ("" for no name); the explorer's directory
+     int kind = eNotesFile;
+     std::vector<std::string> lines{std::string()};
+     int cy = 0, cx = 0, want = 0; // the cursor (line, byte) and the display column j and k keep to
+@@ -18279,13 +18304,13 @@
+     return std::string(notesDir) + "/" + name;
+ }
+ 
+-// a name below /NOTES, without .. in it
++// a name below the notes folder, without .. in it
+ static bool nCheckName(std::string &name)
+ {
+     while (!name.empty() && name[0] == '/')
+         name.erase(0, 1);
+     if (name.empty() || ("/" + name + "/").find("/../") != std::string::npos) {
+-        nErr("E: Not a name for a file in NOTES: " + name);
++        nErr("E: Not a name for a file in Notes: " + name);
+         return false;
+     }
+     return true;
+@@ -18395,7 +18420,7 @@
+ {
+     t.kind = eNotesExplorer;
+     t.name = dir;
+-    t.lines = {"\" /NOTES/" + dir, "\" Enter:open -:up %:new D:delete R:rename"};
++    t.lines = {"\" Notes/" + dir, "\" Enter:open -:up %:new D:delete R:rename"};
+     std::vector<std::string> dirs, files;
+     IStorage *sd = sdCard();
+     if (!sd) {
+@@ -18419,10 +18444,11 @@
+ 
+ static const char *const notesHelp[] = {
+     "# Notes: a little Vim",
+-    "The files are in /NOTES on the SD card.",
++    "The files are in /.WSHTF-app-DATA/Notes",
++    "on the SD card.",
+     "It starts with welcome.txt; :e . lists",
+     "the notes.",
+-    "/NOTES/.vimrc is read at the start; :so",
++    "Notes/.vimrc is read at the start; :so",
+     "reads it again.",
+     "",
+     "# Keys the T-Deck doesn't have",
+@@ -18506,7 +18532,7 @@
+ static std::string nTabLabel(const NotesTab &t)
+ {
+     if (t.kind == eNotesExplorer)
+-        return "NOTES/" + t.name;
++        return "Notes/" + t.name;
+     if (t.kind == eNotesHelp)
+         return "[Help]";
+     if (t.name.empty())
+@@ -21119,7 +21145,7 @@
+     nt.tabs.clear();
+     nNewTab();
+     if (sdCard()) {
+-        sdMkdir(notesDir);
++        sdAppDir(notesDir, notesOldDir);
+         if (!sdExists(notesVimrc)) {
+             std::vector<std::string> lines = nSplit(notesDefaultVimrc, '\n');
+             lines.pop_back();
+--- a/source/storage/FatFsStorage.cpp
++++ b/source/storage/FatFsStorage.cpp
+@@ -226,6 +226,23 @@
+     return mounted && f_unlink(fatPath(path).c_str()) == FR_OK;
+ }
+ 
++bool FatFsStorage::rename(const char *from, const char *to)
++{
++    ISpiLock::Guard guard;
++    // f_rename takes the destination without the drive
++    std::string target = fatPath(to);
++    size_t colon = target.find(':');
++    if (colon != std::string::npos)
++        target = target.substr(colon + 1);
++    return mounted && f_rename(fatPath(from).c_str(), target.c_str()) == FR_OK;
++}
++
++bool FatFsStorage::hide(const char *path)
++{
++    ISpiLock::Guard guard;
++    return mounted && f_chmod(fatPath(path).c_str(), AM_HID, AM_HID) == FR_OK;
++}
++
+ bool FatFsStorage::list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb)
+ {
+     ISpiLock::Guard guard;
+--- a/source/storage/PosixStorage.cpp
++++ b/source/storage/PosixStorage.cpp
+@@ -115,6 +115,11 @@
+     return ::remove(full(path).c_str()) == 0;
+ }
+ 
++bool PosixStorage::rename(const char *from, const char *to)
++{
++    return ::rename(full(from).c_str(), full(to).c_str()) == 0;
++}
++
+ bool PosixStorage::list(const char *dir, const std::function<void(const char *name, bool isDir)> &cb)
+ {
+     std::string base = full(dir);
