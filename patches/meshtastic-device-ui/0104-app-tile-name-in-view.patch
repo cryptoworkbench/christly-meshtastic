@@ -1,0 +1,70 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -186,6 +186,18 @@
+ };
+ static std::map<lv_indev_t *, KeypadHook> keypadHooks;
+ 
++// the grids of app tiles (the apps, and each folder's)
++static std::vector<lv_obj_t *> appGrids;
++
++// the last tile of an app grid: the keys and the trackball stop there instead of going on to what's hidden
++static bool lastAppTile(lv_obj_t *obj)
++{
++    lv_obj_t *cell = obj ? lv_obj_get_parent(obj) : nullptr;
++    lv_obj_t *grid = cell ? lv_obj_get_parent(cell) : nullptr;
++    return grid && std::find(appGrids.begin(), appGrids.end(), grid) != appGrids.end() &&
++           lv_obj_get_index(cell) == (int32_t)lv_obj_get_child_count(grid) - 1;
++}
++
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+     if (TFTView_320x240::mapKey(indev, key) || TFTView_320x240::lovedOnesKey(indev, key) ||
+@@ -204,6 +216,8 @@
+         return !lv_obj_has_class(obj, &lv_slider_class) ? key : key == 'a' || key == 'A' ? LV_KEY_LEFT : LV_KEY_RIGHT;
+     if (lv_group_get_editing(group))
+         return up ? LV_KEY_LEFT : LV_KEY_RIGHT;
++    if (!up && lastAppTile(obj))
++        return 0;
+     return up ? LV_KEY_PREV : LV_KEY_NEXT;
+ }
+ 
+@@ -235,6 +249,11 @@
+ static void encoderRead(lv_indev_t *indev, lv_indev_data_t *data)
+ {
+     encoderHooks[indev](indev, data);
++    if (data->enc_diff > 0) {
++        lv_group_t *group = lv_indev_get_group(indev);
++        if (group && !lv_group_get_editing(group) && lastAppTile(lv_group_get_focused(group)))
++            data->enc_diff = 0;
++    }
+     TFTView_320x240::notesEncoder(indev, data);
+     TFTView_320x240::usbCopyEncoder(indev, data);
+ }
+@@ -1869,6 +1888,7 @@
+         lv_obj_set_style_pad_top(grid, 6, LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_set_style_pad_row(grid, 10, LV_PART_MAIN | LV_STATE_DEFAULT);
+         lv_obj_remove_flag(grid, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++        appGrids.push_back(grid);
+     }
+     lv_obj_t *cell = lv_obj_create(appFolderTarget ? appFolderTarget->grid : grid);
+     lv_obj_remove_style_all(cell);
+@@ -1895,6 +1915,11 @@
+     // a click (also with the mouse or a finger) brings the keys into the panel first, so they work in
+     // what the tile opens rather than in the buttons on the right
+     lv_obj_add_event_cb(btn, [](lv_event_t *e) { TFTView_320x240::focusPanelGroup(); }, LV_EVENT_CLICKED, NULL);
++    // a tile that gets the focus is scrolled into view with its name below it, not just the icon
++    lv_obj_remove_flag(btn, LV_OBJ_FLAG_SCROLL_ON_FOCUS);
++    lv_obj_add_event_cb(
++        btn, [](lv_event_t *e) { lv_obj_scroll_to_view_recursive(lv_obj_get_parent(lv_event_get_target_obj(e)), LV_ANIM_ON); },
++        LV_EVENT_FOCUSED, NULL);
+     lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
+     if (appFolderTarget) {
+         // Esc on a tile in a folder closes the folder
+@@ -1999,6 +2024,7 @@
+     lv_obj_set_scroll_dir(grid, LV_DIR_VER);
+     lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_OFF);
+     lv_obj_remove_flag(grid, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM));
++    appGrids.push_back(grid);
+     appFolderTarget = folder;
+ }
+ 
