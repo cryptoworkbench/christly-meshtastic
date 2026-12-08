@@ -369,6 +369,21 @@ void printInfo()
     LOG_INFO("S:B:%d,%s,%s,%s", HW_VENDOR, optstr(APP_VERSION), optstr(APP_ENV), optstr(APP_REPO));
 }
 #ifndef PIO_UNIT_TESTING
+// "Boot sound: Off" in the UI settings writes "0" to this file
+static bool bootSoundEnabled()
+{
+#ifdef FSCom
+    concurrency::LockGuard g(spiLock);
+    File file = FSCom.open("/prefs/bootsound.txt", FILE_O_READ);
+    if (file) {
+        int c = file.read();
+        file.close();
+        return c != '0';
+    }
+#endif
+    return true;
+}
+
 void setup()
 {
 
@@ -1196,6 +1211,8 @@ void setup()
         IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_TRACKER,
                   meshtastic_Config_DeviceConfig_Role_TAK_TRACKER, meshtastic_Config_DeviceConfig_Role_SENSOR))
         LOG_DEBUG("Tracker/Sensor: Skip start melody");
+    else if (!bootSoundEnabled())
+        LOG_DEBUG("Boot sound off in the settings: Skip start melody");
     else
         playStartMelody();
 

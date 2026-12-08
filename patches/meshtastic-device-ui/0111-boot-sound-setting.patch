@@ -1,0 +1,88 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -347,6 +347,7 @@
+     void createLogoPage(void);
+     void showLogoPage(void);
+     void createBootTextSetting(void);
++    void createBootSoundSetting(void);
+     void createBootText(void);
+     void showBootText(void);
+     void applyBootText(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -26389,6 +26389,67 @@
+         LV_EVENT_CLICKED, NULL);
+ }
+ 
++// "Boot sound: On/Off": the melody when the device starts. The firmware reads /prefs/bootsound.txt before it
++// plays it ("0" is off; on when there's no such file)
++static const char *bootSoundFile = "/prefs/bootsound.txt";
++static lv_obj_t *bootSoundLabel = nullptr;
++
++static bool loadBootSound(void)
++{
++    File file = fileSystem.open(bootSoundFile, "r");
++    if (!file)
++        return true;
++    int c = file.read();
++    file.close();
++    return c != '0';
++}
++
++static void showBootSound(bool on)
++{
++    lv_label_set_text(bootSoundLabel, on ? _("Boot sound: On") : _("Boot sound: Off"));
++}
++
++/**
++ * @brief "Boot sound: On/Off" entry below "Boot text" in the settings
++ */
++void TFTView_320x240::createBootSoundSetting(void)
++{
++    lv_obj_t *bootTextButton = bootText.button;
++    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(bootTextButton));
++    lv_obj_set_size(btn, LV_PCT(95), 30);
++    add_style_settings_button_style(btn);
++    lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
++    lv_obj_move_to_index(btn, lv_obj_get_index(bootTextButton) + 1);
++
++    bootSoundLabel = lv_label_create(btn);
++    lv_obj_set_size(bootSoundLabel, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(bootSoundLabel, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_color(bootSoundLabel, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(bootSoundLabel, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(bootSoundLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(
++        btn,
++        [](lv_event_t *e) {
++            if (THIS->activeSettings != eNone)
++                return;
++            bool on = !loadBootSound();
++            fileSystem.mkdir("/prefs");
++            File file = fileSystem.open(bootSoundFile, "w");
++            if (!file) {
++                ILOG_ERROR("cannot write %s", bootSoundFile);
++                return;
++            }
++            file.write((const uint8_t *)(on ? "1\n" : "0\n"), 2);
++            file.close();
++            showBootSound(on);
++        },
++        LV_EVENT_CLICKED, NULL);
++    showBootSound(loadBootSound());
++}
++
+ /**
+  * @brief boot text page: the text (typed on the T-Deck keyboard, a tap opens the on-screen keyboard),
+  *        Default, Cancel and OK
+@@ -27037,6 +27098,7 @@
+     createClockSetting();
+     createLogoSetting();
+     createBootTextSetting();
++    createBootSoundSetting();
+     createTimeoutSwitch();
+     createDateTimeSetting();
+     createPhoneTimeSync();
