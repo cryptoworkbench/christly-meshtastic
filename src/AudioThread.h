@@ -7,6 +7,7 @@
 #include "main.h"
 #include "mesh/Throttle.h"
 #include "sleep.h"
+#include <atomic>
 #include <memory>
 
 #ifdef HAS_I2S
@@ -40,6 +41,7 @@ class AudioThread : public concurrency::OSThread
 
     void beginRttl(const void *data, uint32_t len)
     {
+        pianoOff(); // a ringtone takes the speaker from the piano
         ampEnable(true);
         setCPUFast(true);
         rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
@@ -62,6 +64,7 @@ class AudioThread : public concurrency::OSThread
 
     void stop()
     {
+        pianoOff();
         if (i2sRtttl != nullptr) {
             i2sRtttl->stop();
             i2sRtttl = nullptr;
@@ -75,6 +78,7 @@ class AudioThread : public concurrency::OSThread
 
     void readAloud(const char *text)
     {
+        pianoOff();
         if (i2sRtttl != nullptr) {
             i2sRtttl->stop();
             i2sRtttl = nullptr;
@@ -90,10 +94,18 @@ class AudioThread : public concurrency::OSThread
         ampEnable(false);
     }
 
+    // The MUI's piano (called from the UI task): strike a note of hz Hz; it is played from runOnce and
+    // rings out by itself (AudioPiano.cpp)
+    void pianoStrike(uint16_t hz);
+
   protected:
     int32_t runOnce() override
     {
         canSleep = true; // Assume we should not keep the board awake
+        if (piano || pianoTail.load(std::memory_order_relaxed) != pianoHead.load(std::memory_order_acquire)) {
+            canSleep = false;
+            return pianoRun();
+        }
 
         // if (i2sRtttl != nullptr && i2sRtttl->isRunning()) {
         //     i2sRtttl->loop();
@@ -139,6 +151,15 @@ class AudioThread : public concurrency::OSThread
         audioOut->SetPinout(DAC_I2S_BCK, DAC_I2S_WS, DAC_I2S_DOUT, DAC_I2S_MCLK);
         audioOut->SetGain(AUDIO_OUTPUT_GAIN);
     };
+
+    // the piano: the notes the UI task struck, and the synth while it sounds (in PSRAM, made on the first
+    // note and freed again when it has been quiet a while, so it takes no internal RAM at boot)
+    static constexpr uint8_t pianoQueueSize = 8;
+    uint16_t pianoQueue[pianoQueueSize] = {};
+    std::atomic<uint8_t> pianoHead{0}, pianoTail{0};
+    struct PianoSynth *piano = nullptr;
+    int32_t pianoRun();
+    void pianoOff();
 
     std::unique_ptr<AudioGeneratorRTTTL> i2sRtttl = nullptr;
     std::unique_ptr<AudioOutputI2S> audioOut = nullptr;

@@ -1,0 +1,268 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -27043,6 +27043,257 @@
+     updatePosition(ownNode, lat, lon, alt, 0, 0);
+ }
+ 
++// "Piano": a keyboard of nine white and six black keys that the T-Deck's keys play: the middle row (A to L)
++// the white keys from C, the row above (W E, T Y U, O) the black keys between them; a tap on a key plays it
++// too. Z and X (the trackball left and right, or - and +) go an octave down and up. The notes sound on the
++// speaker (pianoNote) and ring out by themselves, as the keyboard reports no key releases.
++
++// strikes a note on the speaker; defined by the firmware (tftSetup.cpp) where there is one, absent elsewhere
++void pianoNote(uint16_t hz) __attribute__((weak));
++
++constexpr int pnWhite = 9, pnBlack = 6, pnKeys = pnWhite + pnBlack;
++static const char pnLetters[pnKeys + 1] = "asdfghjklwetyuo"; // the white keys, then the black ones
++static const uint8_t pnSemitone[pnKeys] = {0, 2, 4, 5, 7, 9, 11, 12, 14, 1, 3, 6, 8, 10, 13}; // above the C
++static const uint8_t pnBlackAfter[pnBlack] = {0, 1, 3, 4, 5, 7}; // the white key each black key is right of
++static const char *const pnNames[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
++constexpr int pnOctaveMin = 2, pnOctaveMax = 6;
++constexpr uint32_t pnLitMs = 180; // a struck key stays coloured this long
++
++// made when the piano is first opened, in PSRAM (psramState): nothing of it at boot
++struct PianoState {
++    lv_obj_t *panel, *board, *octaveLabel, *minus, *plus, *close;
++    lv_obj_t *key[pnKeys];
++    lv_obj_t *name[pnWhite]; // the white keys' note names
++    uint32_t struck[pnKeys]; // lv_tick when each key was struck
++    lv_timer_t *timer;       // takes the colour off struck keys; paused while the piano is closed
++    int octave;              // of the leftmost C
++};
++static lv_obj_t *pnTile; // the app tile
++static PianoState *pnStatePtr;
++#define pn (psramState(pnStatePtr))
++
++static void pnShowOctave(void)
++{
++    lv_label_set_text_fmt(pn.octaveLabel, _("Octave %d"), pn.octave);
++    for (int i = 0; i < pnWhite; i++)
++        lv_label_set_text_fmt(pn.name[i], "%s%d", pnNames[pnSemitone[i] % 12], pn.octave + pnSemitone[i] / 12);
++}
++
++static void pnOctave(int step)
++{
++    pn.octave = std::max(pnOctaveMin, std::min(pnOctaveMax, pn.octave + step));
++    pnShowOctave();
++}
++
++static void pnStrike(int i)
++{
++    int midi = 12 * (pn.octave + 1) + pnSemitone[i]; // 60 is the middle C (C4)
++    if (pianoNote)
++        pianoNote((uint16_t)lroundf(440.0f * powf(2.0f, (midi - 69) / 12.0f)));
++    lv_obj_add_state(pn.key[i], LV_STATE_CHECKED);
++    pn.struck[i] = lv_tick_get();
++}
++
++static void pnTick(lv_timer_t *timer)
++{
++    for (int i = 0; i < pnKeys; i++)
++        if (lv_obj_has_state(pn.key[i], LV_STATE_CHECKED) && lv_tick_elaps(pn.struck[i]) >= pnLitMs)
++            lv_obj_remove_state(pn.key[i], LV_STATE_CHECKED);
++}
++
++static void closePiano(void)
++{
++    lv_timer_pause(pn.timer);
++    for (int i = 0; i < pnKeys; i++)
++        lv_obj_remove_state(pn.key[i], LV_STATE_CHECKED);
++    lv_obj_add_flag(pn.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(pnTile);
++}
++
++/**
++ * @brief keys: the piano's letters play wherever the focus is, Z and X change the octave; on the keys the
++ *        trackball's left and right change the octave and up goes to the buttons; on the buttons left and
++ *        right go along them, down (or Esc) back to the keys; Esc on the keys closes
++ */
++static void pnKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    const char *p = k && k < 0x80 ? strchr(pnLetters, (int)k) : nullptr;
++    lv_obj_t *buttons[] = {pn.minus, pn.plus, pn.close};
++    if (p) {
++        pnStrike(p - pnLetters);
++        if (obj != pn.board)
++            lv_group_focus_obj(pn.board);
++    } else if (k == 'z' || k == 'x') {
++        pnOctave(k == 'z' ? -1 : 1);
++    } else if (key == LV_KEY_ESC) {
++        if (obj == pn.board)
++            closePiano();
++        else
++            lv_group_focus_obj(pn.board);
++    } else if (obj == pn.board) {
++        if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)
++            pnOctave(key == LV_KEY_LEFT ? -1 : 1);
++        else if (key == LV_KEY_UP)
++            lv_group_focus_obj(pn.close);
++        else
++            return;
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++        int i = obj == pn.minus ? 0 : obj == pn.plus ? 1 : 2;
++        lv_group_focus_obj(buttons[std::max(0, std::min(2, i + (key == LV_KEY_RIGHT ? 1 : -1)))]);
++    } else if (key == LV_KEY_DOWN) {
++        lv_group_focus_obj(pn.board);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *pnButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, pnKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), btn);
++    return btn;
++}
++
++/**
++ * @brief the piano over the whole home panel: "Piano", the octave and - + X along the top, the keys below
++ */
++static void createPiano(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++    pn.octave = 4;
++
++    lv_obj_t *panel = pn.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, bh = 28, bw = 36;
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("Piano"));
++    lv_obj_set_pos(title, gap + 2, gap + 5);
++    pn.octaveLabel = lv_label_create(panel);
++    lv_obj_set_style_text_font(pn.octaveLabel, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(pn.octaveLabel, 70, gap + 7);
++    pn.close = pnButton(panel, "X", w - gap - bw, gap, bw, bh, [](lv_event_t *e) { closePiano(); });
++    pn.plus = pnButton(panel, "+", w - 2 * (gap + bw), gap, bw, bh, [](lv_event_t *e) { pnOctave(1); });
++    pn.minus = pnButton(panel, "-", w - 3 * (gap + bw), gap, bw, bh, [](lv_event_t *e) { pnOctave(-1); });
++
++    // the keys: a tap plays one; the black keys are made last so they lie over the white ones
++    int32_t kw = (w - 2 * gap) / pnWhite, top = gap + bh + gap, kh = h - top - gap;
++    lv_obj_t *board = pn.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_pos(board, (w - pnWhite * kw) / 2, top);
++    lv_obj_set_size(board, pnWhite * kw, kh);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, LV_OBJ_FLAG_LETTER_KEYS);
++    lv_obj_add_event_cb(board, pnKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    int32_t bkw = kw * 3 / 5, bkh = kh * 58 / 100;
++    for (int i = 0; i < pnKeys; i++) {
++        bool white = i < pnWhite;
++        lv_obj_t *key = pn.key[i] = lv_obj_create(board);
++        lv_obj_remove_style_all(key);
++        if (white) {
++            lv_obj_set_pos(key, i * kw + 1, 0);
++            lv_obj_set_size(key, kw - 2, kh);
++        } else {
++            lv_obj_set_pos(key, (pnBlackAfter[i - pnWhite] + 1) * kw - bkw / 2, 0);
++            lv_obj_set_size(key, bkw, bkh);
++        }
++        lv_obj_remove_flag(key, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_add_flag(key, LV_OBJ_FLAG_CLICKABLE);
++        lv_obj_set_style_bg_opa(key, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(key, lv_color_hex(white ? 0xfff4f4f4 : 0xff1c1c1c), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(key, lv_color_hex(white ? 0xff8ec5ff : 0xff3d7be0), LV_PART_MAIN | LV_STATE_CHECKED);
++        lv_obj_set_style_radius(key, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_width(key, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_border_color(key, lv_color_hex(0xff505050), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_add_event_cb(
++            key, [](lv_event_t *e) { pnStrike((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_PRESSED, (void *)(intptr_t)i);
++
++        char letter[2] = {(char)toupper(pnLetters[i]), 0};
++        lv_obj_t *label = lv_label_create(key);
++        lv_label_set_text(label, letter);
++        lv_obj_set_style_text_font(label, white ? &ui_font_montserrat_14 : &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(label, lv_color_hex(white ? 0xff303030 : 0xffd8d8d8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_align(label, LV_ALIGN_BOTTOM_MID, 0, -4);
++        if (white) {
++            pn.name[i] = lv_label_create(key);
++            lv_obj_set_style_text_font(pn.name[i], &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_set_style_text_color(pn.name[i], lv_color_hex(0xff808080), LV_PART_MAIN | LV_STATE_DEFAULT);
++            lv_obj_align(pn.name[i], LV_ALIGN_BOTTOM_MID, 0, -24);
++        }
++    }
++    pnShowOctave();
++    pn.timer = lv_timer_create(pnTick, 40, NULL);
++    lv_timer_pause(pn.timer);
++}
++
++static void openPiano(void)
++{
++    if (!pn.panel)
++        createPiano();
++    lv_obj_clear_flag(pn.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(pn.panel);
++    lv_timer_resume(pn.timer);
++    lv_group_focus_obj(pn.board);
++}
++
++// the icon: four white keys in a frame, black keys between the first three, in a 36 x 36 design
++static bool pnIconShape(float x, float y)
++{
++    constexpr float left = 3, right = 33, top = 7, bottom = 29, frame = 2;
++    if (x < left || x >= right || y < top || y >= bottom)
++        return false;
++    if (x < left + frame || x >= right - frame || y < top + frame || y >= bottom - frame)
++        return true;
++    constexpr float kw = (right - left) / 4;
++    for (int i = 1; i < 4; i++) {
++        float bx = left + i * kw;
++        if (i < 3 && y < top + 13 && std::fabs(x - bx) < 2.6f)
++            return true; // a black key
++        if (std::fabs(x - bx) < 0.8f)
++            return true; // between two white keys
++    }
++    return false;
++}
++
++static void createPianoTile(void)
++{
++    static lv_image_dsc_t icon;
++    pnTile = createAppTile(shapeIcon(icon, pnIconShape), _("Piano"), [](lv_event_t *e) { openPiano(); });
++}
++
++#undef pn
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -27069,6 +27320,7 @@
+     createKeyCopierButton();
+     createUsbCopyButton();
+     createWuiButton();
++    createPianoTile();
+     // the games, and the tools for cryptography, each in a folder
+     static lv_image_dsc_t gamesIcon, cryptoIcon;
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));

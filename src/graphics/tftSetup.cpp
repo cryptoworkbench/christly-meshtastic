@@ -263,6 +263,15 @@ void timerAlarmSound(void)
 #endif
 }
 
+// the piano of the UI (a weak function there): strike a note of hz Hz on the speaker
+void pianoNote(uint16_t hz)
+{
+#ifdef HAS_I2S
+    if (audioThread)
+        audioThread->pianoStrike(hz);
+#endif
+}
+
 // sets the clock from the main thread to a time entered in the UI (date & time settings); a time
 // entered by hand always wins over the current one, also when the phone set it shortly before
 class ClockSetter : public concurrency::OSThread
