@@ -123,6 +123,8 @@ void nrf52Setup(), esp32Setup(), nrf52Loop(), esp32Loop(), rp2040Setup(), rp2040
     nrf52FlashQuiesce(), stm32wlSetup();
 #ifdef ARCH_ESP32
 void esp32ReleaseBluetoothMemoryIfUnused();
+// Bluetooth off and its memory freed until the reboot, for WiFi of the UI's own (main task only)
+void esp32BluetoothOffUntilReboot();
 #endif
 
 meshtastic_DeviceMetadata getDeviceMetadata();

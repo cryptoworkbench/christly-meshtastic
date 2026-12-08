@@ -178,6 +178,26 @@ void esp32ReleaseBluetoothMemoryIfUnused()
 #endif
 }
 
+void esp32BluetoothOffUntilReboot()
+{
+#if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    if (nimbleBluetooth && nimbleBluetooth->isActive())
+        nimbleBluetooth->deinit();
+#ifdef CAN_RELEASE_BT_MEMORY
+    if (!bluetoothMemoryReleased) {
+        const int32_t freeBefore = ESP.getFreeHeap();
+        esp_err_t err = esp_bt_mem_release(ESP_BT_MODE_BTDM);
+        if (err == ESP_OK)
+            LOG_INFO("Released BTDM memory for WiFi: free %+d", (int32_t)ESP.getFreeHeap() - freeBefore);
+        else
+            LOG_WARN("BTDM memory release failed: %d", err);
+    }
+#endif
+    // setBluetoothEnable(true) (e.g. when the screen goes dark) leaves it off now
+    bluetoothMemoryReleased = true;
+#endif
+}
+
 void getMacAddr(uint8_t *dmac)
 {
 #if defined(CONFIG_IDF_TARGET_ESP32C6) && defined(CONFIG_SOC_IEEE802154_SUPPORTED)

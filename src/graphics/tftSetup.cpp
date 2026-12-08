@@ -33,6 +33,7 @@
 #if !MESHTASTIC_EXCLUDE_EXTERNALNOTIFICATION
 #include "modules/ExternalNotificationModule.h"
 #endif
+#include "UptimeClock.h"
 #include "concurrency/OSThread.h"
 #include "gps/PhoneTime.h"
 #include "gps/RTC.h"
@@ -472,6 +473,58 @@ class GpsIntervalSetter : public concurrency::OSThread
 
 static GpsIntervalSetter *gpsIntervalSetter = nullptr;
 
+#ifdef ARCH_ESP32
+// the WUI of the UI makes its own WiFi hotspot, which doesn't fit into the internal RAM next to Bluetooth:
+// Bluetooth goes off first, until the restart that closing the WUI does; on the main task, as NimBLE's
+// deinit wants
+class WuiBluetoothOff : public concurrency::OSThread
+{
+  public:
+    WuiBluetoothOff() : OSThread("WuiBluetoothOff") {}
+
+    void request(void)
+    {
+        if (state == 0) {
+            state = 1;
+            setIntervalFromNow(0);
+        }
+    }
+    bool done(void) const { return state == 2; }
+
+  protected:
+    int32_t runOnce() override
+    {
+        if (state == 1) {
+            LOG_INFO("Bluetooth off for the WUI until the restart");
+            esp32BluetoothOffUntilReboot();
+            state = 2;
+        }
+        return INT32_MAX;
+    }
+
+  private:
+    volatile int state = 0; // 0 nothing asked, 1 asked, 2 done
+};
+
+static WuiBluetoothOff *wuiBluetoothOff = nullptr;
+
+// the WUI (weak functions there): asks for Bluetooth off the first time, true once it is
+bool wuiBluetoothOffDone(void)
+{
+    if (!wuiBluetoothOff)
+        return false;
+    wuiBluetoothOff->request();
+    return wuiBluetoothOff->done();
+}
+
+// the WUI closed after Bluetooth went off: the restart that brings it back
+void wuiRestart(void)
+{
+    LOG_INFO("WUI closed: restart");
+    rebootAtMsec = Time::timerEndsAtMillis(500);
+}
+#endif
+
 // GPS logger of the UI (a weak function there): 0 is back to the configured interval
 void setGpsUpdateInterval(uint32_t secs)
 {
@@ -792,6 +845,9 @@ void tftSetup(void)
         phoneLocationSetter = new PhoneLocationSetter();
         PhoneTime::offerOnly = true;
         gpsIntervalSetter = new GpsIntervalSetter();
+#ifdef ARCH_ESP32
+        wuiBluetoothOff = new WuiBluetoothOff();
+#endif
 #ifdef ARCH_ESP32
         if (!tftSleepObserver) {
             tftSleepObserver = new CallbackObserver<DeviceScreen, void *>(deviceScreen, &DeviceScreen::prepareSleep);
