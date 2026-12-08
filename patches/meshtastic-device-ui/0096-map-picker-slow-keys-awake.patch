@@ -1,0 +1,109 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -211,11 +211,11 @@
+             hook.key = data->key;
+             hook.sent = focusKey(indev, data->key);
+         }
++        // every key keeps the device awake, also one used up here (the map's keys), from when its work is done
++        lv_display_trigger_activity(lv_display_get_default());
+         data->key = hook.sent;
+-        if (!hook.sent) { // a key that was used up isn't passed on, but it still keeps the device awake
++        if (!hook.sent) // a key that was used up isn't passed on
+             data->state = LV_INDEV_STATE_RELEASED;
+-            lv_display_trigger_activity(lv_indev_get_display(indev));
+-        }
+     } else {
+         if (hook.key && (data->key == hook.key || data->key == 0))
+             data->key = hook.sent;
+@@ -23381,7 +23381,7 @@
+     moveColorPick(0, 0);
+ 
+     // the keys, at the bottom of the map until the picker is closed
+-    lv_label_set_text(mapOpacityLabel, _("Move: WASD or HJKL, with Shift 1 pixel\nT or Enter: transparent on/off  C: clear "
++    lv_label_set_text(mapOpacityLabel, _("Move: WASD or HJKL, with Shift 6 pixels\nT or Enter: transparent on/off  C: clear "
+                                          "all  Del: cancel"));
+     lv_obj_set_style_text_font(mapOpacityLabel, &ui_font_montserrat_12, LV_PART_MAIN);
+     lv_obj_set_style_border_width(mapOpacityLabel, 0, LV_PART_MAIN);
+@@ -23393,7 +23393,7 @@
+ }
+ 
+ /**
+- * @brief the colour picker's keys: W A S D and H J K L move it 6 pixels (with Shift 1, the arrows 1 too),
++ * @brief the colour picker's keys: W A S D and H J K L move it 1 pixel (with Shift 6, the arrows 1 too),
+  *        T or Enter picks, C clears the transparent colours, Del or Esc cancels; other keys do nothing while it's
+  *        shown
+  */
+@@ -23402,39 +23402,39 @@
+     switch (key) {
+     case 'w':
+     case 'k':
+-        moveColorPick(0, -6);
++    case LV_KEY_UP:
++        moveColorPick(0, -1);
+         break;
+     case 's':
+     case 'j':
+-        moveColorPick(0, 6);
++    case LV_KEY_DOWN:
++        moveColorPick(0, 1);
+         break;
+     case 'a':
+     case 'h':
+-        moveColorPick(-6, 0);
++    case LV_KEY_LEFT:
++        moveColorPick(-1, 0);
+         break;
+     case 'd':
+     case 'l':
+-        moveColorPick(6, 0);
++    case LV_KEY_RIGHT:
++        moveColorPick(1, 0);
+         break;
+     case 'W':
+     case 'K':
+-    case LV_KEY_UP:
+-        moveColorPick(0, -1);
++        moveColorPick(0, -6);
+         break;
+     case 'S':
+     case 'J':
+-    case LV_KEY_DOWN:
+-        moveColorPick(0, 1);
++        moveColorPick(0, 6);
+         break;
+     case 'A':
+     case 'H':
+-    case LV_KEY_LEFT:
+-        moveColorPick(-1, 0);
++        moveColorPick(-6, 0);
+         break;
+     case 'D':
+     case 'L':
+-    case LV_KEY_RIGHT:
+-        moveColorPick(1, 0);
++        moveColorPick(6, 0);
+         break;
+     case 't':
+     case 'T':
+@@ -29792,8 +29792,20 @@
+ 
+     if (screensInitialised) {
+ 
+-        if (map && activePanel == objects.map_panel)
++        if (map && activePanel == objects.map_panel) {
++            const uint32_t start = lv_tick_get();
+             map->task_handler();
++            // drawing the map (all of it again after a halo or transparent colour change) can take seconds on the
++            // device; that time doesn't count towards the device timeout
++            const uint32_t busy = lv_tick_elaps(start);
++            lv_display_t *display = lv_display_get_default();
++            if (busy > 50 && display) {
++                if (lv_display_get_inactive_time(display) > busy)
++                    display->last_activity_time += busy;
++                else
++                    lv_display_trigger_activity(display);
++            }
++        }
+ 
+         if (curtime < lastrun1) {
+             // the clock was set back (e.g. by hand): start the timers again from now, else nothing
