@@ -1,0 +1,136 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -3093,6 +3093,15 @@
+ static const char *printableChars(void);
+ static void copyKeyboardStyle(lv_obj_t *kb);
+ 
++// the on-screen keyboard's OK goes away with it: the field gets its Enter (READY) first, then the
++// keyboard is hidden with its own hide function
++static void hideKeyboardOnReady(lv_obj_t *kb, void (*hide)(void))
++{
++    lv_obj_add_event_cb(
++        kb, [](lv_event_t *e) { lv_async_call([](void *hide) { ((void (*)(void))hide)(); }, lv_event_get_user_data(e)); },
++        LV_EVENT_READY, (void *)hide);
++}
++
+ // RGB565A8 currency conversion icon (an arrow to the right above an arrow to the left), white like the heart icon
+ static const lv_image_dsc_t *currencyIcon(void)
+ {
+@@ -3783,6 +3792,7 @@
+     lv_obj_align(currency.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(currency.keyboard, false);
+     copyKeyboardStyle(currency.keyboard);
++    hideKeyboardOnReady(currency.keyboard, hideCurrencyKeyboard);
+     lv_obj_add_flag(currency.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(
+         currency.keyboard, [](lv_event_t *e) { hideCurrencyKeyboard(); }, LV_EVENT_CANCEL, NULL);
+@@ -4135,6 +4145,7 @@
+     lv_obj_align(units.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(units.keyboard, false);
+     copyKeyboardStyle(units.keyboard);
++    hideKeyboardOnReady(units.keyboard, hideUnitsKeyboard);
+     lv_obj_add_flag(units.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(
+         units.keyboard, [](lv_event_t *e) { hideUnitsKeyboard(); }, LV_EVENT_CANCEL, NULL);
+@@ -5027,6 +5038,7 @@
+     lv_obj_align(modExp.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(modExp.keyboard, false);
+     copyKeyboardStyle(modExp.keyboard);
++    hideKeyboardOnReady(modExp.keyboard, hideModExpKeyboard);
+     lv_obj_add_flag(modExp.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(
+         modExp.keyboard, [](lv_event_t *e) { hideModExpKeyboard(); }, LV_EVENT_CANCEL, NULL);
+@@ -7156,6 +7168,7 @@
+     lv_obj_align(gpsLog.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(gpsLog.keyboard, false);
+     copyKeyboardStyle(gpsLog.keyboard);
++    hideKeyboardOnReady(gpsLog.keyboard, hidePointKeyboard);
+     lv_obj_add_flag(gpsLog.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(gpsLog.keyboard, [](lv_event_t *e) {
+         // Cancel: the old name back
+@@ -12787,6 +12800,7 @@
+     lv_obj_align(ec.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(ec.keyboard, false);
+     copyKeyboardStyle(ec.keyboard);
++    hideKeyboardOnReady(ec.keyboard, hideEcKeyboard);
+     lv_obj_add_flag(ec.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(ec.keyboard, [](lv_event_t *e) { hideEcKeyboard(); }, LV_EVENT_CANCEL, NULL);
+     // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
+@@ -13448,6 +13462,7 @@
+     lv_obj_align(dh.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(dh.keyboard, false);
+     copyKeyboardStyle(dh.keyboard);
++    hideKeyboardOnReady(dh.keyboard, hideDhKeyboard);
+     lv_obj_add_flag(dh.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(dh.keyboard, [](lv_event_t *e) { hideDhKeyboard(); }, LV_EVENT_CANCEL, NULL);
+     // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
+@@ -14429,6 +14444,7 @@
+     lv_obj_align(rsa.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(rsa.keyboard, false);
+     copyKeyboardStyle(rsa.keyboard);
++    hideKeyboardOnReady(rsa.keyboard, hideRsaKeyboard);
+     lv_obj_add_flag(rsa.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(rsa.keyboard, [](lv_event_t *e) { hideRsaKeyboard(); }, LV_EVENT_CANCEL, NULL);
+     // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
+@@ -14636,6 +14652,7 @@
+     lv_obj_align(modInv.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(modInv.keyboard, false);
+     copyKeyboardStyle(modInv.keyboard);
++    hideKeyboardOnReady(modInv.keyboard, hideModInvKeyboard);
+     lv_obj_add_flag(modInv.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(modInv.keyboard, [](lv_event_t *e) { hideModInvKeyboard(); }, LV_EVENT_CANCEL, NULL);
+ }
+@@ -15278,6 +15295,7 @@
+     lv_obj_align(shamir.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(shamir.keyboard, false);
+     copyKeyboardStyle(shamir.keyboard);
++    hideKeyboardOnReady(shamir.keyboard, hideShamirKeyboard);
+     lv_obj_add_flag(shamir.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(shamir.keyboard, [](lv_event_t *e) { hideShamirKeyboard(); }, LV_EVENT_CANCEL, NULL);
+ 
+@@ -16197,6 +16215,7 @@
+     lv_obj_align(bip.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(bip.keyboard, false);
+     copyKeyboardStyle(bip.keyboard);
++    hideKeyboardOnReady(bip.keyboard, hideBipKeyboard);
+     lv_obj_add_flag(bip.keyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(bip.keyboard, [](lv_event_t *e) { hideBipKeyboard(); }, LV_EVENT_CANCEL, NULL);
+ 
+@@ -16925,6 +16944,7 @@
+     lv_obj_align(kc.keyboard, LV_ALIGN_BOTTOM_MID, 0, 0);
+     lv_keyboard_set_popovers(kc.keyboard, false);
+     copyKeyboardStyle(kc.keyboard);
++    hideKeyboardOnReady(kc.keyboard, hideKcKeyboard);
+     lv_obj_add_flag(kc.keyboard, LV_OBJ_FLAG_HIDDEN);
+     // for touch only: with the focus on it the keys would go to its buttons, Esc and Tab too
+     lv_group_remove_obj(kc.keyboard);
+@@ -17548,6 +17568,7 @@
+     lv_keyboard_set_popovers(kb, false);
+     lv_keyboard_set_textarea(kb, field);
+     copyKeyboardStyle(kb);
++    hideKeyboardOnReady(kb, hideBootTextKeyboard);
+     lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(
+         kb, [](lv_event_t *e) { hideBootTextKeyboard(); }, LV_EVENT_READY, NULL);
+@@ -18602,6 +18623,7 @@
+     copyKeyboardStyle(lockTextKeyboard);
+     lv_obj_add_flag(lockTextKeyboard, LV_OBJ_FLAG_HIDDEN);
+     lv_obj_add_event_cb(lockTextKeyboard, ui_event_lock_text, LV_EVENT_CANCEL, (void *)3);
++    lv_obj_add_event_cb(lockTextKeyboard, ui_event_lock_text, LV_EVENT_READY, (void *)3);
+ 
+     // lock settings: rows for screen, settings and messages lock, the lock type and the password
+     lv_obj_t *panel = objects.settings_screen_lock_panel;
+@@ -21430,8 +21452,11 @@
+             // lv_textarea_add_char(ta, CR_REPLACEMENT);
+             break;
+         }
+-        case 35: { // keyboard
+-            lv_keyboard_set_popovers(objects.keyboard, !lv_keyboard_get_popovers(kb));
++        case 35: { // keyboard: it goes away
++            if (THIS->activePanel == objects.messages_panel)
++                THIS->hideKeyboard(objects.messages_panel);
++            else
++                lv_obj_add_flag(kb, LV_OBJ_FLAG_HIDDEN);
+             break;
+         }
+         case 36: { // left
