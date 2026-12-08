@@ -1,0 +1,883 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -173,7 +173,8 @@
+         eModifyChannel,
+         eFtpPassword,
+         eDateTime,
+-        eBootText
++        eBootText,
++        eLogo
+     };
+ 
+     enum class Language {
+@@ -343,6 +344,8 @@
+     static void ui_event_clock_button(lv_event_t *e);
+     void createLogoSetting(void);
+     static void ui_event_logo_button(lv_event_t *e);
++    void createLogoPage(void);
++    void showLogoPage(void);
+     void createBootTextSetting(void);
+     void createBootText(void);
+     void showBootText(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1116,74 +1116,603 @@
+     THIS->updateTime();
+ }
+ 
+-// "Logo": the Christian cross (as built) or the original Meshtastic logos, on the boot screen, in the
+-// top bar of the home tab and on the slider knobs
++// "Logo": on the boot screen, in the top bar of the home tab and on the slider knobs. The logos are PNG and
++// JPEG files in /Logos on the SD card (made with the Christian cross and the Meshtastic logo in it when it
++// isn't there), chosen in the settings; the chosen one is kept scaled on flash, as the boot screen comes
++// before the SD card, and taken again from the card when its file there has changed
+ extern "C" {
+ extern const lv_image_dsc_t img_original_meshtastic_boot_logo_image;
+ extern const lv_image_dsc_t img_original_meshtastic_logo_image;
+ extern const lv_image_dsc_t img_original_knob_logo_image;
+ }
+-static bool meshtasticLogos = false;
+-static const char *logosFile = "/prefs/uilogos.dat";
++extern "C" unsigned lodepng_decode32(unsigned char **out, unsigned *w, unsigned *h, const unsigned char *in, size_t insize);
++static IStorage *sdCard(void);
++static std::string lowercaseExtension(const std::string &name);
++
++static const char *logosDir = "/Logos";
++static const char *logoCacheFile = "/prefs/uilogo.bin";
++static const char *oldLogosFile = "/prefs/uilogos.dat"; // "1": the Meshtastic logo, from before the logo files
++static const uint32_t logoCacheMagic = 0x31474c57;      // "WLG1"
++constexpr size_t maxLogoFile = 2 * 1024 * 1024;
++constexpr uint32_t maxLogoPixels = 1024 * 1024;
++
++enum LogoKind : uint8_t { eLogoCross, eLogoMeshtastic, eLogoFile };
++// the three places a logo is shown, boot screen, top bar and slider knob: the logo is fitted into the size
++// of the cross there
++static const uint16_t logoBox[3][2] = {{99, 68}, {30, 17}, {14, 8}};
++static const char *const builtinLogoNames[2] = {"Christian Cross.png", "Meshtastic.png"};
++
++static struct {
++    LogoKind kind = eLogoCross;
++    std::string name = builtinLogoNames[0]; // its file in /Logos
++    uint32_t fileSize = 0, fileCrc = 0;     // that file when it was taken (0: not seen on an SD card yet)
++    lv_image_dsc_t image[2][3] = {};        // eLogoFile: the file scaled for the three places, in image[set]
++    int set = 0;                            // a new logo goes in the other set: lvgl caches images by address
++} logo;
+ static lv_obj_t *logosLabel = nullptr;
+ 
+-static void loadLogos(void)
++static const lv_image_dsc_t *builtinLogo(LogoKind kind, int place)
+ {
+-    File file = fileSystem.open(logosFile, "r");
+-    if (file) {
+-        char on = '0';
+-        file.read((uint8_t *)&on, 1);
+-        file.close();
+-        meshtasticLogos = on == '1';
++    static const lv_image_dsc_t *const images[2][3] = {
++        {&img_meshtastic_boot_logo_image, &img_meshtastic_logo_image, &img_knob_logo_image},
++        {&img_original_meshtastic_boot_logo_image, &img_original_meshtastic_logo_image, &img_original_knob_logo_image}};
++    return images[kind == eLogoMeshtastic][place];
++}
++
++static const lv_image_dsc_t *logoImage(int place)
++{
++    return logo.kind == eLogoFile ? &logo.image[logo.set][place] : builtinLogo(logo.kind, place);
++}
++
++// "Christian Cross.png" is shown as "Christian Cross"
++static std::string logoTitle(const std::string &name)
++{
++    size_t dot = name.find_last_of('.');
++    return dot == std::string::npos || dot == 0 ? name : name.substr(0, dot);
++}
++
++static uint32_t logoCrc32(const uint8_t *data, size_t len, uint32_t crc = 0)
++{
++    crc = ~crc;
++    while (len--) {
++        crc ^= *data++;
++        for (int k = 0; k < 8; k++)
++            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1)));
+     }
++    return ~crc;
+ }
+ 
+-static void saveLogos(void)
++static void putBe32(std::vector<uint8_t> &v, uint32_t x)
+ {
+-    fileSystem.mkdir("/prefs");
+-    File file = fileSystem.open(logosFile, "w");
+-    if (!file) {
+-        ILOG_ERROR("cannot write %s", logosFile);
+-        return;
++    v.insert(v.end(), {(uint8_t)(x >> 24), (uint8_t)(x >> 16), (uint8_t)(x >> 8), (uint8_t)x});
++}
++
++/**
++ * @brief a built-in logo's boot screen image as a PNG file (RGBA, deflate without compression)
++ */
++static std::vector<uint8_t> builtinLogoPng(LogoKind kind)
++{
++    const lv_image_dsc_t *img = builtinLogo(kind, 0);
++    const uint32_t w = img->header.w, h = img->header.h, pitch = img->header.stride / 2;
++    const uint16_t *rgb = (const uint16_t *)img->data;
++    const uint8_t *alpha = img->data + img->header.stride * h;
++    std::vector<uint8_t> raw;
++    raw.reserve((w * 4 + 1) * h);
++    for (uint32_t y = 0; y < h; y++) {
++        raw.push_back(0); // no filter
++        for (uint32_t x = 0; x < w; x++) {
++            uint16_t c = rgb[y * pitch + x];
++            uint8_t r = c >> 11, g = (c >> 5) & 0x3f, b = c & 0x1f;
++            raw.insert(raw.end(), {(uint8_t)(r << 3 | r >> 2), (uint8_t)(g << 2 | g >> 4), (uint8_t)(b << 3 | b >> 2),
++                                   alpha[y * pitch + x]});
++        }
+     }
+-    file.write((const uint8_t *)(meshtasticLogos ? "1\n" : "0\n"), 2);
+-    file.close();
++
++    std::vector<uint8_t> png = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
++    auto chunk = [&png](const char *type, const std::vector<uint8_t> &data) {
++        putBe32(png, data.size());
++        size_t start = png.size();
++        png.insert(png.end(), type, type + 4);
++        png.insert(png.end(), data.begin(), data.end());
++        putBe32(png, logoCrc32(&png[start], png.size() - start));
++    };
++    std::vector<uint8_t> header;
++    putBe32(header, w);
++    putBe32(header, h);
++    header.insert(header.end(), {8, 6, 0, 0, 0}); // 8 bits RGBA
++    chunk("IHDR", header);
++
++    std::vector<uint8_t> z = {0x78, 0x01};
++    for (size_t pos = 0; pos < raw.size();) {
++        size_t n = std::min<size_t>(raw.size() - pos, 0xffff);
++        z.insert(z.end(), {(uint8_t)(pos + n == raw.size()), (uint8_t)n, (uint8_t)(n >> 8), (uint8_t)~n, (uint8_t)(~n >> 8)});
++        z.insert(z.end(), raw.begin() + pos, raw.begin() + pos + n);
++        pos += n;
++    }
++    uint32_t a = 1, b = 0;
++    for (uint8_t c : raw) {
++        a = (a + c) % 65521;
++        b = (b + a) % 65521;
++    }
++    putBe32(z, b << 16 | a);
++    chunk("IDAT", z);
++    chunk("IEND", {});
++    return png;
++}
++
++// a decoded logo: 4 bytes a pixel, R G B A
++struct LogoPixels {
++    const uint8_t *data = nullptr;
++    uint32_t w = 0, h = 0, stride = 0;
++    lv_draw_buf_t *png = nullptr;
++    uint8_t *jpeg = nullptr;
++    ~LogoPixels()
++    {
++        if (png)
++            lv_draw_buf_destroy(png);
++        if (jpeg)
++            lv_free(jpeg);
++    }
++};
++
++struct LogoJpeg {
++    const uint8_t *in;
++    size_t size, pos;
++    uint8_t *out;
++    uint32_t w, h;
++};
++
++static size_t logoJpegInput(JDEC *jd, uint8_t *buf, size_t len)
++{
++    LogoJpeg *j = (LogoJpeg *)jd->device;
++    len = std::min(len, j->size - j->pos);
++    if (buf)
++        memcpy(buf, j->in + j->pos, len);
++    j->pos += len;
++    return len;
++}
++
++static int logoJpegOutput(JDEC *jd, void *bitmap, JRECT *rect)
++{
++    LogoJpeg *j = (LogoJpeg *)jd->device;
++    const uint8_t *bgr = (const uint8_t *)bitmap; // lvgl's tjpgd outputs BGR
++    for (uint32_t y = rect->top; y <= rect->bottom; y++)
++        for (uint32_t x = rect->left; x <= rect->right; x++, bgr += 3)
++            if (x < j->w && y < j->h) {
++                uint8_t *p = j->out + (y * j->w + x) * 4;
++                p[0] = bgr[2];
++                p[1] = bgr[1];
++                p[2] = bgr[0];
++                p[3] = 255;
++            }
++    return 1;
++}
++
++static bool decodeLogo(const uint8_t *data, size_t size, LogoPixels &px, const char *&error)
++{
++    if (size >= 24 && memcmp(data, "\x89PNG", 4) == 0) {
++        unsigned w = (data[16] << 24) | (data[17] << 16) | (data[18] << 8) | data[19];
++        unsigned h = (data[20] << 24) | (data[21] << 16) | (data[22] << 8) | data[23];
++        if ((uint64_t)w * h > maxLogoPixels) {
++            error = _("PNG too large, max 1 megapixel");
++            return false;
++        }
++        if (lodepng_decode32((unsigned char **)&px.png, &w, &h, data, size) != 0 || !px.png) {
++            error = _("invalid PNG");
++            return false;
++        }
++        px.data = px.png->data;
++        px.w = w;
++        px.h = h;
++        px.stride = px.png->header.stride;
++        return true;
++    }
++    if (size < 4 || data[0] != 0xff || data[1] != 0xd8) {
++        error = _("not a PNG or JPEG");
++        return false;
++    }
++    constexpr size_t poolSize = 8192;
++    void *pool = lv_malloc(poolSize);
++    if (!pool) {
++        error = _("out of memory");
++        return false;
++    }
++    LogoJpeg j{data, size, 0, nullptr, 0, 0};
++    JDEC jd;
++    bool ok = false;
++    if (jd_prepare(&jd, logoJpegInput, pool, poolSize, &j) != JDR_OK) {
++        error = _("unsupported JPEG (progressive?)");
++    } else {
++        // the decoder shrinks it by up to 1/8 as long as it stays bigger than the boot screen's logo
++        uint8_t scale = 0;
++        while (scale < 3 && (jd.width >> (scale + 1)) >= logoBox[0][0] && (jd.height >> (scale + 1)) >= logoBox[0][1])
++            scale++;
++        j.w = (jd.width + (1 << scale) - 1) >> scale;
++        j.h = (jd.height + (1 << scale) - 1) >> scale;
++        if ((uint64_t)j.w * j.h > maxLogoPixels) {
++            error = _("JPEG too large");
++        } else if (!(j.out = px.jpeg = (uint8_t *)lv_malloc(j.w * j.h * 4))) {
++            error = _("out of memory");
++        } else {
++            lv_memzero(j.out, j.w * j.h * 4);
++            if (jd_decomp(&jd, logoJpegOutput, scale) != JDR_OK) {
++                error = _("JPEG decoding failed");
++            } else {
++                px.data = px.jpeg;
++                px.w = j.w;
++                px.h = j.h;
++                px.stride = j.w * 4;
++                ok = true;
++            }
++        }
++    }
++    lv_free(pool);
++    return ok;
++}
++
++static void freeLogoImage(lv_image_dsc_t &dsc)
++{
++    if (dsc.data) {
++        lv_image_cache_drop(&dsc);
++        lv_free((void *)dsc.data);
++    }
++    dsc = {};
++}
++
++/**
++ * @brief the logo fitted into boxW x boxH (keeping its shape, smaller ones grow too) as RGB565A8 in dsc,
++ *        each pixel the average of the pixels it covers
++ */
++static bool scaleLogo(const LogoPixels &px, uint32_t boxW, uint32_t boxH, lv_image_dsc_t &dsc)
++{
++    uint32_t w, h;
++    if ((uint64_t)px.w * boxH > (uint64_t)px.h * boxW) {
++        w = boxW;
++        h = std::max<uint32_t>(1, (uint64_t)px.h * boxW / px.w);
++    } else {
++        h = boxH;
++        w = std::max<uint32_t>(1, (uint64_t)px.w * boxH / px.h);
++    }
++    uint8_t *out = (uint8_t *)lv_malloc(w * h * 3);
++    if (!out)
++        return false;
++    uint16_t *rgb = (uint16_t *)out;
++    uint8_t *alpha = out + w * h * 2;
++    for (uint32_t dy = 0; dy < h; dy++) {
++        uint32_t y0 = (uint64_t)dy * px.h / h, y1 = std::max<uint32_t>(y0 + 1, (uint64_t)(dy + 1) * px.h / h);
++        for (uint32_t dx = 0; dx < w; dx++) {
++            uint32_t x0 = (uint64_t)dx * px.w / w, x1 = std::max<uint32_t>(x0 + 1, (uint64_t)(dx + 1) * px.w / w);
++            uint64_t r = 0, g = 0, b = 0, a = 0;
++            for (uint32_t y = y0; y < y1; y++) {
++                const uint8_t *p = px.data + (size_t)y * px.stride + x0 * 4;
++                for (uint32_t x = x0; x < x1; x++, p += 4) {
++                    r += p[0] * p[3];
++                    g += p[1] * p[3];
++                    b += p[2] * p[3];
++                    a += p[3];
++                }
++            }
++            uint32_t n = (x1 - x0) * (y1 - y0);
++            rgb[dy * w + dx] = a ? ((r / a) >> 3) << 11 | ((g / a) >> 2) << 5 | ((b / a) >> 3) : 0;
++            alpha[dy * w + dx] = a / n;
++        }
++    }
++    dsc = {};
++    dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
++    dsc.header.cf = LV_COLOR_FORMAT_RGB565A8;
++    dsc.header.w = w;
++    dsc.header.h = h;
++    dsc.header.stride = w * 2;
++    dsc.data_size = w * h * 3;
++    dsc.data = out;
++    return true;
+ }
+ 
+ /**
+- * @brief puts the chosen logos everywhere that exists by now (the boot screen comes first, the rest later)
++ * @brief puts the chosen logo everywhere that exists by now (the boot screen comes first, the rest later)
+  */
+ static void applyLogos(void)
+ {
+-    // the boot logo only when it's one of these two, not a boot image of its own from the file system
++    // the boot logo only when it's ours, not a boot image of its own from the file system
+     const void *boot = lv_image_get_src(objects.boot_logo);
+-    if (boot == &img_meshtastic_boot_logo_image || boot == &img_original_meshtastic_boot_logo_image)
+-        lv_image_set_src(objects.boot_logo,
+-                         meshtasticLogos ? &img_original_meshtastic_boot_logo_image : &img_meshtastic_boot_logo_image);
+-    if (objects.meshtastic_image)
+-        lv_image_set_src(objects.meshtastic_image,
+-                         meshtasticLogos ? &img_original_meshtastic_logo_image : &img_meshtastic_logo_image);
++    if (boot == &img_meshtastic_boot_logo_image || boot == &img_original_meshtastic_boot_logo_image ||
++        boot == &logo.image[0][0] || boot == &logo.image[1][0])
++        lv_image_set_src(objects.boot_logo, logoImage(0));
++    // a logo file keeps its colours; the built-in logos take the colour of the theme there
++    bool ownColours = logo.kind == eLogoFile;
++    if (objects.meshtastic_image) {
++        lv_image_set_src(objects.meshtastic_image, logoImage(1));
++        if (ownColours)
++            lv_obj_set_style_image_recolor_opa(objects.meshtastic_image, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        else
++            lv_obj_remove_local_style_prop(objects.meshtastic_image, LV_STYLE_IMAGE_RECOLOR_OPA, LV_PART_MAIN | LV_STATE_DEFAULT);
++    }
+     for (lv_obj_t *slider : {objects.frequency_slot_slider, objects.brightness_slider})
+-        if (slider)
+-            lv_obj_set_style_bg_image_src(slider, meshtasticLogos ? &img_original_knob_logo_image : &img_knob_logo_image,
+-                                          LV_PART_KNOB | LV_STATE_DEFAULT);
++        if (slider) {
++            lv_obj_set_style_bg_image_src(slider, logoImage(2), LV_PART_KNOB | LV_STATE_DEFAULT);
++            lv_obj_set_style_bg_image_recolor_opa(slider, ownColours ? 0 : 255, LV_PART_KNOB | LV_STATE_DEFAULT);
++        }
+     if (logosLabel)
+-        lv_label_set_text(logosLabel, meshtasticLogos ? _("Logo: Meshtastic") : _("Logo: Christian cross"));
++        lv_label_set_text_fmt(logosLabel, _("Logo: %s"), logoTitle(logo.name).c_str());
++}
++
++/**
++ * @brief makes the logo the chosen one and shows it; images: its three images (eLogoFile), taken over
++ */
++static void setLogo(LogoKind kind, const std::string &name, uint32_t fileSize, uint32_t fileCrc, lv_image_dsc_t *images)
++{
++    int old = logo.set;
++    logo.set = !old;
++    for (int i = 0; i < 3; i++)
++        logo.image[logo.set][i] = images ? images[i] : lv_image_dsc_t{};
++    logo.kind = kind;
++    logo.name = name;
++    logo.fileSize = fileSize;
++    logo.fileCrc = fileCrc;
++    applyLogos();
++    for (int i = 0; i < 3; i++)
++        freeLogoImage(logo.image[old][i]);
++}
++
++/**
++ * @brief the chosen logo, its file's size and checksum and its images, on flash for the next boot
++ */
++static void saveLogo(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(logoCacheFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", logoCacheFile);
++        return;
++    }
++    uint8_t head[6] = {0, 0, 0, 0, logo.kind, (uint8_t)std::min<size_t>(logo.name.size(), 255)};
++    memcpy(head, &logoCacheMagic, 4);
++    file.write(head, sizeof(head));
++    file.write((const uint8_t *)logo.name.data(), head[5]);
++    file.write((const uint8_t *)&logo.fileSize, 4);
++    file.write((const uint8_t *)&logo.fileCrc, 4);
++    if (logo.kind == eLogoFile)
++        for (const lv_image_dsc_t &dsc : logo.image[logo.set]) {
++            uint16_t size[2] = {(uint16_t)dsc.header.w, (uint16_t)dsc.header.h};
++            file.write((const uint8_t *)size, sizeof(size));
++            file.write(dsc.data, dsc.data_size);
++        }
++    file.close();
++    fileSystem.remove(oldLogosFile);
++}
++
++static void loadLogos(void)
++{
++    File file = fileSystem.open(logoCacheFile, "r");
++    if (!file) {
++        file = fileSystem.open(oldLogosFile, "r");
++        if (file) {
++            char on = '0';
++            file.read((uint8_t *)&on, 1);
++            file.close();
++            if (on == '1')
++                setLogo(eLogoMeshtastic, builtinLogoNames[1], 0, 0, nullptr);
++        }
++        return;
++    }
++    auto read = [&file](void *buf, size_t len) { return file.read((uint8_t *)buf, len) == len; };
++    uint8_t head[6];
++    uint32_t magic, fileSize, fileCrc;
++    char name[256];
++    lv_image_dsc_t images[3] = {};
++    bool ok = read(head, sizeof(head)) && (memcpy(&magic, head, 4), magic == logoCacheMagic) && head[4] <= eLogoFile &&
++              read(name, head[5]) && read(&fileSize, 4) && read(&fileCrc, 4);
++    for (int i = 0; ok && head[4] == eLogoFile && i < 3; i++) {
++        uint16_t size[2];
++        ok = read(size, sizeof(size)) && size[0] && size[1] && size[0] <= logoBox[i][0] && size[1] <= logoBox[i][1];
++        uint8_t *data = ok ? (uint8_t *)lv_malloc(size[0] * size[1] * 3) : nullptr;
++        ok = data && read(data, size[0] * size[1] * 3);
++        if (data) {
++            images[i].header.magic = LV_IMAGE_HEADER_MAGIC;
++            images[i].header.cf = LV_COLOR_FORMAT_RGB565A8;
++            images[i].header.w = size[0];
++            images[i].header.h = size[1];
++            images[i].header.stride = size[0] * 2;
++            images[i].data_size = size[0] * size[1] * 3;
++            images[i].data = data;
++        }
++    }
++    file.close();
++    if (ok) {
++        setLogo((LogoKind)head[4], std::string(name, head[5]), fileSize, fileCrc, head[4] == eLogoFile ? images : nullptr);
++    } else {
++        ILOG_ERROR("invalid %s", logoCacheFile);
++        for (lv_image_dsc_t &dsc : images)
++            freeLogoImage(dsc);
++    }
++}
++
++static uint8_t *readLogoFile(const std::string &name, size_t &size, const char *&error)
++{
++    IStorage *sd = sdCard();
++    if (!sd) {
++        error = _("no SD card");
++        return nullptr;
++    }
++    std::unique_ptr<IFile> file = sd->open((std::string(logosDir) + "/" + name).c_str(), OpenMode::Read);
++    if (!file) {
++        error = _("cannot open file");
++        return nullptr;
++    }
++    size = file->size();
++    if (size == 0 || size > maxLogoFile) {
++        error = size ? _("file too large, max 2 MB") : _("empty file");
++        return nullptr;
++    }
++    uint8_t *data = (uint8_t *)lv_malloc(size);
++    if (!data) {
++        error = _("out of memory");
++    } else if (file->read(data, size) != (int32_t)size) {
++        error = _("cannot read file");
++        lv_free(data);
++        data = nullptr;
++    }
++    return data;
++}
++
++/**
++ * @brief makes the logo in file name (data, size bytes) the chosen one: one of the built-in logos when it's
++ *        their file, as written by writeBuiltinLogos (their small images are drawn by hand), else scaled
++ */
++static bool takeLogo(const std::string &name, const uint8_t *data, size_t size, const char *&error)
++{
++    uint32_t crc = logoCrc32(data, size);
++    for (LogoKind kind : {eLogoCross, eLogoMeshtastic}) {
++        std::vector<uint8_t> png = builtinLogoPng(kind);
++        if (png.size() == size && memcmp(png.data(), data, size) == 0) {
++            setLogo(kind, name, size, crc, nullptr);
++            return true;
++        }
++    }
++    LogoPixels px;
++    if (!decodeLogo(data, size, px, error))
++        return false;
++    lv_image_dsc_t images[3] = {};
++    for (int i = 0; i < 3; i++)
++        if (!scaleLogo(px, logoBox[i][0], logoBox[i][1], images[i])) {
++            for (lv_image_dsc_t &dsc : images)
++                freeLogoImage(dsc);
++            error = _("out of memory");
++            return false;
++        }
++    setLogo(eLogoFile, name, size, crc, images);
++    return true;
++}
++
++/**
++ * @brief /Logos on the SD card with the built-in logos in it, when there is no /Logos
++ */
++static void makeLogosDir(void)
++{
++    IStorage *sd = sdCard();
++    if (!sd || sd->exists(logosDir))
++        return;
++    if (!sd->mkdir(logosDir)) {
++        ILOG_ERROR("cannot make %s", logosDir);
++        return;
++    }
++    for (LogoKind kind : {eLogoCross, eLogoMeshtastic}) {
++        std::vector<uint8_t> png = builtinLogoPng(kind);
++        std::string path = std::string(logosDir) + "/" + builtinLogoNames[kind];
++        std::unique_ptr<IFile> file = sd->open(path.c_str(), OpenMode::Write);
++        if (!file || file->write(png.data(), png.size()) != (int32_t)png.size())
++            ILOG_ERROR("cannot write %s", path.c_str());
++    }
++    ILOG_INFO("made %s with the built-in logos", logosDir);
+ }
+ 
+ /**
+- * @brief "Logo: Christian cross / Meshtastic" entry below "Clock in UI" in the settings
++ * @brief an SD card is there: makes /Logos when it's missing, and takes the chosen logo again when its file
++ *        on the card has changed (another picture under the same name)
++ */
++static void syncSdLogos(void)
++{
++    makeLogosDir();
++    std::string path = std::string(logosDir) + "/" + logo.name;
++    if (!sdCard() || !sdCard()->exists(path.c_str()))
++        return;
++    size_t size = 0;
++    const char *error = nullptr;
++    uint8_t *data = readLogoFile(logo.name, size, error);
++    if (!data) {
++        ILOG_WARN("logo %s: %s", logo.name.c_str(), error);
++        return;
++    }
++    if (size != logo.fileSize || logoCrc32(data, size) != logo.fileCrc) {
++        if (takeLogo(logo.name, data, size, error)) {
++            ILOG_INFO("logo %s taken from the SD card", logo.name.c_str());
++            saveLogo();
++        } else {
++            ILOG_WARN("logo %s: %s", logo.name.c_str(), error);
++        }
++    }
++    lv_free(data);
++}
++
++static std::vector<std::string> listLogoFiles(void)
++{
++    std::vector<std::string> files;
++    IStorage *sd = sdCard();
++    if (!sd)
++        return files;
++    sd->list(logosDir, [&files](const char *name, bool isDir) {
++        std::string ext = lowercaseExtension(name);
++        if (!isDir && name[0] != '.' && (ext == "png" || ext == "jpg" || ext == "jpeg"))
++            files.push_back(name);
++    });
++    std::sort(files.begin(), files.end());
++    return files;
++}
++
++// the logo page of the settings: the logos in a roller, the selected one beside it as on the boot screen
++static struct {
++    lv_obj_t *button; // "Logo: ..." in the settings
++    lv_obj_t *panel;
++    lv_obj_t *roller;
++    lv_obj_t *preview;
++    lv_obj_t *info;
++    lv_obj_t *focusChain[2];        // Cancel, OK
++    std::vector<std::string> names; // the logos in the roller, their files in /Logos
++    bool onCard;                    // false: no logos on an SD card, the built-in ones
++    lv_image_dsc_t previewImage[2]; // the preview in one, the next one in the other (lvgl caches by address)
++    int previewSet;
++} logoPage;
++
++static const char *logoPageInfo(void)
++{
++    return logoPage.onCard ? _("PNG or JPEG files in /Logos on the SD card")
++           : sdCard()      ? _("No logos in /Logos on the SD card, the built-in ones")
++                           : _("No SD card, the built-in logos");
++}
++
++/**
++ * @brief shows the roller's selected logo beside it, or why it can't be shown
++ */
++static void previewLogo(void)
++{
++    uint32_t i = lv_roller_get_selected(logoPage.roller);
++    if (i >= logoPage.names.size())
++        return;
++    lv_label_set_text(logoPage.info, logoPageInfo());
++    if (!logoPage.onCard) {
++        lv_image_set_src(logoPage.preview, builtinLogo(i ? eLogoMeshtastic : eLogoCross, 0));
++        return;
++    }
++    int old = logoPage.previewSet;
++    lv_image_dsc_t &dsc = logoPage.previewImage[!old];
++    size_t size = 0;
++    const char *error = nullptr;
++    uint8_t *data = readLogoFile(logoPage.names[i], size, error);
++    LogoPixels px;
++    if (data && decodeLogo(data, size, px, error) && scaleLogo(px, logoBox[0][0], logoBox[0][1], dsc)) {
++        lv_image_set_src(logoPage.preview, &dsc);
++        logoPage.previewSet = !old;
++        freeLogoImage(logoPage.previewImage[old]);
++    } else {
++        lv_image_set_src(logoPage.preview, nullptr);
++        freeLogoImage(logoPage.previewImage[old]);
++        lv_label_set_text(logoPage.info, error ? error : _("out of memory"));
++    }
++    if (data)
++        lv_free(data);
++}
++
++/**
++ * @brief "Logo: <name>" entry below "Clock in UI" in the settings; it opens the logo page
+  */
+ void TFTView_320x240::createLogoSetting(void)
+ {
+     lv_obj_t *clockButton = lv_obj_get_parent(clockInUiLabel);
+-    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(clockButton));
++    lv_obj_t *btn = logoPage.button = lv_button_create(lv_obj_get_parent(clockButton));
+     lv_obj_set_size(btn, LV_PCT(95), 30);
+     add_style_settings_button_style(btn);
+     lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
+     lv_obj_move_to_index(btn, lv_obj_get_index(clockButton) + 1);
+ 
+     logosLabel = lv_label_create(btn);
+@@ -1198,11 +1727,174 @@
+ 
+ void TFTView_320x240::ui_event_logo_button(lv_event_t *e)
+ {
+-    if (THIS->activeSettings != eNone)
+-        return;
+-    meshtasticLogos = !meshtasticLogos;
+-    saveLogos();
+-    applyLogos();
++    if (THIS->activeSettings == eNone)
++        THIS->showLogoPage();
++}
++
++/**
++ * @brief logo page: the logos in a roller (Up / Down), the selected one beside it, Cancel and OK
++ */
++void TFTView_320x240::createLogoPage(void)
++{
++    lv_obj_t *panel = lv_obj_create(objects.main_screen);
++    logoPage.panel = panel;
++    lv_obj_set_size(panel, 250, 212);
++    lv_obj_set_align(panel, LV_ALIGN_TOP_MID);
++    lv_obj_set_pos(panel, lv_pct(6), 26); // centered next to the control row on the left
++    addToControlRowLayout(panel);
++    lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_settings_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(panel, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_opa(panel, 255, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 8, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("Logo"));
++    lv_obj_set_pos(title, 0, 0);
++
++    // the roller: Enter is OK, Esc is Cancel, Left / Right go to the buttons
++    lv_obj_t *roller = logoPage.roller = lv_roller_create(panel);
++    lv_obj_set_pos(roller, 0, 22);
++    lv_obj_set_size(roller, 118, 134);
++    lv_obj_set_style_pad_hor(roller, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_font(roller, &ui_font_montserrat_14, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_font(roller, &ui_font_montserrat_14, LV_PART_SELECTED | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(
++        roller, [](lv_event_t *e) { previewLogo(); }, LV_EVENT_VALUE_CHANGED, NULL);
++    lv_obj_add_event_cb(
++        roller,
++        [](lv_event_t *e) {
++            uint32_t key = lv_event_get_key(e);
++            lv_event_t click = {.code = LV_EVENT_CLICKED};
++            if (key == LV_KEY_ESC)
++                ui_event_cancel(&click);
++            else if (key == LV_KEY_ENTER)
++                ui_event_ok(&click);
++            else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)
++                lv_group_focus_obj(logoPage.focusChain[key == LV_KEY_RIGHT]);
++            else
++                return;
++            lv_event_stop_processing(e);
++        },
++        (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++
++    logoPage.preview = lv_image_create(panel);
++    lv_obj_set_pos(logoPage.preview, 124 + (106 - logoBox[0][0]) / 2, 26);
++    lv_obj_set_size(logoPage.preview, logoBox[0][0], logoBox[0][1]);
++    lv_image_set_inner_align(logoPage.preview, LV_IMAGE_ALIGN_CENTER);
++
++    logoPage.info = lv_label_create(panel);
++    lv_obj_set_pos(logoPage.info, 124, 100);
++    lv_obj_set_width(logoPage.info, 106);
++    lv_label_set_long_mode(logoPage.info, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(logoPage.info, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    // on the buttons Left / Right go along them, Up goes back to the roller and Esc is Cancel
++    auto keyEvent = [](lv_event_t *e) {
++        lv_obj_t *obj = lv_event_get_target_obj(e);
++        uint32_t key = lv_event_get_key(e);
++        lv_event_t click = {.code = LV_EVENT_CLICKED};
++        if (key == LV_KEY_ESC)
++            ui_event_cancel(&click);
++        else if (key == LV_KEY_UP)
++            lv_group_focus_obj(logoPage.roller);
++        else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT)
++            lv_group_focus_obj(key == LV_KEY_LEFT && obj == logoPage.focusChain[0] ? logoPage.roller
++                                                                                   : logoPage.focusChain[key == LV_KEY_RIGHT]);
++        else
++            return;
++        lv_event_stop_processing(e);
++    };
++    auto button = [panel, keyEvent](const char *text, int32_t x, lv_event_cb_t cb) {
++        lv_obj_t *btn = lv_btn_create(panel);
++        lv_obj_set_pos(btn, x, 162);
++        lv_obj_set_size(btn, 70, 30);
++        lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_t *label = lv_label_create(btn);
++        lv_label_set_text(label, text);
++        lv_obj_center(label);
++        lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++        lv_obj_add_event_cb(btn, keyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        return btn;
++    };
++    logoPage.focusChain[0] = button(_("Cancel"), 78, ui_event_cancel);
++    logoPage.focusChain[1] = button(_("OK"), 156, ui_event_ok);
++}
++
++/**
++ * @brief open the logo page with the logos in /Logos (made when it's missing), the chosen one selected
++ */
++void TFTView_320x240::showLogoPage(void)
++{
++    if (!logoPage.panel)
++        createLogoPage();
++
++    makeLogosDir();
++    logoPage.names = listLogoFiles();
++    logoPage.onCard = !logoPage.names.empty();
++    if (!logoPage.onCard)
++        logoPage.names = {builtinLogoNames[0], builtinLogoNames[1]};
++    std::string options;
++    uint32_t selected = 0;
++    for (size_t i = 0; i < logoPage.names.size(); i++) {
++        options += (i ? "\n" : "") + logoTitle(logoPage.names[i]);
++        if (logoPage.names[i] == logo.name)
++            selected = i;
++    }
++    lv_roller_set_options(logoPage.roller, options.c_str(), LV_ROLLER_MODE_NORMAL);
++    lv_roller_set_selected(logoPage.roller, selected, LV_ANIM_OFF);
++    previewLogo();
++
++    lv_obj_clear_flag(logoPage.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(logoPage.panel);
++    lv_group_focus_obj(logoPage.roller);
++    disablePanel(objects.controller_panel);
++    disablePanel(objects.tab_page_basic_settings);
++    activeSettings = eLogo;
++}
++
++/**
++ * @brief OK on the logo page: the selected logo becomes the chosen one; false (the page stays) when it can't
++ */
++static bool applyLogoChoice(void)
++{
++    uint32_t i = lv_roller_get_selected(logoPage.roller);
++    if (i >= logoPage.names.size())
++        return true;
++    if (!logoPage.onCard) {
++        setLogo(i ? eLogoMeshtastic : eLogoCross, logoPage.names[i], 0, 0, nullptr);
++    } else {
++        size_t size = 0;
++        const char *error = nullptr;
++        uint8_t *data = readLogoFile(logoPage.names[i], size, error);
++        bool ok = data && takeLogo(logoPage.names[i], data, size, error);
++        if (data)
++            lv_free(data);
++        if (!ok) {
++            lv_label_set_text(logoPage.info, error ? error : _("out of memory"));
++            return false;
++        }
++    }
++    saveLogo();
++    return true;
++}
++
++/**
++ * @brief close the logo page, back to its entry in the settings
++ */
++static void closeLogoPage(void)
++{
++    lv_obj_add_flag(logoPage.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_image_set_src(logoPage.preview, nullptr);
++    for (lv_image_dsc_t &dsc : logoPage.previewImage)
++        freeLogoImage(dsc);
++    lv_group_focus_obj(logoPage.button);
+ }
+ 
+ static bool customColorsSaved = false; // true if a custom palette exists on flash
+@@ -34405,6 +35097,12 @@
+             closeBootText();
+             break;
+         }
++        case eLogo: {
++            if (!applyLogoChoice())
++                return;
++            closeLogoPage();
++            break;
++        }
+         default:
+             ILOG_ERROR("Unhandled ok event");
+             break;
+@@ -34543,6 +35241,10 @@
+             closeBootText();
+             break;
+         }
++        case TFTView_320x240::eLogo: {
++            closeLogoPage();
++            break;
++        }
+         default:
+             ILOG_ERROR("Unhandled cancel event");
+             break;
+@@ -37850,6 +38552,8 @@
+     if (!storage->hasSlot()) {
+         lv_obj_add_flag(objects.home_sd_card_button, LV_OBJ_FLAG_HIDDEN);
+         lv_obj_add_flag(objects.home_sd_card_label, LV_OBJ_FLAG_HIDDEN);
++        if (cardDetected)
++            syncSdLogos();
+         return cardDetected;
+     }
+ 
+@@ -37866,6 +38570,7 @@
+         Themes::recolorButton(objects.home_sd_card_button, true);
+         Themes::recolorText(objects.home_sd_card_label, true);
+         lv_obj_remove_state(objects.basic_settings_backup_restore_button, LV_STATE_DISABLED);
++        syncSdLogos();
+     } else {
+         cardDetected = false; // a poll must not paint stats over the error
+         switch (status) {
