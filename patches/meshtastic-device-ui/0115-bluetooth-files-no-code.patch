@@ -1,0 +1,213 @@
+--- a/include/comms/BtShare.h
++++ b/include/comms/BtShare.h
+@@ -12,7 +12,8 @@
+  * Bluetooth files: the SD card shared over Bluetooth Low Energy, with other T-Decks (the app's client)
+  * and with a web page in Chrome (Web Bluetooth). While the app is open the T-Deck is a GATT server
+  * with one service, visible under its own name; a client writes requests to RX and gets the answers as
+- * notifications of TX. A session starts with HELLO and the 6-digit code the server's screen shows.
++ * notifications of TX. A session starts with HELLO and the 6-digit code the server's screen shows (any
++ * code, an empty one too, when the server was started without a code).
+  *
+  * Packets: one op byte, then the fields, little endian. Paths are absolute, UTF-8.
+  *   HELLO   01 ver:u8 codeLen:u8 code name            -> 81 st ver:u8 maxPacket:u16 name
+@@ -116,7 +117,7 @@
+   public:
+     explicit Server(IStorage *(*storage)(void)) : sd(storage) {}
+     ~Server();
+-    // a new session (someone connected): asks for HELLO with this code
++    // a new session (someone connected): asks for HELLO with this code ("": any code goes)
+     void reset(const std::string &code);
+     // the biggest packet the link takes now (its MTU - 3), which HELLO tells the client
+     void setMaxPacket(size_t n) { maxPkt = n < 20 ? 20 : n; }
+--- a/source/comms/BtShare.cpp
++++ b/source/comms/BtShare.cpp
+@@ -215,7 +215,7 @@
+             return;
+         }
+         std::string given((const char *)p + 3, p[2]);
+-        if (given != code) {
++        if (!code.empty() && given != code) {
+             wrongCodes++;
+             authed = false;
+             status(op, eBadCode);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -25989,8 +25989,8 @@
+ // "Bluetooth": files over Bluetooth Low Energy, with other T-Decks and with the Bluetooth files web page
+ // (Chrome). While it's open the T-Deck takes Bluetooth over from Meshtastic (the phone's link pauses, and
+ // comes back when it closes) and is visible under its name; whoever wants its files gives the code on its
+-// screen (made at the first start after a restart). The home page lists the T-Decks nearby; Enter on one
+-// asks for its code and connects, and then two panes show this SD card on the left and that one on the
++// screen (made at the first start after a restart), unless it was started without a code. The home page
++// lists the T-Decks nearby; Enter on one connects (without a code first, then asking for it when needed), and then two panes show this SD card on the left and that one on the
+ // right: C copies the file at the cursor into the other pane's folder. The work is done in slices on
+ // the UI task, as the SD card shares its bus with the screen and the radio. In the simulator there's no
+ // Bluetooth, but a simulated T-Deck nearby (WSHTF-SIM, code 123456) that serves this SD card's folder
+@@ -26010,7 +26010,7 @@
+ };
+ 
+ static struct {
+-    lv_obj_t *button, *panel, *home, *browse, *title, *text, *startBtn, *codeTitle, *codeLabel, *peerList, *status, *keys;
++    lv_obj_t *button, *panel, *home, *browse, *title, *text, *startBtn, *openBtn, *codeTitle, *codeLabel, *peerList, *status, *keys;
+     lv_obj_t *path[2], *list[2], *copy, *bStatus, *bInfo;
+     lv_timer_t *timer;
+     bts::Link *link;
+@@ -26018,6 +26018,7 @@
+     bts::Client client;
+     BtStage stage;
+     std::string code, myName, typed, peerId, peerName, confirm, select;
++    bool open;              // started without a code: whoever connects gets in
+     bool renaming;          // typing a new name for the entry at the cursor
+     std::string renameText; // the name typed so far
+     std::map<std::string, std::string> codes; // the codes that worked, by T-Deck
+@@ -26257,8 +26258,9 @@
+     switch (btApp.stage) {
+     case eBtAsk:
+         text = _("Shares files on the SD card over Bluetooth, with other T-Decks and with the Bluetooth files web "
+-                 "page in Chrome. Meshtastic's Bluetooth link to the phone pauses while this is open.");
+-        keys = _("Enter starts, Esc goes back");
++                 "page in Chrome. Meshtastic's Bluetooth link to the phone pauses while this is open. Without a "
++                 "code anyone nearby gets in.");
++        keys = _("Enter starts with a code, N without, Esc goes back");
+         break;
+     case eBtStarting:
+         text = btApp.link->state() == bts::Link::eFailed ? _("Bluetooth can't start") : _("Starting Bluetooth...");
+@@ -26281,7 +26283,7 @@
+         lv_snprintf(t, sizeof(t), _("Visible as %s"), btApp.myName.c_str());
+         text = t;
+         codeTitle = _("Code:");
+-        code = btApp.code;
++        code = btApp.open ? _("none") : btApp.code;
+         keys = btApp.stage == eBtConnecting ? _("Esc stops") : _("Enter connects, R looks again, Esc closes");
+         break;
+     }
+@@ -26290,6 +26292,7 @@
+     lv_obj_set_width(btApp.text, codeTitle.empty() ? lv_obj_get_width(btApp.panel) - 16 : lv_obj_get_width(btApp.panel) - 110);
+     lv_obj_set_flag(btApp.peerList, LV_OBJ_FLAG_HIDDEN, !listShown);
+     lv_obj_set_flag(btApp.startBtn, LV_OBJ_FLAG_HIDDEN, btApp.stage != eBtAsk);
++    lv_obj_set_flag(btApp.openBtn, LV_OBJ_FLAG_HIDDEN, btApp.stage != eBtAsk);
+     btSetText(btApp.text, text);
+     btSetText(btApp.codeTitle, codeTitle);
+     btSetText(btApp.codeLabel, code);
+@@ -26307,7 +26310,14 @@
+     btRefresh();
+ }
+ 
+-// the T-Deck at the cursor: connects with the code that worked before, or asks for it
++// what the server asks for: the code on the screen, or "" (any code) when started without one
++static std::string btServerCode(void)
++{
++    return btApp.open ? std::string() : btApp.code;
++}
++
++// the T-Deck at the cursor: connects with the code that worked before, or first without one (a T-Deck
++// started without a code lets it in; one that wants a code says so, and then it's asked for)
+ static void btPick(void)
+ {
+     if (btApp.peers.empty())
+@@ -26316,13 +26326,7 @@
+     btApp.peerId = p.id;
+     btApp.peerName = p.name;
+     auto it = btApp.codes.find(p.id);
+-    if (it == btApp.codes.end()) {
+-        btApp.typed.clear();
+-        btApp.stage = eBtCode;
+-        btRefresh();
+-        return;
+-    }
+-    btApp.typed = it->second;
++    btApp.typed = it == btApp.codes.end() ? std::string() : it->second;
+     btApp.link->scan(false);
+     btApp.client.start(btApp.link, btApp.peerId, btApp.typed, btApp.myName);
+     btApp.stage = eBtConnecting;
+@@ -26340,10 +26344,11 @@
+     btPick();
+ }
+ 
+-static void btBegin(void)
++static void btBegin(bool open)
+ {
+     if (btApp.stage != eBtAsk)
+         return;
++    btApp.open = open;
+     btApp.stage = eBtStarting;
+     btApp.link->begin(btApp.myName.c_str());
+     btRefresh();
+@@ -26364,7 +26369,7 @@
+     btApp.link->scan(false);
+     btApp.link->end();
+     if (btApp.server)
+-        btApp.server->reset(btApp.code); // drops what's half received
++        btApp.server->reset(btServerCode()); // drops what's half received
+     btApp.serverOn = false;
+     btApp.stage = eBtStopping;
+     btSetText(btApp.status, "");
+@@ -26639,7 +26644,7 @@
+         bool on = link->serverConnected();
+         if (on != btApp.serverOn) {
+             btApp.serverOn = on;
+-            btApp.server->reset(btApp.code);
++            btApp.server->reset(btServerCode());
+             if (!on && btApp.stage != eBtBrowse)
+                 btSetText(btApp.status, _("Disconnected"));
+         }
+@@ -26662,6 +26667,7 @@
+     btApp.client.poll(20);
+     if (btApp.stage == eBtConnecting) {
+         if (btApp.client.state() == bts::Client::eReady) {
++            btApp.codes[btApp.peerId] = btApp.typed; // "" too: that one needs no code
+             btApp.stage = eBtBrowse;
+             btApp.active = 0;
+             btApp.pane[1] = BtPane();
+@@ -26673,9 +26679,17 @@
+             btBrowseStatus(_("C copies, N renames, X deletes"), _("Enter opens, Esc disconnects"));
+             btRefresh();
+         } else if (btApp.client.state() == bts::Client::eFailed) {
+-            if (btApp.client.error() == bts::statusText(bts::eBadCode))
++            bool badCode = btApp.client.error() == bts::statusText(bts::eBadCode);
++            if (badCode)
+                 btApp.codes.erase(btApp.peerId);
+-            btHome(btApp.peerName + ": " + btApp.client.error());
++            if (badCode && btApp.typed.empty()) { // tried without a code: this one wants it
++                btApp.typed.clear();
++                btApp.stage = eBtCode;
++                btSetText(btApp.status, "");
++                btRefresh();
++            } else {
++                btHome(btApp.peerName + ": " + btApp.client.error());
++            }
+         }
+     } else if (btApp.stage == eBtBrowse) {
+         if (btApp.client.jobDone())
+@@ -26708,7 +26722,7 @@
+ }
+ 
+ /**
+- * @brief keys: on the home page up and down (the trackball, W S, K J) choose a T-Deck, Enter connects,
++ * @brief keys: on the first page Enter (S) starts with a code, N without; on the home page up and down (the trackball, W S, K J) choose a T-Deck, Enter connects,
+  *        R looks again; the code is typed in digits; in the panes as in USB copy: left and right choose
+  *        the pane, Enter opens, Backspace goes up, C copies (while copying: stops), R reads both again.
+  *        Esc (Q) goes back, and on the home page closes
+@@ -26722,8 +26736,10 @@
+     case eBtAsk:
+         if (esc)
+             btClose();
+-        else if (enter)
+-            btBegin();
++        else if (enter || k == 's')
++            btBegin(false);
++        else if (k == 'n')
++            btBegin(true);
+         break;
+     case eBtStarting:
+     case eBtHome:
+@@ -26975,7 +26991,8 @@
+     btApp.codeLabel = ecLabel(home, "", w - gap - codeW, 54, codeW);
+     lv_obj_set_style_text_font(btApp.codeLabel, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_text_color(btApp.codeLabel, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
+-    btApp.startBtn = kcButton(home, _("Start"), gap, 150, 90, bh, [](lv_event_t *e) { btBegin(); }, noKeys);
++    btApp.startBtn = kcButton(home, _("With code"), gap, 150, 110, bh, [](lv_event_t *e) { btBegin(false); }, noKeys);
++    btApp.openBtn = kcButton(home, _("No code"), 2 * gap + 110, 150, 100, bh, [](lv_event_t *e) { btBegin(true); }, noKeys);
+     btApp.peerList = btList(home, 2, gap, 76, w - 2 * gap, h - 76 - 44);
+     btApp.status = ecLabel(home, "", gap + 2, h - 40, w - 2 * gap - 4);
+     btApp.keys = ecLabel(home, "", gap + 2, h - gap - 14, w - 2 * gap - 4);

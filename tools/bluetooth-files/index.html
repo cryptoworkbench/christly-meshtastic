@@ -59,13 +59,13 @@ code { font-size: 13px; }
 <body>
 <main>
   <h1>Bluetooth Files</h1>
-  <p class="sub">A T-Deck's SD card over Bluetooth. Open the <b>Bluetooth</b> app on the T-Deck, press Start, then connect here. Needs Chrome or Edge (Android, Windows, Linux, macOS); iPhone browsers have no Web Bluetooth.</p>
+  <p class="sub">A T-Deck's SD card over Bluetooth. Open the <b>Bluetooth</b> app on the T-Deck, press <b>With code</b> or <b>No code</b>, then connect here (leave the code empty for <b>No code</b>). Needs Chrome or Edge (Android, Windows, Linux, macOS); iPhone browsers have no Web Bluetooth.</p>
 
   <div class="card" id="connectCard">
     <h2>Connect</h2>
     <div class="row">
       <button class="primary" id="connectBtn">Find T-Deck…</button>
-      <label>Code on its screen <input class="code" id="code" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000"></label>
+      <label>Code on its screen (if any) <input class="code" id="code" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="none"></label>
       <button id="disconnectBtn" class="hidden">Disconnect</button>
     </div>
     <p class="status" id="connStatus"></p>
@@ -173,7 +173,7 @@ function check(b) { if (b[1] !== 0) throw new Error(STATUS[b[1]] || 'Error ' + b
 $('connectBtn').onclick = async () => {
   if (!navigator.bluetooth) { setStatus($('connStatus'), 'This browser has no Web Bluetooth: use Chrome or Edge.', 'bad'); return; }
   const code = $('code').value.trim();
-  if (!/^\d{6}$/.test(code)) { setStatus($('connStatus'), 'First type the 6-digit code that the T-Deck shows.', 'bad'); $('code').focus(); return; }
+  if (code && !/^\d{6}$/.test(code)) { setStatus($('connStatus'), 'The code has 6 digits (or leave it empty for a T-Deck started without a code).', 'bad'); $('code').focus(); return; }
   try {
     setStatus($('connStatus'), 'Choose the T-Deck (WSHTF-…) in the list…');
     device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
@@ -195,7 +195,13 @@ $('connectBtn').onclick = async () => {
     cwd = '/';
     await refresh();
   } catch (err) {
-    setStatus($('connStatus'), err.message || String(err), 'bad');
+    const msg = err.message || String(err);
+    if (msg === STATUS[1] && !code) { // started with a code
+      setStatus($('connStatus'), 'This T-Deck wants a code: type the one on its screen, then connect again.', 'bad');
+      $('code').focus();
+    } else {
+      setStatus($('connStatus'), msg, 'bad');
+    }
     if (device && device.gatt.connected) device.gatt.disconnect();
   }
 };
