@@ -1,0 +1,510 @@
+--- a/include/comms/WuiServer.h
++++ b/include/comms/WuiServer.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <deque>
+ #include <string>
+ 
+ class IStorage;
+@@ -10,6 +11,8 @@
+  * port 80 (8080 when 80 is taken), served by a small server that does its work in slices on the UI task
+  * (poll), as the SD card shares its bus with the screen and the radio. A browser logs in with the code
+  * given to start (as the password of the browser's login, any user name, or once with ?k=<code>).
++ * Uploads are checked: GET /api/crc gives the CRC-32 of the copy on the card. The page also updates the
++ * firmware builds on the card (upload, check, rename the old build, delete the oldest)
+  * It also brings up the WiFi it runs on: a hotspot of its own (ESP32); WiFi that was already on (the
+  * firmware's, the simulator's computer) is used as it is and left alone
+  */
+@@ -38,4 +41,8 @@
+ // what it did last, for the screen ("Upload a.jpg 45%"); true once after it changed
+ bool activityChanged(void);
+ const std::string &activity(void);
++// what it did, a line for each file operation, the newest last, like a terminal (a progress line is
++// updated in place until it's done); opLogVersion changes with every change to it
++const std::deque<std::string> &opLog(void);
++uint32_t opLogVersion(void);
+ } // namespace wui
+--- a/source/comms/WuiServer.cpp
++++ b/source/comms/WuiServer.cpp
+@@ -14,6 +14,7 @@
+ #include <netinet/in.h>
+ #include <sys/socket.h>
+ #include <unistd.h>
++#include <deque>
+ #include <vector>
+ 
+ #if defined(ARCH_PORTDUINO)
+@@ -40,37 +41,53 @@
+ constexpr size_t maxHead = 8192;
+ constexpr uint32_t idleMs = 20000;     // a connection that does nothing this long is closed
+ constexpr size_t maxEntries = 20000;   // a folder is listed up to this many entries
++constexpr size_t maxLog = 60;          // the log keeps this many lines
+ [[maybe_unused]] const char *hostName = "wshtf"; // mDNS: http://wshtf.local
+ const char *partSuffix = ".wuipart";   // an upload goes into <name>.wuipart until it's all there
+ 
+-// the page: the folders of the SD card, uploads (also dropped files) one after the other with progress
++// the page: the folders of the SD card, uploads (also dropped files) one after the other with progress, each
++// checked with the CRC-32 of the copy on the card; the firmware update (upload, check, rename the old build,
++// delete the older ones); and a log of what it did
+ const char page[] = R"WUI(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>WSHTF WUI</title><style>
+ body{font:15px system-ui,sans-serif;margin:0;background:#1b1e23;color:#e6e6e6}
+-header{background:#23272e;padding:10px 14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;position:sticky;top:0}
++header{background:#23272e;padding:10px 14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;position:sticky;top:0;z-index:1}
+ h1{font-size:17px;margin:0 10px 0 0;color:#67ea94}
+ #free{color:#999;font-size:13px;margin-left:auto}
+ button,label.b{background:#216ad8;color:#fff;border:0;border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}
++button:disabled{opacity:.45;cursor:default}
+ #path{padding:10px 14px;word-break:break-all}#path a{color:#67ea94;text-decoration:none}
+ table{width:100%;border-collapse:collapse}td{padding:7px 14px;border-top:1px solid #2c3139;word-break:break-all}
+ tr:hover{background:#23272e}td.s{text-align:right;color:#999;white-space:nowrap;font-size:13px}
+ td.a{text-align:right;white-space:nowrap}td.a button{background:#3a4049;padding:4px 8px;margin-left:4px}
+ a.n{color:#e6e6e6;text-decoration:none}.dot{opacity:.55}#up{padding:0 14px;color:#999;font-size:13px}
+ progress{width:100%;height:8px}
+-#drop{display:none;position:fixed;inset:0;background:#216ad8cc;color:#fff;font-size:24px;align-items:center;justify-content:center}
++#drop{display:none;position:fixed;inset:0;background:#216ad8cc;color:#fff;font-size:24px;align-items:center;justify-content:center;z-index:2}
++details{margin:10px 14px;background:#23272e;border-radius:8px;padding:8px 12px}summary{cursor:pointer;color:#67ea94;font-weight:600}
++.fw{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px}.fw input[type=number]{width:6em;font:inherit;padding:4px}
++.note{color:#999;font-size:13px;margin:8px 0 0}#fwPlan{margin:8px 0 0;padding-left:22px;font-size:14px}
++.lh{margin:10px 14px 4px;color:#999;font-size:13px}
++#log{background:#0e1013;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;height:10em;overflow-y:auto;margin:0 14px 6px;padding:6px 10px;border:1px solid #2c3139;border-radius:6px;white-space:pre-wrap;word-break:break-all}
++#log .ok{color:#67ea94}#log .bad{color:#ff6b5e}#log .t{color:#666}
+ </style></head><body>
+ <header><h1>WSHTF &middot; SD card</h1><label class="b">Upload<input id="f" type="file" multiple hidden></label>
+ <button id="mk">New folder</button><button id="rf">Refresh</button><span id="free"></span></header>
++<details id="fwBox"><summary>Firmware update</summary>
++<p class="note">Update = <b>Upload</b> the .bin as <code>v&lt;N&gt; of WSHTF.bin</code> &rarr; <b>Check</b> it (CRC-32 of the copy on the card against the file) &rarr; <b>Rename</b> the old build to <code>v&lt;its number&gt; of WSHTF.bin</code> &rarr; <b>Delete</b> the older builds. <code>MESHTASTIC*.bin</code> files are never touched. Every step is written in the log below; a bad copy stops it before anything else changes.</p>
++<div class="fw"><input id="fwFile" type="file" accept=".bin"><label>Version v<input id="fwV" type="number" min="1"></label><button id="fwBtn" disabled>Update</button></div>
++<ol id="fwPlan"></ol></details>
++<div class="lh">Log</div><div id="log"></div>
+ <div id="path"></div><div id="up"></div><table><tbody id="t"></tbody></table><div id="drop">Drop files to upload</div>
+ <script>
+-let cwd='/',queue=[],busy=false,dc=0;
++let cwd='/',queue=[],busy=false,dc=0,root=[];
+ const $=i=>document.getElementById(i),J=(a,b)=>a=='/'?'/'+b:a+'/'+b,U=encodeURIComponent;
+ const E=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+ function sz(n){if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<3);return n.toFixed(1)+' '+u[i]}
++function log(t,c){const L=$('log'),d=document.createElement('div'),s=document.createElement('span');s.className='t';s.textContent=new Date().toTimeString().slice(0,8)+'  ';d.appendChild(s);d.appendChild(document.createTextNode(t));if(c)d.className=c;L.appendChild(d);while(L.childNodes.length>500)L.firstChild.remove();L.scrollTop=L.scrollHeight}
+ async function req(m,u){const r=await fetch(u,{method:m});if(!r.ok)throw new Error(await r.text()||r.statusText);return r}
+ async function info(){try{const j=await(await req('GET','/api/info')).json();$('free').textContent=j.total?sz(j.free)+' free of '+sz(j.total):''}catch(e){}}
+-async function load(d){try{const j=await(await req('GET','/api/list?path='+U(d))).json();cwd=j.path;show(j.entries,j.more)}
+-catch(e){alert(e.message);if(d!='/')load('/')}}
++async function load(d){try{const j=await(await req('GET','/api/list?path='+U(d))).json();cwd=j.path;show(j.entries,j.more);if(cwd=='/'){root=j.entries;plan()}}
++catch(e){log('List '+d+': '+e.message,'bad');if(d!='/')load('/')}}
+ function show(es,more){
+ es.sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0],undefined,{numeric:true,sensitivity:'base'}));
+ let p='<a href="#" data-d="/">SD</a>',acc='';
+@@ -85,31 +102,82 @@
+ $('t').innerHTML=h||'<tr><td>Empty folder</td></tr>'}
+ document.addEventListener('click',async e=>{const t=e.target.closest('[data-d],[data-g],[data-r],[data-x]');if(!t)return;const ds=t.dataset;
+ if(ds.d!==undefined){e.preventDefault();load(ds.d)}
+-else if(ds.g){const a=document.createElement('a');a.href='/api/file?dl=1&path='+U(ds.g);document.body.appendChild(a);a.click();a.remove()}
+-else if(ds.r){const o=ds.r.split('/').pop(),n=prompt('New name',o);if(!n||n==o)return;
+-try{await req('POST','/api/rename?from='+U(ds.r)+'&to='+U(J(cwd,n)))}catch(x){alert(x.message)}load(cwd)}
+-else if(ds.x){if(!confirm('Delete '+ds.x+'?'))return;try{await req('POST','/api/delete?path='+U(ds.x))}catch(x){alert(x.message)}load(cwd);info()}});
+-$('mk').onclick=async()=>{const n=prompt('Folder name');if(!n)return;try{await req('POST','/api/mkdir?path='+U(J(cwd,n)))}catch(x){alert(x.message)}load(cwd)};
++else if(ds.g){log('Download '+ds.g);const a=document.createElement('a');a.href='/api/file?dl=1&path='+U(ds.g);document.body.appendChild(a);a.click();a.remove()}
++else if(ds.r){const o=ds.r.split('/').pop(),n=prompt('New name',o);if(!n||n==o)return;const to=J(cwd,n);
++try{await req('POST','/api/rename?from='+U(ds.r)+'&to='+U(to));log('Renamed '+ds.r+' to '+to)}catch(x){log('Rename '+ds.r+': '+x.message,'bad')}load(cwd)}
++else if(ds.x){if(!confirm('Delete '+ds.x+'?'))return;try{await req('POST','/api/delete?path='+U(ds.x));log('Deleted '+ds.x)}catch(x){log('Delete '+ds.x+': '+x.message,'bad')}load(cwd);info()}});
++$('mk').onclick=async()=>{const n=prompt('Folder name');if(!n)return;const p=J(cwd,n);try{await req('POST','/api/mkdir?path='+U(p));log('New folder '+p)}catch(x){log('New folder '+p+': '+x.message,'bad')}load(cwd)};
+ $('rf').onclick=()=>{load(cwd);info()};
++// the CRC-32 (zlib's) of a file in the browser, to hold against the copy on the card (GET /api/crc)
++const CT=(()=>{const t=new Uint32Array(256);for(let i=0;i<256;i++){let c=i;for(let k=0;k<8;k++)c=c&1?0xedb88320^(c>>>1):c>>>1;t[i]=c>>>0}return t})();
++async function crcOf(f){const d=new Uint8Array(await f.arrayBuffer());let c=0xffffffff;for(let i=0;i<d.length;i++)c=CT[(c^d[i])&255]^(c>>>8);return(c^0xffffffff)>>>0}
++const hex=n=>n.toString(16).padStart(8,'0');
++function put(f,path){return new Promise((ok,no)=>{const x=new XMLHttpRequest();
++$('up').innerHTML='Uploading '+E(path)+(queue.length?' (+'+queue.length+' more)':'')+'<progress id="pg" max=1 value=0></progress>';
++x.upload.onprogress=e=>{if(e.lengthComputable)$('pg').value=e.loaded/e.total};
++x.onloadend=()=>{$('up').innerHTML='';x.status==200?ok():no(new Error(x.responseText||x.statusText||'no connection'))};
++x.open('PUT','/api/file?path='+U(path));x.send(f)})}
++async function upload(f,path){log('Upload '+path+' ('+sz(f.size)+')');const t0=Date.now();await put(f,path);
++log('Uploaded '+path+' in '+((Date.now()-t0)/1000).toFixed(1)+' s')}
++// true when the copy on the card has the file's size and CRC-32
++async function check(f,path){log('Check '+path+' (CRC-32)');const want=await crcOf(f);
++const j=await(await req('GET','/api/crc?path='+U(path)+'&expect='+hex(want))).json();
++if(j.size===f.size&&j.crc===want){log('Checked '+path+': CRC-32 '+hex(want)+', the same as the file','ok');return true}
++log('Check of '+path+' FAILED: the card has CRC-32 '+hex(j.crc)+' and '+j.size+' bytes, the file '+hex(want)+' and '+f.size+' bytes','bad');return false}
+ $('f').onchange=e=>{add(e.target.files);e.target.value=''};
+ function add(fs){for(const f of fs)queue.push([f,cwd]);next()}
+-function next(){if(busy)return;const it=queue.shift();if(!it){$('up').innerHTML='';info();return}
+-busy=true;const[f,d]=it,x=new XMLHttpRequest();
+-$('up').innerHTML='Uploading '+E(f.name)+(queue.length?' (+'+queue.length+' more)':'')+'<progress id="pg" max=1 value=0></progress>';
+-x.upload.onprogress=e=>{if(e.lengthComputable)$('pg').value=e.loaded/e.total};
+-x.onloadend=()=>{busy=false;if(x.status!=200)alert('Upload of '+f.name+' failed: '+(x.responseText||x.statusText||'no connection'));if(d==cwd)load(cwd);next()};
+-x.open('PUT','/api/file?path='+U(J(d,f.name)));x.send(f)}
++async function next(){if(busy)return;const it=queue.shift();if(!it){info();return}busy=true;const[f,d]=it,p=J(d,f.name);
++try{await upload(f,p);if(!await check(f,p))log('Upload '+f.name+' again','bad')}catch(e){log('Upload of '+p+' failed: '+e.message,'bad')}
++busy=false;if(d==cwd)load(cwd);next()}
+ addEventListener('dragenter',e=>{e.preventDefault();dc++;$('drop').style.display='flex'});
+ addEventListener('dragleave',e=>{if(--dc<=0){dc=0;$('drop').style.display='none'}});
+ addEventListener('dragover',e=>e.preventDefault());
+ addEventListener('drop',e=>{e.preventDefault();dc=0;$('drop').style.display='none';add(e.dataTransfer.files)});
+-load('/');info();
++// the firmware builds at the top of the card: v<N> of WSHTF.bin, and the names from before it
++// (A WSHTF - Jezus Edition v<N>.bin, WSHTF - Jezus Edition v<N>.bin, SHTF - Jezus edition v<N>.bin)
++const NEW=/^v(\d+) of WSHTF\.bin$/,OLD=/^(A )?W?SHTF - Jezus [Ee]dition v(\d+)\.bin$/,fwName=v=>'v'+v+' of WSHTF.bin';
++function builds(){const r=[];for(const[n,d]of root){if(d)continue;let m=NEW.exec(n);if(m){r.push({name:n,v:+m[1],ok:1});continue}
++m=OLD.exec(n);if(m)r.push({name:n,v:+m[2],ok:0})}return r}
++async function loadRoot(){root=(await(await req('GET','/api/list?path=/')).json()).entries}
++function steps(n,f){const t=fwName(n),all=builds(),bs=all.filter(b=>b.v!==n).sort((a,b)=>b.v-a.v||b.ok-a.ok),s=[];
++s.push({k:'up',t:'Upload '+f.name+' ('+sz(f.size)+') as '+t+(all.some(b=>b.name==t)?' (the one there is replaced)':'')});
++s.push({k:'ck',t:'Check '+t+': CRC-32 of the copy on the card against the file'});
++for(const b of all)if(b.v===n&&b.name!==t)s.push({k:'rm',t:'Delete '+b.name+' (the same build under an old name)',name:b.name});
++const p=bs[0];if(p){const pn=fwName(p.v);
++if(p.name!==pn)s.push({k:'mv',t:'Rename the old build '+p.name+' to '+pn,from:p.name,to:pn});else s.push({k:'keep',t:'Keep the old build '+pn});
++for(const o of bs.slice(1))s.push({k:'rm',t:'Delete the older build '+o.name,name:o.name})}
++return s}
++function plan(){const n=+$('fwV').value,f=$('fwFile').files[0],ol=$('fwPlan');
++if(!$('fwV').dataset.t)$('fwV').value=builds().reduce((m,b)=>Math.max(m,b.v),0)+1;
++const v=+$('fwV').value;$('fwBtn').textContent='Update to '+(v>0?fwName(v):'v…');$('fwBtn').disabled=busy||!f||!(v>0);ol.textContent='';
++if(!f||!(v>0))return;for(const s of steps(v,f)){const li=document.createElement('li');li.textContent=s.t;ol.appendChild(li)}}
++$('fwFile').onchange=plan;$('fwV').oninput=()=>{$('fwV').dataset.t='1';plan()};
++const note=t=>req('POST','/api/log?text='+U(t)).catch(()=>{});
++$('fwBtn').onclick=async()=>{const n=+$('fwV').value,f=$('fwFile').files[0];if(busy||!f||!(n>0))return;
++busy=true;$('fwBtn').disabled=true;const t='/'+fwName(n);
++try{await loadRoot();const ss=steps(n,f);
++log('Firmware update to '+fwName(n)+': '+ss.length+' steps: upload, check, rename the old build, delete the older ones');
++await note('Firmware update to '+fwName(n)+': upload, check, rename old, delete oldest');
++for(const[i,s]of ss.entries()){const st='Step '+(i+1)+'/'+ss.length+': ';
++if(s.k=='up'){log(st+'upload '+f.name+' as '+t);await upload(f,t)}
++else if(s.k=='ck'){log(st+'check '+t);if(!await check(f,t)){log('Delete '+t+': a bad copy must not be installed','bad');
++await req('POST','/api/delete?path='+U(t)).then(()=>log('Deleted '+t)).catch(e=>log('Delete '+t+': '+e.message,'bad'));
++throw new Error('Update stopped: the old builds are left as they were. Try again.')}}
++else if(s.k=='mv'){log(st+'rename the old build /'+s.from+' to /'+s.to);await req('POST','/api/rename?from='+U('/'+s.from)+'&to='+U('/'+s.to));log('Renamed /'+s.from+' to /'+s.to)}
++else if(s.k=='rm'){log(st+'delete /'+s.name);await req('POST','/api/delete?path='+U('/'+s.name));log('Deleted /'+s.name)}
++else log(st+s.t.charAt(0).toLowerCase()+s.t.slice(1))}
++log('Update done: '+fwName(n)+' is on the card and checked. Close the WUI and install it with the Launcher.','ok');
++await note('Firmware update to '+fwName(n)+' done: on the card and checked');
++delete $('fwV').dataset.t;$('fwFile').value=''}
++catch(e){log(e.message||String(e),'bad');note('Firmware update to '+fwName(n)+' stopped: '+(e.message||e))}
++busy=false;load(cwd);if(cwd!='/')load('/');info();plan();next()};
++log('Connected to the T-Deck');load('/');info();
+ </script></body></html>
+ )WUI";
+ 
+ struct Conn {
+     int fd = -1;
+-    enum Phase { Head, Body, Send } phase = Head;
++    enum Phase { Head, Body, Send, Crc } phase = Head;
+     std::string head;             // the request's head as it comes in
+     std::string out;              // response bytes still to send, from outPos
+     size_t outPos = 0;
+@@ -120,6 +188,8 @@
+     uint32_t gen = 0;             // the storage's generation when the file was opened
+     uint32_t last = 0;            // when something last happened
+     int pct = -1;                 // the progress last shown
++    uint32_t crc = 0;             // a check: the CRC-32 so far
++    std::string expect;           // and the one the browser has (hex), "" when it gave none
+ };
+ 
+ int listenFd = -1, portNo = 0;
+@@ -129,11 +199,46 @@
+ std::vector<char> buf;
+ std::string act;
+ bool actNew = false;
++std::deque<std::string> logLines;
++bool logProgress = false; // the last line is a progress line, updated in place
++uint32_t logVer = 0;
++
++// a line for the log; a progress line (of an upload, a download, a check) stays the last line and is
++// updated in place, until the next line, which is what came of it, takes its place
++void logLine(const std::string &text, bool isProgress)
++{
++    if (logProgress && !logLines.empty())
++        logLines.back() = text;
++    else
++        logLines.push_back(text);
++    while (logLines.size() > maxLog)
++        logLines.pop_front();
++    logProgress = isProgress;
++    logVer++;
++}
+ 
+-void setActivity(const std::string &text)
++void setActivity(const std::string &text, bool isProgress = false)
+ {
+     act = text;
+     actNew = true;
++    logLine(text, isProgress);
++}
++
++// zlib's CRC-32, going on from crc (0 to start)
++uint32_t crc32(uint32_t crc, const uint8_t *p, size_t n)
++{
++    static uint32_t table[256];
++    if (!table[1])
++        for (uint32_t i = 0; i < 256; i++) {
++            uint32_t c = i;
++            for (int k = 0; k < 8; k++)
++                c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
++            table[i] = c;
++        }
++    crc = ~crc;
++    while (n--)
++        crc = table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
++    return ~crc;
+ }
+ 
+ // a 64 bit number in decimal; the ESP32's printf (newlib nano) has no %llu
+@@ -366,7 +471,7 @@
+         c.pct = pct;
+         char text[32];
+         snprintf(text, sizeof(text), " %d%%", pct);
+-        setActivity((c.upload ? "Upload " : "Download ") + c.name + text);
++        setActivity((c.upload ? "Upload " : c.phase == Conn::Crc ? "Check " : "Download ") + c.name + text, true);
+     }
+ }
+ 
+@@ -379,7 +484,7 @@
+     if (sd->exists(c.path.c_str()))
+         sd->remove(c.path.c_str());
+     if (sd->rename(part.c_str(), c.path.c_str())) {
+-        setActivity("Uploaded " + c.name);
++        setActivity("Uploaded " + c.path + " (" + num(c.total) + " bytes)");
+         respond(c, 200, "OK");
+     } else {
+         sd->remove(part.c_str());
+@@ -460,6 +565,13 @@
+             text = "{\"total\":" + num(info.size) + ",\"free\":" + num(info.free) + "}";
+         return respond(c, 200, text, "application/json");
+     }
++    if (url == "/api/log" && method == "POST") {
++        // a line from the page, for the screen (what a firmware update is about to do)
++        std::string text = param(query, "text").substr(0, 120);
++        if (!text.empty())
++            setActivity(text);
++        return respond(c, 200, "OK");
++    }
+     if (url == "/api/rename" && method == "POST") {
+         std::string from = param(query, "from"), to = param(query, "to");
+         if (!cleanPath(from) || !cleanPath(to) || from == "/" || to == "/")
+@@ -468,7 +580,7 @@
+             return respond(c, 409, baseName(to) + " is already there");
+         if (!sd->rename(from.c_str(), to.c_str()))
+             return respond(c, 500, "Cannot rename " + baseName(from));
+-        setActivity("Renamed " + baseName(from) + " to " + baseName(to));
++        setActivity("Renamed " + from + " to " + to);
+         return respond(c, 200, "OK");
+     }
+     if (!cleanPath(path))
+@@ -504,6 +616,23 @@
+         progress(c);
+         return;
+     }
++    if (url == "/api/crc" && method == "GET") {
++        // the CRC-32 of the file as it is on the card, read in slices (step); with expect=<hex> the
++        // screen also says whether it's the same as the browser's
++        c.file = sd->open(path.c_str(), OpenMode::Read);
++        if (!c.file)
++            return respond(c, 404, "No file " + path);
++        c.path = path;
++        c.name = baseName(path);
++        c.total = c.left = c.file->size();
++        c.gen = sd->generation();
++        c.crc = 0;
++        c.expect = lower(param(query, "expect"));
++        c.pct = -1;
++        c.phase = Conn::Crc;
++        progress(c);
++        return;
++    }
+     if (url == "/api/file" && method == "PUT") {
+         if (path == "/" || baseName(path).empty())
+             return respond(c, 400, "Bad name");
+@@ -535,7 +664,7 @@
+             return respond(c, 409, baseName(path) + " is already there");
+         if (!sd->mkdir(path.c_str()))
+             return respond(c, 500, "Cannot make " + baseName(path));
+-        setActivity("New folder " + baseName(path));
++        setActivity("New folder " + path);
+         return respond(c, 200, "OK");
+     }
+     if (url == "/api/delete" && method == "POST") {
+@@ -545,7 +674,7 @@
+             return respond(c, 404, "No " + path);
+         if (!removeTree(sd, path))
+             return respond(c, 500, "Cannot delete all of " + baseName(path));
+-        setActivity("Deleted " + baseName(path));
++        setActivity("Deleted " + path);
+         return respond(c, 200, "OK");
+     }
+     respond(c, 404, "Not found");
+@@ -604,6 +733,33 @@
+             finishUpload(c);
+         return true;
+     }
++    if (c.phase == Conn::Crc) {
++        int32_t n = c.left ? c.file->read(buf.data(), std::min<uint64_t>(buf.size(), c.left)) : 0;
++        if (c.left && n <= 0) {
++            c.file.reset();
++            setActivity("Check of " + c.path + " failed: cannot read it");
++            respond(c, 500, "Cannot read " + c.name);
++            return true;
++        }
++        if (n > 0) {
++            c.crc = crc32(c.crc, (const uint8_t *)buf.data(), n);
++            c.left -= n;
++            progress(c);
++        }
++        if (!c.left) {
++            c.file.reset();
++            char hex[12];
++            snprintf(hex, sizeof(hex), "%08lx", (unsigned long)c.crc);
++            if (c.expect.empty())
++                setActivity("Checked " + c.path + ": CRC-32 " + hex);
++            else if (c.expect == hex)
++                setActivity("Checked " + c.path + ": OK, CRC-32 " + hex + " as in the browser");
++            else
++                setActivity("Check of " + c.path + " FAILED: CRC-32 " + hex + ", the browser has " + c.expect);
++            respond(c, 200, "{\"crc\":" + num(c.crc) + ",\"size\":" + num(c.total) + "}", "application/json");
++        }
++        return true;
++    }
+     // sending
+     if (c.outPos >= c.out.size()) {
+         if (c.left && c.file) {
+@@ -785,6 +941,9 @@
+     stop();
+     storageFn = storage;
+     code = password;
++    logLines.clear();
++    logProgress = false;
++    logVer++;
+     buf.resize(chunk);
+     for (int p : {80, 8080}) {
+         int fd = socket(AF_INET, SOCK_STREAM, 0);
+@@ -866,6 +1025,16 @@
+ {
+     return act;
+ }
++
++const std::deque<std::string> &opLog(void)
++{
++    return logLines;
++}
++
++uint32_t opLogVersion(void)
++{
++    return logVer;
++}
+ } // namespace wui
+ 
+ #else
+@@ -919,6 +1088,15 @@
+ {
+     return none;
+ }
++const std::deque<std::string> &opLog(void)
++{
++    static const std::deque<std::string> empty;
++    return empty;
++}
++uint32_t opLogVersion(void)
++{
++    return 0;
++}
+ } // namespace wui
+ 
+ #endif
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -25668,7 +25668,8 @@
+ // hotspot's and the page's; the QR code joins the hotspot, and once someone is on it opens the page logged
+ // in. WiFi the firmware has on already (and the simulator's computer) is used as it is, without all that.
+ // The first page asks how: secure (the password as above) or without passwords at all (an open hotspot,
+-// and the page lets everyone in)
++// and the page lets everyone in). While it serves, a box at the bottom shows the file operations, a line
++// each, the newest at the bottom like a terminal (a firmware update: upload, check, rename, delete)
+ bool wuiBluetoothOffDone(void) __attribute__((weak)); // asks for Bluetooth off, true once it is (firmware)
+ void wuiRestart(void) __attribute__((weak));          // restarts the T-Deck (firmware)
+ 
+@@ -25676,6 +25677,8 @@
+ 
+ static struct {
+     lv_obj_t *button, *panel, *secureBtn, *openBtn, *net, *codeTitle, *code, *help, *url, *act, *keys, *qr;
++    lv_obj_t *logBox, *log; // the file operations, scrolling up like a terminal
++    uint32_t logVer;
+     lv_timer_t *timer;
+     std::string password, apSsid, qrText, error;
+     WuiStage stage;
+@@ -25748,7 +25751,7 @@
+                         wuiApp.apSsid.c_str());
+             net = text;
+         }
+-        keys = wuiApp.shared || !wuiRestart ? _("Esc closes") : _("Esc closes and restarts the T-Deck");
++        keys = wuiApp.shared || !wuiRestart ? _("Esc closes") : _("Esc closes, then restarts");
+     }
+     if (!ip.empty()) {
+         url = "http://" + ip;
+@@ -25758,11 +25761,19 @@
+     if (on && !wuiApp.shared && wui::stations() == 0) {
+         qr = wuiApp.open ? "WIFI:T:nopass;S:" + wuiApp.apSsid + ";;"
+                          : "WIFI:T:WPA;S:" + wuiApp.apSsid + ";P:" + wuiApp.password + ";;";
+-        help = _("Scan the code to join the hotspot, then open the address below");
++        help = _("Scan to join the hotspot, then open the address below");
+     } else if (!url.empty()) {
+         qr = wuiApp.open ? url + "/" : url + "/?k=" + wuiApp.password;
+-        help = _("Scan the code, or open the address below in a browser");
++        help = _("Scan the code, or open the address below");
+     }
++    // serving: the log box takes the bottom, the keys go below the help
++    bool showLog = wuiApp.stage == eWuiOn && !wuiApp.restarting;
++    if (showLog && !keys.empty()) {
++        help = help.empty() ? keys : help + "\n" + keys;
++        keys.clear();
++    }
++    lv_obj_set_flag(wuiApp.logBox, LV_OBJ_FLAG_HIDDEN, !showLog);
++    lv_obj_set_flag(wuiApp.act, LV_OBJ_FLAG_HIDDEN, showLog);
+     wuiSetText(wuiApp.net, net);
+     wuiSetText(wuiApp.help, help);
+     wuiSetText(wuiApp.url, url);
+@@ -25845,6 +25856,15 @@
+     wui::poll(30);
+     if (wui::activityChanged())
+         wuiSetText(wuiApp.act, wui::activity());
++    if (wui::opLogVersion() != wuiApp.logVer) {
++        wuiApp.logVer = wui::opLogVersion();
++        std::string text;
++        for (const std::string &line : wui::opLog())
++            text += (text.empty() ? "" : "\n") + line;
++        lv_label_set_text(wuiApp.log, text.empty() ? _("File operations show here") : text.c_str());
++        lv_obj_update_layout(wuiApp.logBox);
++        lv_obj_scroll_to_y(wuiApp.logBox, 1000000, LV_ANIM_OFF); // the newest line in view
++    }
+     if (lv_tick_elaps(wuiApp.lastRefresh) > 500)
+         wuiRefresh();
+ }
+@@ -25966,6 +25986,30 @@
+     lv_obj_set_style_text_font(wuiApp.url, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_text_color(wuiApp.url, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
+     wuiApp.act = ecLabel(panel, "", gap + 2, 192, w - 2 * gap - 4);
++    // the log: three lines in view, it scrolls (also with a finger) to the older ones
++    constexpr int32_t logY = 186;
++    lv_obj_t *box = wuiApp.logBox = lv_obj_create(panel);
++    lv_obj_remove_style_all(box);
++    lv_obj_set_pos(box, gap, logY);
++    lv_obj_set_size(box, w - 2 * gap, h - gap - logY);
++    lv_obj_set_style_bg_color(box, lv_color_hex(0xff0e1013), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_color(box, lv_color_hex(0xff3a4049), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_border_width(box, 1, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(box, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_hor(box, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_ver(box, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scroll_dir(box, LV_DIR_VER);
++    lv_obj_set_scrollbar_mode(box, LV_SCROLLBAR_MODE_OFF);
++    lv_obj_remove_flag(box, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICK_FOCUSABLE | LV_OBJ_FLAG_SCROLL_ELASTIC));
++    lv_obj_add_flag(box, LV_OBJ_FLAG_HIDDEN);
++    wuiApp.log = lv_label_create(box);
++    lv_obj_set_width(wuiApp.log, LV_PCT(100));
++    lv_label_set_long_mode(wuiApp.log, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(wuiApp.log, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(wuiApp.log, lv_color_hex(0xffd0d4da), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_label_set_text(wuiApp.log, _("File operations show here"));
++    wuiApp.logVer = wui::opLogVersion();
+     wuiApp.keys = ecLabel(panel, "", gap + 2, h - gap - 14, w - 2 * gap - 4);
+     lv_obj_set_style_text_color(wuiApp.keys, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
+ 

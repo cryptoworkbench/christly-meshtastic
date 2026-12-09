@@ -74,11 +74,11 @@ code { font-size: 13px; }
   <div id="app" class="hidden">
     <div class="card">
       <h2>Firmware update</h2>
-      <p class="sub" style="margin:0 0 10px">Uploads a <code>.bin</code> as <code>A WSHTF - Jezus Edition v&lt;N&gt;.bin</code> and checks it (CRC-32). The previous build becomes <code>WSHTF - Jezus Edition v&lt;N-1&gt;.bin</code>, and older WSHTF/SHTF builds are deleted. <code>MESHTASTIC*.bin</code> files are never touched. Then install it with the Launcher.</p>
+      <p class="sub" style="margin:0 0 10px">Update = <b>Upload</b> the <code>.bin</code> as <code>v&lt;N&gt; of WSHTF.bin</code> &rarr; <b>Check</b> it (CRC-32 of the copy on the card against the file) &rarr; <b>Rename</b> the old build to <code>v&lt;its number&gt; of WSHTF.bin</code> &rarr; <b>Delete</b> the older builds (also those with the names from before: <code>A WSHTF - Jezus Edition v&lt;N&gt;.bin</code> and the like). <code>MESHTASTIC*.bin</code> files are never touched. Then install it with the Launcher.</p>
       <div class="row">
         <input type="file" id="fwFile" accept=".bin">
         <label>Version <input type="number" id="fwVersion" min="1" style="width:7ch"></label>
-        <button class="primary" id="fwBtn" disabled>Upload and install as v…</button>
+        <button class="primary" id="fwBtn" disabled>Update to v…</button>
       </div>
       <ol class="plan" id="fwPlan"></ol>
       <p class="status" id="fwStatus"></p>
@@ -453,10 +453,22 @@ function download(e) {
   });
 }
 
-// ---- firmware: the naming of the SD card's builds (A WSHTF - Jezus Edition vN.bin and the one before it)
+// ---- firmware: the builds at the top of the card, v<N> of WSHTF.bin, and the names from before it
+// (A WSHTF - Jezus Edition v<N>.bin, WSHTF - Jezus Edition v<N>.bin, SHTF - Jezus edition v<N>.bin)
 
-const BUILD = /^(A )?(W?SHTF) - Jezus [Ee]dition v(\d+)\.bin$/;
-function builds() { return entries.filter(e => !e.dir && BUILD.test(e.name)).map(e => ({ name: e.name, v: +BUILD.exec(e.name)[3], a: !!BUILD.exec(e.name)[1] })); }
+const BUILD_NEW = /^v(\d+) of WSHTF\.bin$/, BUILD_OLD = /^(A )?W?SHTF - Jezus [Ee]dition v(\d+)\.bin$/;
+const fwName = v => `v${v} of WSHTF.bin`;
+function builds() {
+  const r = [];
+  for (const e of entries) {
+    if (e.dir) continue;
+    let m = BUILD_NEW.exec(e.name);
+    if (m) { r.push({ name: e.name, v: +m[1], ok: 1 }); continue; }
+    m = BUILD_OLD.exec(e.name);
+    if (m) r.push({ name: e.name, v: +m[2], ok: 0 });
+  }
+  return r;
+}
 
 function planFirmware() {
   const bs = builds();
@@ -467,20 +479,23 @@ function planFirmware() {
 function showPlan() {
   const plan = $('fwPlan'); plan.textContent = '';
   const n = +$('fwVersion').value, file = $('fwFile').files[0];
-  $('fwBtn').textContent = 'Upload and install as v' + (n || '…');
+  $('fwBtn').textContent = 'Update to ' + (n > 0 ? fwName(n) : 'v…');
   $('fwBtn').disabled = !file || !(n > 0);
   if (!file || !(n > 0) || cwd !== '/') { if (cwd !== '/') plan.innerHTML = '<li>Go to the top of the SD card first.</li>'; return; }
   for (const step of firmwareSteps(n, file)) { const li = document.createElement('li'); li.textContent = step.text; plan.appendChild(li); }
 }
+// upload and check (uploadVerified stops on a bad copy, before anything else changes), then the old build
+// renamed, then the older ones deleted
 function firmwareSteps(n, file) {
-  const bs = builds().filter(b => b.v !== n).sort((x, y) => y.v - x.v);
-  const target = `A WSHTF - Jezus Edition v${n}.bin`, steps = [];
-  steps.push({ text: `Upload ${file.name} (${fmtSize(file.size)}) as “${target}” and check it`, run: () => uploadVerified('/' + target, file, 'Uploading ' + target) });
+  const all = builds(), target = fwName(n), steps = [];
+  const bs = all.filter(b => b.v !== n).sort((x, y) => y.v - x.v || y.ok - x.ok);
+  steps.push({ text: `Upload ${file.name} (${fmtSize(file.size)}) as “${target}” and check it (CRC-32)`, run: () => uploadVerified('/' + target, file, 'Uploading ' + target) });
+  for (const b of all) if (b.v === n && b.name !== target) steps.push({ text: `Delete “${b.name}” (the same build under an old name)`, run: () => call(OP.DELETE, enc.encode('/' + b.name)).then(check) });
   const prev = bs[0];
   if (prev) {
-    const prevName = `WSHTF - Jezus Edition v${prev.v}.bin`;
-    if (prev.name !== prevName) steps.push({ text: `Rename “${prev.name}” to “${prevName}”`, run: () => call(OP.RENAME, new Uint8Array([...enc.encode('/' + prev.name), 0, ...enc.encode('/' + prevName)])).then(check) });
-    for (const old of bs.slice(1)) steps.push({ text: `Delete “${old.name}”`, run: () => call(OP.DELETE, enc.encode('/' + old.name)).then(check) });
+    const prevName = fwName(prev.v);
+    if (prev.name !== prevName) steps.push({ text: `Rename the old build “${prev.name}” to “${prevName}”`, run: () => call(OP.RENAME, new Uint8Array([...enc.encode('/' + prev.name), 0, ...enc.encode('/' + prevName)])).then(check) });
+    for (const old of bs.slice(1)) steps.push({ text: `Delete the older build “${old.name}”`, run: () => call(OP.DELETE, enc.encode('/' + old.name)).then(check) });
   }
   if (entries.some(e => e.name === target)) steps.splice(0, 0, { text: `Replace the “${target}” that's there`, run: async () => {} });
   return steps;
@@ -500,7 +515,7 @@ $('fwBtn').onclick = () => {
     }
     delete $('fwVersion').dataset.touched;
     await refresh();
-    setStatus($('fwStatus'), `Done: v${n} is on the card and checked. Close the Bluetooth app, then install it with the Launcher.`, 'ok');
+    setStatus($('fwStatus'), `Done: ${fwName(n)} is on the card and checked. Close the Bluetooth app, then install it with the Launcher.`, 'ok');
   });
 };
 </script>
