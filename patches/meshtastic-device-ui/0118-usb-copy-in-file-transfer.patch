@@ -1,0 +1,20 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -29222,14 +29222,15 @@
+     createAlarmButton();
+     createGpsLoggerButton();
+     createKeyCopierButton();
+-    createUsbCopyButton();
+     createPianoTile();
+-    // the SD card shown elsewhere, the games, and the tools for cryptography, each in a folder
++    // the SD card shown elsewhere or copied to a USB stick, the games, and the tools for cryptography,
++    // each in a folder
+     static lv_image_dsc_t fileTransferIcon, gamesIcon, cryptoIcon;
+     beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
+     createWuiButton();
+     createBtFilesButton();
+     createUsbSdTile();
++    createUsbCopyButton();
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
+     createChessButton();
+     createTicTacToeButton();
