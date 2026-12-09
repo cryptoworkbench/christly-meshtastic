@@ -1,0 +1,880 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -59,6 +59,8 @@
+     bool hasSdCard(void) const { return cardDetected; }
+     // the SD card (or the sim's folder) for the apps, nullptr while there's none
+     static IStorage *sdStorage(void);
++    // SD -> USB: the card unmounted for the computer (usb true), and mounted again (false)
++    static void sdCardForUsb(bool usb);
+     // the keys (and the simulator's mouse wheel) go to the panel's widgets rather than the buttons on the right
+     static void focusPanelGroup(void);
+     static void storeScreenTimeout(uint32_t timeout);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -31,6 +31,7 @@
+ #include "lv_i18n.h"
+ #include "lvgl_private.h"
+ #include "comms/BtShare.h"
++#include "comms/UsbSdMsc.h"
+ #include "comms/WuiServer.h"
+ #include "storage/IStorage.h"
+ #include "storage/MapStorage.h"
+@@ -2804,7 +2805,7 @@
+     return y >= 19.8f && y < 25 && ((x >= 24 && x < 26.8f) || (x >= 29.5f && x < 32.3f)); // the bit
+ }
+ 
+-static AppFolder gamesFolder, cryptoFolder;
++static AppFolder fileTransferFolder, gamesFolder, cryptoFolder;
+ 
+ // the Photos icon: a picture in a rounded frame, a sun at the top right and two mountains at the bottom
+ static bool photoIconShape(float x, float y)
+@@ -26949,6 +26950,206 @@
+     btApp.button = createAppTile(shapeIcon(icon, btIconShape), _("Bluetooth"), ui_event_bt_files);
+ }
+ 
++// "SD -> USB": the SD card as a USB stick on the computer the USB-C port is plugged into, like the
++// Launcher's SD -> USB mode. The card is unmounted first, so nothing on the T-Deck uses it while the
++// computer has it, and mounted again when it ends: with Esc (Q) or X, or when the computer ejects it.
++// The screen shows a USB stick whose light goes green once the computer has set it up
++static struct {
++    lv_obj_t *button, *panel, *stop, *led, *status, *stats, *help;
++    lv_timer_t *timer;
++    bool wasMounted;
++} usbSd;
++
++void TFTView_320x240::sdCardForUsb(bool usb)
++{
++    if (usb) {
++        THIS->ejectSDCard();
++        lv_label_set_text(objects.home_sd_card_label, _("SD on USB"));
++    } else {
++        THIS->updateSDCard();
++    }
++}
++
++static void usbSdSize(uint64_t n, char *buf, size_t len)
++{
++    ucSize(n, buf, len);
++}
++
++static void usbSdRefresh(void)
++{
++    bool mounted = usbsd::mounted();
++    lv_obj_set_style_bg_color(usbSd.led, lv_color_hex(mounted ? 0xff00e000 : 0xffe00000), LV_PART_MAIN | LV_STATE_DEFAULT);
++    if (mounted != usbSd.wasMounted) {
++        usbSd.wasMounted = mounted;
++        lv_label_set_text(usbSd.status, mounted ? _("The computer has the SD card") : _("Plug the USB-C port into a computer"));
++    }
++    char r[16], w[16], text[64];
++    usbSdSize((uint64_t)usbsd::sectorsRead() * 512, r, sizeof(r));
++    usbSdSize((uint64_t)usbsd::sectorsWritten() * 512, w, sizeof(w));
++    lv_snprintf(text, sizeof(text), _("Read %s, written %s"), r, w);
++    if (strcmp(lv_label_get_text(usbSd.stats), text) != 0)
++        lv_label_set_text(usbSd.stats, text);
++}
++
++static void usbSdClose(void)
++{
++    lv_timer_pause(usbSd.timer);
++    if (usbsd::running()) {
++        usbsd::stop();
++        TFTView_320x240::sdCardForUsb(false);
++    }
++    lv_obj_add_flag(usbSd.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(usbSd.button);
++}
++
++static void usbSdTick(lv_timer_t *timer)
++{
++    if (usbsd::ejected()) {
++        // ejected on the computer: done, as in the Launcher
++        usbSdClose();
++        return;
++    }
++    usbSdRefresh();
++    // the screen stays on while the computer is busy with the card
++    static uint32_t lastSectors = 0;
++    uint32_t sectors = usbsd::sectorsRead() + usbsd::sectorsWritten();
++    if (sectors != lastSectors) {
++        lastSectors = sectors;
++        lv_display_trigger_activity(lv_display_get_default());
++    }
++}
++
++// the icon: a USB stick, its body on the left and the plug with its two holes on the right
++static bool usbSdIconShape(float x, float y)
++{
++    // the body, with rounded corners
++    float cx = std::min(std::max(x, 7.0f), 20.0f), cy = std::min(std::max(y, 14.0f), 22.0f);
++    if (x >= 4 && x < 23 && y >= 11 && y < 25 && std::hypot(x - cx, y - cy) <= 3.0f)
++        return !(x >= 7.5f && x < 9.5f && y >= 14.5f && y < 21.5f); // its light
++    // the plug: an outline with two square holes
++    if (x >= 23 && x < 33 && y >= 13 && y < 23) {
++        bool inside = x >= 24.6f && x < 31.4f && y >= 14.6f && y < 21.4f;
++        bool hole = x >= 26.5f && x < 29.5f && ((y >= 15.8f && y < 17.6f) || (y >= 18.4f && y < 20.2f));
++        return !inside || hole;
++    }
++    return false;
++}
++
++// the file transfer folder's icon: two arrows, to the right on top and to the left below
++static bool fileTransferIconShape(float x, float y)
++{
++    constexpr float line = 1.7f;
++    if (ucSegmentDistance(x, y, 5, 12, 29, 12) < line || ucSegmentDistance(x, y, 31, 12, 24, 5.5f) < line ||
++        ucSegmentDistance(x, y, 31, 12, 24, 18.5f) < line)
++        return true;
++    return ucSegmentDistance(x, y, 7, 24, 31, 24) < line || ucSegmentDistance(x, y, 5, 24, 12, 17.5f) < line ||
++           ucSegmentDistance(x, y, 5, 24, 12, 30.5f) < line;
++}
++
++/**
++ * @brief SD -> USB over the whole screen: the title and Stop on top, the USB stick in the middle, below it
++ *        what the computer does and the keys
++ */
++static void createUsbSd(void)
++{
++    lv_obj_t *panel = usbSd.panel = lv_obj_create(objects.main_screen);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_update_layout(panel);
++    int32_t w = lv_obj_get_width(panel), h = lv_obj_get_height(panel);
++
++    constexpr int32_t gap = 6, bh = 28;
++    lv_obj_t *title = lv_label_create(panel);
++    lv_label_set_text(title, _("SD -> USB: SD card as USB stick"));
++    lv_obj_set_style_text_font(title, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(title, gap + 2, gap + 6);
++    auto keys = [](lv_event_t *e) {
++        uint32_t key = lv_event_get_key(e);
++        if (key == LV_KEY_ESC || key == 'q' || key == 'Q') {
++            lv_event_stop_processing(e);
++            usbSdClose();
++        }
++    };
++    usbSd.stop = kcButton(panel, "X", w - gap - 36, gap, 36, bh, [](lv_event_t *e) { usbSdClose(); }, keys);
++
++    // the stick, as the Launcher draws it: the body, the plug with its two holes, the light
++    constexpr int32_t bodyW = 120, bodyH = 54, plugW = 56, plugH = 44, radius = 6;
++    int32_t bodyX = (w - bodyW - plugW) / 2, bodyY = 62;
++    auto box = [panel](int32_t x, int32_t y, int32_t bw, int32_t bh2, uint32_t color) {
++        lv_obj_t *o = lv_obj_create(panel);
++        lv_obj_remove_style_all(o);
++        lv_obj_set_pos(o, x, y);
++        lv_obj_set_size(o, bw, bh2);
++        lv_obj_set_style_radius(o, radius, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_opa(o, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_color(o, lv_color_hex(color), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_remove_flag(o, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE));
++        return o;
++    };
++    int32_t plugX = bodyX + bodyW, plugY = bodyY + (bodyH - plugH) / 2;
++    box(bodyX, bodyY, bodyW, bodyH, 0xff008b8b);
++    box(plugX, plugY, plugW, plugH, 0xffd3d3d3);
++    int32_t holeW = plugW / 2, holeH = plugH / 4, holeX = plugX + (plugW - holeW) / 2;
++    box(holeX, plugY + holeH * 8 / 10, holeW, holeH, 0xff808080);
++    box(holeX, plugY + plugH - holeH * 18 / 10, holeW, holeH, 0xff808080);
++    int32_t ledW = bodyH / 10, ledH = bodyH * 6 / 10;
++    usbSd.led = box(bodyX + 2 * ledW, bodyY + (bodyH - ledH) / 2, ledW, ledH, 0xffe00000);
++
++    usbSd.status = ecLabel(panel, "", gap + 2, 134, w - 2 * gap - 4);
++    lv_obj_set_style_text_font(usbSd.status, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(usbSd.status, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    usbSd.stats = ecLabel(panel, "", gap + 2, 160, w - 2 * gap - 4);
++    usbSd.help = ecLabel(panel, "", gap + 2, h - gap - 30, w - 2 * gap - 4);
++    lv_label_set_long_mode(usbSd.help, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_color(usbSd.help, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    usbSd.timer = lv_timer_create(usbSdTick, 200, NULL);
++    lv_timer_pause(usbSd.timer);
++}
++
++static void usbSdOpen(lv_event_t *e)
++{
++    if (!usbSd.panel)
++        createUsbSd();
++    lv_obj_clear_flag(usbSd.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(usbSd.panel);
++    lv_group_focus_obj(usbSd.stop);
++    usbSd.wasMounted = true; // the status is set by the first refresh
++    lv_label_set_text(usbSd.stats, "");
++    lv_obj_invalidate(usbSd.panel);
++    lv_refr_now(NULL); // the panel is up before the card goes away under the apps
++    if (!TFTView_320x240::sdStorage()) {
++        lv_label_set_text(usbSd.status, _("No SD card"));
++        lv_label_set_text(usbSd.help, _("Esc (Q) or X closes"));
++        lv_obj_set_style_bg_color(usbSd.led, lv_color_hex(0xffe00000), LV_PART_MAIN | LV_STATE_DEFAULT);
++        return;
++    }
++    TFTView_320x240::sdCardForUsb(true);
++    if (!usbsd::start()) {
++        TFTView_320x240::sdCardForUsb(false);
++        lv_label_set_text(usbSd.status, _("Can't start"));
++        lv_label_set_text(usbSd.stats, usbsd::error().c_str());
++        lv_label_set_text(usbSd.help, _("Esc (Q) or X closes"));
++        lv_obj_set_style_bg_color(usbSd.led, lv_color_hex(0xffe00000), LV_PART_MAIN | LV_STATE_DEFAULT);
++        return;
++    }
++    lv_label_set_text(usbSd.help, _("The apps can't use the card meanwhile. Eject it on the computer (or Esc, Q, X "
++                                    "after the computer is done) and the T-Deck has it back."));
++    usbSdRefresh();
++    lv_timer_resume(usbSd.timer);
++}
++
++static void createUsbSdTile(void)
++{
++    static lv_image_dsc_t icon;
++    usbSd.button = createAppTile(shapeIcon(icon, usbSdIconShape), _("SD -> USB"), usbSdOpen);
++}
++
+ static lv_obj_t *btBox(lv_obj_t *panel)
+ {
+     lv_obj_t *box = lv_obj_create(panel);
+@@ -29022,11 +29223,13 @@
+     createGpsLoggerButton();
+     createKeyCopierButton();
+     createUsbCopyButton();
++    createPianoTile();
++    // the SD card shown elsewhere, the games, and the tools for cryptography, each in a folder
++    static lv_image_dsc_t fileTransferIcon, gamesIcon, cryptoIcon;
++    beginAppFolder(&fileTransferFolder, shapeIcon(fileTransferIcon, fileTransferIconShape), _("File transfer"));
+     createWuiButton();
+     createBtFilesButton();
+-    createPianoTile();
+-    // the games, and the tools for cryptography, each in a folder
+-    static lv_image_dsc_t gamesIcon, cryptoIcon;
++    createUsbSdTile();
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
+     createChessButton();
+     createTicTacToeButton();
+--- /dev/null
++++ b/include/comms/UsbSdMsc.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++/**
++ * SD -> USB: the SD card as a USB stick (USB mass storage) on the USB-C port, after the Launcher's
++ * massStorage.cpp (TinyUSB in device mode on the ESP32-S3's USB OTG, the card read and written sector by
++ * sector). The caller unmounts the card first, so nothing in the firmware has it while the computer does,
++ * and mounts it again after stop(). While it runs the port is no USB serial port; stop() gives it back to
++ * the USB serial/JTAG controller.
++ */
++namespace usbsd
++{
++// false with the reason in error() when it can't (no card, no USB OTG, the simulator)
++bool start(void);
++void stop(void);
++bool running(void);
++// the computer has set up the stick
++bool mounted(void);
++// the computer ejected it (once: cleared when read)
++bool ejected(void);
++// sectors read and written since start (for the screen)
++uint32_t sectorsRead(void);
++uint32_t sectorsWritten(void);
++uint64_t cardBytes(void);
++const std::string &error(void);
++} // namespace usbsd
+--- /dev/null
++++ b/source/comms/UsbSdMsc.cpp
+@@ -0,0 +1,592 @@
++#include "comms/UsbSdMsc.h"
++
++#if defined(ARDUINO_ARCH_ESP32)
++#include "sdkconfig.h"
++#include "soc/soc_caps.h"
++#endif
++
++#if defined(ARDUINO_ARCH_ESP32) && SOC_USB_OTG_SUPPORTED && defined(HAS_SDCARD) && !defined(HAS_SD_MMC) &&                   \
++    !defined(SDCARD_USE_SOFT_SPI) && __has_include("tusb.h")
++
++// After the Launcher's massStorage.cpp (all credits to @geo_tp for his POC
++// https://github.com/geo-tp/Esp32-USB-Stick, brought to Bruce by @R3cK and from there to the Launcher).
++// The same TinyUSB device, descriptors and READ10/WRITE10 handling; here the card is driven through its
++// FatFs disk (sd_diskio) with nothing mounted on it, under the SPI lock it shares with the screen and the
++// radio, and the USB task is stopped by asking it, as it may hold that lock.
++
++// The firmware's own sdkconfig (custom_sdkconfig) leaves the TinyUSB settings out, but the prebuilt
++// libarduino_tinyusb.a is still linked, built with the Arduino libs' settings: these, so its header fits it
++#ifndef CONFIG_TINYUSB_ENABLED
++#define CONFIG_TINYUSB_ENABLED 1
++#define CONFIG_TINYUSB_CDC_ENABLED 1
++#define CONFIG_TINYUSB_CDC_RX_BUFSIZE 64
++#define CONFIG_TINYUSB_CDC_TX_BUFSIZE 64
++#define CONFIG_TINYUSB_CDC_MAX_PORTS 2
++#define CONFIG_TINYUSB_MSC_ENABLED 1
++#define CONFIG_TINYUSB_MSC_BUFSIZE 4096
++#define CONFIG_TINYUSB_HID_ENABLED 1
++#define CONFIG_TINYUSB_HID_BUFSIZE 64
++#define CONFIG_TINYUSB_MIDI_ENABLED 1
++#define CONFIG_TINYUSB_MIDI_RX_BUFSIZE 64
++#define CONFIG_TINYUSB_MIDI_TX_BUFSIZE 64
++#define CONFIG_TINYUSB_AUDIO_ENABLED 1
++#define CONFIG_TINYUSB_VIDEO_ENABLED 1
++#define CONFIG_TINYUSB_VIDEO_STREAMING_BUFSIZE 64
++#define CONFIG_TINYUSB_VIDEO_STREAMING_IFS 1
++#define CONFIG_TINYUSB_DFU_RT_ENABLED 1
++#define CONFIG_TINYUSB_DFU_ENABLED 1
++#define CONFIG_TINYUSB_DFU_BUFSIZE 4096
++#define CONFIG_TINYUSB_VENDOR_ENABLED 1
++#define CONFIG_TINYUSB_VENDOR_RX_BUFSIZE 64
++#define CONFIG_TINYUSB_VENDOR_TX_BUFSIZE 64
++#define CONFIG_TINYUSB_NCM_ENABLED 1
++#define CONFIG_TINYUSB_DEBUG_LEVEL 0
++#endif
++
++#include "SPI.h"
++#include "diskio.h"
++#include "esp_private/usb_phy.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++#include "hal/clk_gate_ll.h"
++#include "hal/usb_serial_jtag_ll.h"
++#include "sd_diskio.h"
++#include "soc/periph_defs.h"
++#include "soc/rtc_cntl_reg.h"
++#include "tusb.h"
++#include "util/ILog.h"
++#include "util/ISpiLock.h"
++#include <Arduino.h>
++#include <algorithm>
++#include <atomic>
++#include <cstring>
++
++#ifndef SD_SPI_FREQUENCY
++#define SD_SPI_FREQUENCY 50000000
++#endif
++
++#ifdef SDCARD_USE_SPI1
++extern SPIClass SPI_HSPI;
++static SPIClass &SDHandler = SPI_HSPI;
++#else
++static SPIClass &SDHandler = SPI;
++#endif
++
++namespace
++{
++usb_phy_handle_t s_usbPhy = nullptr;
++TaskHandle_t s_usbDeviceTask = nullptr;
++bool s_usbStarted = false;
++std::atomic<bool> s_usbMounted{false}, s_ejected{false}, s_stopTask{false}, s_taskDone{false};
++std::atomic<uint32_t> s_read{0}, s_written{0};
++uint8_t s_pdrv = 0xFF;
++uint32_t s_sectors = 0;
++std::string s_error;
++
++constexpr uint32_t kSectorSize = 512;
++constexpr uint8_t kUsbItfMsc = 0;
++constexpr uint8_t kUsbEpOut = 0x01;
++constexpr uint8_t kUsbEpIn = 0x81;
++constexpr uint8_t kUsbRhPort = 0;
++constexpr uint16_t kUsbEpSize = 64;
++
++constexpr tusb_desc_device_t kDeviceDescriptor = {
++    sizeof(tusb_desc_device_t),
++    TUSB_DESC_DEVICE,
++    0x0200,
++    0x00, // bDeviceClass    - defined at interface level (fixes macOS MSC enumeration)
++    0x00, // bDeviceSubClass - defined at interface level
++    0x00, // bDeviceProtocol - defined at interface level
++    CFG_TUD_ENDPOINT0_SIZE,
++    0x303A,
++    0x1001,
++    0x0100,
++    0x01,
++    0x02,
++    0x03,
++    0x01,
++};
++
++constexpr uint8_t kConfigDescriptor[] = {
++    TUD_CONFIG_DESCRIPTOR(1, 1, 0, TUD_CONFIG_DESC_LEN + TUD_MSC_DESC_LEN, TUSB_DESC_CONFIG_ATT_SELF_POWERED, 500),
++    TUD_MSC_DESCRIPTOR(kUsbItfMsc, 4, kUsbEpOut, kUsbEpIn, kUsbEpSize),
++};
++
++const char *kUsbStrings[] = {
++    "",
++    "WSHTF",
++    "T-Deck SD",
++    "TDECK-SD",
++    "MSC",
++};
++
++void resetUsbDevicePeripheral()
++{
++    REG_CLR_BIT(RTC_CNTL_USB_CONF_REG, RTC_CNTL_IO_MUX_RESET_DISABLE);
++    REG_CLR_BIT(RTC_CNTL_USB_CONF_REG, RTC_CNTL_USB_RESET_DISABLE);
++    periph_ll_reset(PERIPH_USB_MODULE);
++    periph_ll_enable_clk_clear_rst(PERIPH_USB_MODULE);
++}
++
++void usbDeviceTask(void *param)
++{
++    (void)param;
++    while (!s_stopTask) {
++        tud_task_ext(10, false);
++        s_usbMounted = tud_mounted();
++        vTaskDelay(1);
++    }
++    s_taskDone = true;
++    vTaskDelete(nullptr);
++}
++
++// the port back to the USB serial/JTAG controller, as the USB copy app does when its host stops
++void restoreUsbSerial()
++{
++    usb_serial_jtag_ll_phy_enable_external(false);
++    usb_serial_jtag_ll_phy_enable_pad(true);
++}
++
++bool beginUsbRaw()
++{
++    if (s_usbStarted)
++        return true;
++
++    resetUsbDevicePeripheral();
++    vTaskDelay(pdMS_TO_TICKS(20));
++
++    static const usb_phy_otg_io_conf_t otgIoConf = USB_PHY_SELF_POWERED_DEVICE(-1);
++    usb_phy_config_t phyConfig = {};
++    phyConfig.controller = USB_PHY_CTRL_OTG;
++    phyConfig.target = USB_PHY_TARGET_INT;
++    phyConfig.otg_mode = USB_OTG_MODE_DEVICE;
++    phyConfig.otg_speed = USB_PHY_SPEED_FULL;
++    phyConfig.ext_io_conf = nullptr;
++    phyConfig.otg_io_conf = &otgIoConf;
++    if (usb_new_phy(&phyConfig, &s_usbPhy) != ESP_OK) {
++        s_error = "The USB port can't be taken (PHY)";
++        return false;
++    }
++
++    tusb_rhport_init_t tinit = {};
++    tinit.role = TUSB_ROLE_DEVICE;
++    tinit.speed = TUSB_SPEED_FULL;
++    if (!tusb_init(kUsbRhPort, &tinit)) {
++        s_error = "USB doesn't start (TinyUSB)";
++        usb_del_phy(s_usbPhy);
++        s_usbPhy = nullptr;
++        restoreUsbSerial();
++        return false;
++    }
++    tud_connect();
++
++    s_stopTask = false;
++    s_taskDone = false;
++    xTaskCreate(usbDeviceTask, "usb_msc", 4096, nullptr, configMAX_PRIORITIES - 1, &s_usbDeviceTask);
++    s_usbStarted = true;
++    return true;
++}
++
++void endUsbRaw()
++{
++    s_usbMounted = false;
++    if (s_usbStarted) {
++        tud_disconnect();
++        vTaskDelay(pdMS_TO_TICKS(30));
++    }
++    if (s_usbDeviceTask) {
++        // the task ends itself, never in the middle of a sector (it may hold the SPI lock)
++        s_stopTask = true;
++        for (int i = 0; i < 200 && !s_taskDone; i++)
++            vTaskDelay(pdMS_TO_TICKS(5));
++        s_usbDeviceTask = nullptr;
++    }
++    if (s_usbStarted)
++        tusb_deinit(kUsbRhPort);
++    if (s_usbPhy) {
++        usb_del_phy(s_usbPhy);
++        s_usbPhy = nullptr;
++    }
++    resetUsbDevicePeripheral();
++    s_usbStarted = false;
++    restoreUsbSerial();
++}
++
++bool readSectors(uint8_t *dst, uint32_t sector, uint32_t count)
++{
++    ISpiLock::Guard guard;
++    return disk_read(s_pdrv, dst, sector, count) == RES_OK;
++}
++
++bool writeSector(const uint8_t *src, uint32_t sector)
++{
++    ISpiLock::Guard guard;
++    return disk_write(s_pdrv, src, sector, 1) == RES_OK;
++}
++
++int32_t usbWriteCallback(uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize)
++{
++    const uint32_t secSize = kSectorSize;
++    uint8_t sector[512];
++    uint32_t sectorLba = lba + (offset / secSize);
++    uint32_t sectorOffset = offset % secSize;
++    uint32_t remaining = bufsize;
++    uint8_t *src = buffer;
++
++    while (remaining > 0) {
++        const uint32_t chunk = std::min<uint32_t>(remaining, secSize - sectorOffset);
++
++        if (sectorOffset == 0 && chunk == secSize) {
++            if (!writeSector(src, sectorLba)) {
++                tud_msc_set_sense(0, SCSI_SENSE_MEDIUM_ERROR, 0x03, 0x00);
++                return -1;
++            }
++        } else {
++            if (!readSectors(sector, sectorLba, 1)) {
++                tud_msc_set_sense(0, SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x00);
++                return -1;
++            }
++            std::memcpy(sector + sectorOffset, src, chunk);
++            if (!writeSector(sector, sectorLba)) {
++                tud_msc_set_sense(0, SCSI_SENSE_MEDIUM_ERROR, 0x03, 0x00);
++                return -1;
++            }
++        }
++        s_written++;
++
++        remaining -= chunk;
++        src += chunk;
++        sectorLba++;
++        sectorOffset = 0;
++    }
++
++    return bufsize;
++}
++
++int32_t usbReadCallback(uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize)
++{
++    const uint32_t secSize = kSectorSize;
++    uint8_t sector[512];
++    uint32_t sectorLba = lba + (offset / secSize);
++    uint32_t sectorOffset = offset % secSize;
++    uint32_t remaining = bufsize;
++    uint8_t *dst = reinterpret_cast<uint8_t *>(buffer);
++
++    while (remaining > 0) {
++        uint32_t chunk = std::min<uint32_t>(remaining, secSize - sectorOffset);
++        uint32_t count = 1;
++
++        if (sectorOffset == 0 && chunk == secSize) {
++            // Every whole sector left goes straight into the USB buffer in one read
++            count = remaining / secSize;
++            chunk = count * secSize;
++            if (!readSectors(dst, sectorLba, count)) {
++                tud_msc_set_sense(0, SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x00);
++                return -1;
++            }
++        } else {
++            if (!readSectors(sector, sectorLba, 1)) {
++                tud_msc_set_sense(0, SCSI_SENSE_MEDIUM_ERROR, 0x11, 0x00);
++                return -1;
++            }
++            std::memcpy(dst, sector + sectorOffset, chunk);
++        }
++        s_read += count;
++
++        remaining -= chunk;
++        dst += chunk;
++        sectorLba += count;
++        sectorOffset = 0;
++    }
++
++    return bufsize;
++}
++
++bool usbStartStopCallback(uint8_t power_condition, bool start, bool load_eject)
++{
++    (void)power_condition;
++    if (!start && load_eject)
++        s_ejected = true;
++    return true;
++}
++
++// the card ready for sector I/O without a filesystem mounted on it
++bool openCard(void)
++{
++    ISpiLock::Guard guard;
++    s_pdrv = sdcard_init(SDCARD_CS, &SDHandler, SD_SPI_FREQUENCY);
++    if (s_pdrv == 0xFF) {
++        s_error = "The SD card can't be opened";
++        return false;
++    }
++    LBA_t count = 0;
++    WORD size = 0;
++    if ((disk_initialize(s_pdrv) & STA_NOINIT) || disk_ioctl(s_pdrv, GET_SECTOR_COUNT, &count) != RES_OK || count == 0 ||
++        (disk_ioctl(s_pdrv, GET_SECTOR_SIZE, &size) == RES_OK && size != kSectorSize)) {
++        s_error = "No SD card";
++        sdcard_uninit(s_pdrv);
++        s_pdrv = 0xFF;
++        return false;
++    }
++    s_sectors = (uint32_t)count;
++    return true;
++}
++
++void closeCard(void)
++{
++    if (s_pdrv == 0xFF)
++        return;
++    ISpiLock::Guard guard;
++    sdcard_uninit(s_pdrv);
++    s_pdrv = 0xFF;
++}
++} // namespace
++
++// the other class drivers in the prebuilt library want their callbacks, which the Arduino core (built
++// without TinyUSB here) would have given; only the mass storage interface is ever offered, so these are
++// never called
++extern "C" {
++__attribute__((weak)) uint32_t tud_dfu_get_timeout_cb(uint8_t, uint8_t)
++{
++    return 0;
++}
++__attribute__((weak)) void tud_dfu_download_cb(uint8_t, uint16_t, uint8_t const *, uint16_t) {}
++__attribute__((weak)) void tud_dfu_manifest_cb(uint8_t) {}
++__attribute__((weak)) void tud_dfu_runtime_reboot_to_dfu_cb(void) {}
++__attribute__((weak)) uint8_t const *tud_hid_descriptor_report_cb(uint8_t)
++{
++    return nullptr;
++}
++__attribute__((weak)) uint16_t tud_hid_get_report_cb(uint8_t, uint8_t, hid_report_type_t, uint8_t *, uint16_t)
++{
++    return 0;
++}
++__attribute__((weak)) void tud_hid_set_report_cb(uint8_t, uint8_t, hid_report_type_t, uint8_t const *, uint16_t) {}
++__attribute__((weak)) bool tud_network_recv_cb(const uint8_t *, uint16_t)
++{
++    return false;
++}
++__attribute__((weak)) uint16_t tud_network_xmit_cb(uint8_t *, void *, uint16_t)
++{
++    return 0;
++}
++__attribute__((weak)) void tud_network_init_cb(void) {}
++}
++
++extern "C" uint8_t const *tud_descriptor_device_cb(void)
++{
++    return reinterpret_cast<uint8_t const *>(&kDeviceDescriptor);
++}
++
++extern "C" uint8_t const *tud_descriptor_configuration_cb(uint8_t index)
++{
++    (void)index;
++    return kConfigDescriptor;
++}
++
++extern "C" uint16_t const *tud_descriptor_string_cb(uint8_t index, uint16_t langid)
++{
++    (void)langid;
++    static uint16_t desc[32];
++    uint8_t chrCount = 0;
++
++    if (index == 0) {
++        desc[1] = 0x0409;
++        chrCount = 1;
++    } else {
++        if (index >= (sizeof(kUsbStrings) / sizeof(kUsbStrings[0])))
++            return nullptr;
++        const char *str = kUsbStrings[index];
++        chrCount = static_cast<uint8_t>(std::min<size_t>(std::strlen(str), 31));
++        for (uint8_t i = 0; i < chrCount; ++i)
++            desc[1 + i] = str[i];
++    }
++
++    desc[0] = static_cast<uint16_t>((TUSB_DESC_STRING << 8) | (2 * chrCount + 2));
++    return desc;
++}
++
++extern "C" uint8_t tud_msc_get_maxlun_cb(void)
++{
++    return 0;
++}
++
++extern "C" void tud_msc_inquiry_cb(uint8_t lun, uint8_t vendor_id[8], uint8_t product_id[16], uint8_t product_rev[4])
++{
++    (void)lun;
++    std::memset(vendor_id, ' ', 8);
++    std::memset(product_id, ' ', 16);
++    std::memset(product_rev, ' ', 4);
++    std::memcpy(vendor_id, "WSHTF", 5);
++    std::memcpy(product_id, "T-Deck SD", 9);
++    std::memcpy(product_rev, "1.0", 3);
++}
++
++extern "C" bool tud_msc_test_unit_ready_cb(uint8_t lun)
++{
++    (void)lun;
++    return true;
++}
++
++extern "C" void tud_msc_capacity_cb(uint8_t lun, uint32_t *block_count, uint16_t *block_size)
++{
++    (void)lun;
++    *block_count = s_sectors;
++    *block_size = static_cast<uint16_t>(kSectorSize);
++}
++
++extern "C" bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, bool load_eject)
++{
++    (void)lun;
++    return usbStartStopCallback(power_condition, start, load_eject);
++}
++
++extern "C" int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void *buffer, uint32_t bufsize)
++{
++    (void)lun;
++    return usbReadCallback(lba, offset, buffer, bufsize);
++}
++
++extern "C" int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset, uint8_t *buffer, uint32_t bufsize)
++{
++    (void)lun;
++    return usbWriteCallback(lba, offset, buffer, bufsize);
++}
++
++extern "C" bool tud_msc_is_writable_cb(uint8_t lun)
++{
++    (void)lun;
++    return true;
++}
++
++extern "C" int32_t tud_msc_scsi_cb(uint8_t lun, uint8_t const scsi_cmd[16], void *buffer, uint16_t bufsize)
++{
++    (void)buffer;
++    (void)bufsize;
++    switch (scsi_cmd[0]) {
++    case SCSI_CMD_PREVENT_ALLOW_MEDIUM_REMOVAL:
++        return 0;
++    case 0x35:
++        return 0; // SYNCHRONIZE CACHE (10)
++    default:
++        tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);
++        return -1;
++    }
++}
++
++namespace usbsd
++{
++bool start(void)
++{
++    if (s_usbStarted)
++        return true;
++    s_error.clear();
++    s_ejected = false;
++    s_read = 0;
++    s_written = 0;
++    if (!openCard())
++        return false;
++    // Serial stays as it is: it's the USB serial/JTAG port, other tasks print to it, and it only sees a
++    // computer that's gone while the port is ours
++    Serial.flush();
++    s_usbMounted = false;
++    if (!beginUsbRaw()) {
++        closeCard();
++        return false;
++    }
++    ILOG_INFO("SD -> USB started, %u sectors", (unsigned)s_sectors);
++    return true;
++}
++
++void stop(void)
++{
++    if (!s_usbStarted && s_pdrv == 0xFF)
++        return;
++    endUsbRaw();
++    closeCard();
++    ILOG_INFO("SD -> USB stopped (%u sectors read, %u written)", (unsigned)s_read, (unsigned)s_written);
++}
++
++bool running(void)
++{
++    return s_usbStarted;
++}
++
++bool mounted(void)
++{
++    return s_usbMounted;
++}
++
++bool ejected(void)
++{
++    return s_ejected.exchange(false);
++}
++
++uint32_t sectorsRead(void)
++{
++    return s_read;
++}
++
++uint32_t sectorsWritten(void)
++{
++    return s_written;
++}
++
++uint64_t cardBytes(void)
++{
++    return (uint64_t)s_sectors * kSectorSize;
++}
++
++const std::string &error(void)
++{
++    return s_error;
++}
++} // namespace usbsd
++
++#else
++
++// no USB OTG device here (the simulator, boards without it)
++namespace usbsd
++{
++static std::string s_error;
++bool start(void)
++{
++#if defined(ARCH_PORTDUINO)
++    s_error = "Not in the simulator: on the T-Deck the SD card shows up on the computer as a USB stick";
++#else
++    s_error = "This device can't be a USB stick";
++#endif
++    return false;
++}
++void stop(void) {}
++bool running(void)
++{
++    return false;
++}
++bool mounted(void)
++{
++    return false;
++}
++bool ejected(void)
++{
++    return false;
++}
++uint32_t sectorsRead(void)
++{
++    return 0;
++}
++uint32_t sectorsWritten(void)
++{
++    return 0;
++}
++uint64_t cardBytes(void)
++{
++    return 0;
++}
++const std::string &error(void)
++{
++    return s_error;
++}
++} // namespace usbsd
++
++#endif
