@@ -1,0 +1,75 @@
+--- a/include/comms/WuiServer.h
++++ b/include/comms/WuiServer.h
+@@ -12,7 +12,7 @@
+  * (poll), as the SD card shares its bus with the screen and the radio. A browser logs in with the code
+  * given to start (as the password of the browser's login, any user name, or once with ?k=<code>).
+  * Uploads are checked: GET /api/crc gives the CRC-32 of the copy on the card. The page also updates the
+- * firmware builds on the card (upload, check, rename the old build, delete the oldest)
++ * firmware builds on the card (upload, check, keep the previous build, delete the older ones)
+  * It also brings up the WiFi it runs on: a hotspot of its own (ESP32); WiFi that was already on (the
+  * firmware's, the simulator's computer) is used as it is and left alone
+  */
+--- a/source/comms/WuiServer.cpp
++++ b/source/comms/WuiServer.cpp
+@@ -46,8 +46,8 @@
+ const char *partSuffix = ".wuipart";   // an upload goes into <name>.wuipart until it's all there
+ 
+ // the page: the folders of the SD card, uploads (also dropped files) one after the other with progress, each
+-// checked with the CRC-32 of the copy on the card; the firmware update (upload, check, rename the old build,
+-// delete the older ones); and a log of what it did
++// checked with the CRC-32 of the copy on the card; the firmware update (upload, check, keep the previous
++// build, delete the older ones); and a log of what it did
+ const char page[] = R"WUI(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>WSHTF WUI</title><style>
+ body{font:15px system-ui,sans-serif;margin:0;background:#1b1e23;color:#e6e6e6}
+@@ -73,7 +73,7 @@
+ <header><h1>WSHTF &middot; SD card</h1><label class="b">Upload<input id="f" type="file" multiple hidden></label>
+ <button id="mk">New folder</button><button id="rf">Refresh</button><span id="free"></span></header>
+ <details id="fwBox"><summary>Firmware update</summary>
+-<p class="note">Update = <b>Upload</b> the .bin as <code>v&lt;N&gt; of WSHTF.bin</code> &rarr; <b>Check</b> it (CRC-32 of the copy on the card against the file) &rarr; <b>Rename</b> the old build to <code>v&lt;its number&gt; of WSHTF.bin</code> &rarr; <b>Delete</b> the older builds. <code>MESHTASTIC*.bin</code> files are never touched. Every step is written in the log below; a bad copy stops it before anything else changes.</p>
++<p class="note">Update = <b>Upload</b> the .bin as <code>v&lt;N&gt; of WSHTF.bin</code> &rarr; <b>Check</b> it (CRC-32 of the copy on the card against the file) &rarr; <b>Keep</b> the previous build &rarr; <b>Delete</b> the older builds. Only files named <code>v&lt;N&gt; of WSHTF.bin</code> count as builds; others (<code>MESHTASTIC*.bin</code> too) are never touched. Every step is written in the log below; a bad copy stops it before anything else changes.</p>
+ <div class="fw"><input id="fwFile" type="file" accept=".bin"><label>Version v<input id="fwV" type="number" min="1"></label><button id="fwBtn" disabled>Update</button></div>
+ <ol id="fwPlan"></ol></details>
+ <div class="lh">Log</div><div id="log"></div>
+@@ -133,18 +133,15 @@
+ addEventListener('dragleave',e=>{if(--dc<=0){dc=0;$('drop').style.display='none'}});
+ addEventListener('dragover',e=>e.preventDefault());
+ addEventListener('drop',e=>{e.preventDefault();dc=0;$('drop').style.display='none';add(e.dataTransfer.files)});
+-// the firmware builds at the top of the card: v<N> of WSHTF.bin, and the names from before it
+-// (A WSHTF - Jezus Edition v<N>.bin, WSHTF - Jezus Edition v<N>.bin, SHTF - Jezus edition v<N>.bin)
+-const NEW=/^v(\d+) of WSHTF\.bin$/,OLD=/^(A )?W?SHTF - Jezus [Ee]dition v(\d+)\.bin$/,fwName=v=>'v'+v+' of WSHTF.bin';
+-function builds(){const r=[];for(const[n,d]of root){if(d)continue;let m=NEW.exec(n);if(m){r.push({name:n,v:+m[1],ok:1});continue}
+-m=OLD.exec(n);if(m)r.push({name:n,v:+m[2],ok:0})}return r}
++// the firmware builds at the top of the card: v<N> of WSHTF.bin (only these; files with other names are
++// left alone)
++const BUILD=/^v(\d+) of WSHTF\.bin$/,fwName=v=>'v'+v+' of WSHTF.bin';
++function builds(){const r=[];for(const[n,d]of root){const m=!d&&BUILD.exec(n);if(m)r.push({name:n,v:+m[1]})}return r}
+ async function loadRoot(){root=(await(await req('GET','/api/list?path=/')).json()).entries}
+-function steps(n,f){const t=fwName(n),all=builds(),bs=all.filter(b=>b.v!==n).sort((a,b)=>b.v-a.v||b.ok-a.ok),s=[];
++function steps(n,f){const t=fwName(n),all=builds(),bs=all.filter(b=>b.v!==n).sort((a,b)=>b.v-a.v),s=[];
+ s.push({k:'up',t:'Upload '+f.name+' ('+sz(f.size)+') as '+t+(all.some(b=>b.name==t)?' (the one there is replaced)':'')});
+ s.push({k:'ck',t:'Check '+t+': CRC-32 of the copy on the card against the file'});
+-for(const b of all)if(b.v===n&&b.name!==t)s.push({k:'rm',t:'Delete '+b.name+' (the same build under an old name)',name:b.name});
+-const p=bs[0];if(p){const pn=fwName(p.v);
+-if(p.name!==pn)s.push({k:'mv',t:'Rename the old build '+p.name+' to '+pn,from:p.name,to:pn});else s.push({k:'keep',t:'Keep the old build '+pn});
++const p=bs[0];if(p){s.push({k:'keep',t:'Keep the old build '+p.name});
+ for(const o of bs.slice(1))s.push({k:'rm',t:'Delete the older build '+o.name,name:o.name})}
+ return s}
+ function plan(){const n=+$('fwV').value,f=$('fwFile').files[0],ol=$('fwPlan');
+@@ -156,14 +153,13 @@
+ $('fwBtn').onclick=async()=>{const n=+$('fwV').value,f=$('fwFile').files[0];if(busy||!f||!(n>0))return;
+ busy=true;$('fwBtn').disabled=true;const t='/'+fwName(n);
+ try{await loadRoot();const ss=steps(n,f);
+-log('Firmware update to '+fwName(n)+': '+ss.length+' steps: upload, check, rename the old build, delete the older ones');
+-await note('Firmware update to '+fwName(n)+': upload, check, rename old, delete oldest');
++log('Firmware update to '+fwName(n)+': '+ss.length+' steps: upload, check, keep the old build, delete the older ones');
++await note('Firmware update to '+fwName(n)+': upload, check, keep old, delete oldest');
+ for(const[i,s]of ss.entries()){const st='Step '+(i+1)+'/'+ss.length+': ';
+ if(s.k=='up'){log(st+'upload '+f.name+' as '+t);await upload(f,t)}
+ else if(s.k=='ck'){log(st+'check '+t);if(!await check(f,t)){log('Delete '+t+': a bad copy must not be installed','bad');
+ await req('POST','/api/delete?path='+U(t)).then(()=>log('Deleted '+t)).catch(e=>log('Delete '+t+': '+e.message,'bad'));
+ throw new Error('Update stopped: the old builds are left as they were. Try again.')}}
+-else if(s.k=='mv'){log(st+'rename the old build /'+s.from+' to /'+s.to);await req('POST','/api/rename?from='+U('/'+s.from)+'&to='+U('/'+s.to));log('Renamed /'+s.from+' to /'+s.to)}
+ else if(s.k=='rm'){log(st+'delete /'+s.name);await req('POST','/api/delete?path='+U('/'+s.name));log('Deleted /'+s.name)}
+ else log(st+s.t.charAt(0).toLowerCase()+s.t.slice(1))}
+ log('Update done: '+fwName(n)+' is on the card and checked. Close the WUI and install it with the Launcher.','ok');
