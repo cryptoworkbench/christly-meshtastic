@@ -69,6 +69,7 @@ void variant_shutdown() {}
 #if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 static bool bluetoothMemoryReleased;
 static bool bluetoothMemoryReleaseWarned;
+static bool bluetoothLent; // to the UI's Bluetooth files app: setBluetoothEnable() leaves it alone
 #endif
 
 #if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
@@ -122,6 +123,8 @@ static const char *getBluetoothReleaseReason()
 #if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 void setBluetoothEnable(bool enable)
 {
+    if (bluetoothLent)
+        return;
     if (enable && bluetoothMemoryReleased) {
         if (!shouldReleaseBluetoothMemory() && !bluetoothMemoryReleaseWarned) {
             bluetoothMemoryReleaseWarned = true;
@@ -195,6 +198,30 @@ void esp32BluetoothOffUntilReboot()
 #endif
     // setBluetoothEnable(true) (e.g. when the screen goes dark) leaves it off now
     bluetoothMemoryReleased = true;
+#endif
+}
+
+bool esp32BluetoothLend()
+{
+#if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    if (bluetoothMemoryReleased)
+        return false;
+    if (nimbleBluetooth && nimbleBluetooth->isActive())
+        nimbleBluetooth->deinit(false);
+    bluetoothLent = true;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void esp32BluetoothReturn()
+{
+#if !defined(CONFIG_IDF_TARGET_ESP32S2) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+    if (!bluetoothLent)
+        return;
+    bluetoothLent = false;
+    setBluetoothEnable(true); // Meshtastic's stack again, when it's enabled
 #endif
 }
 

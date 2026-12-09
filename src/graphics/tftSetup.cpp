@@ -5,6 +5,7 @@
 #include "sleep.h"
 
 #include "api/PacketAPI.h"
+#include "comms/BtShare.h"
 #include "comms/PacketClient.h"
 #include "comms/PacketServer.h"
 #include "graphics/DeviceScreen.h"
@@ -856,6 +857,10 @@ void tftSetup(void)
         gpsIntervalSetter = new GpsIntervalSetter();
 #ifdef ARCH_ESP32
         wuiBluetoothOff = new WuiBluetoothOff();
+#endif
+#if defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH && defined(CONFIG_BT_NIMBLE_ROLE_CENTRAL) &&                       \
+    defined(CONFIG_BT_NIMBLE_ROLE_OBSERVER)
+        bts::firmwareLink(); // the Bluetooth files app's radio; its thread made here, on the main task
 #endif
 #ifdef ARCH_ESP32
         if (!tftSleepObserver) {

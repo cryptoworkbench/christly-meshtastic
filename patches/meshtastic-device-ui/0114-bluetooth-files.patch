@@ -1,0 +1,2473 @@
+--- /dev/null
++++ b/include/comms/BtShare.h
+@@ -0,0 +1,235 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <vector>
++
++#include "storage/IStorage.h"
++
++/**
++ * Bluetooth files: the SD card shared over Bluetooth Low Energy, with other T-Decks (the app's client)
++ * and with a web page in Chrome (Web Bluetooth). While the app is open the T-Deck is a GATT server
++ * with one service, visible under its own name; a client writes requests to RX and gets the answers as
++ * notifications of TX. A session starts with HELLO and the 6-digit code the server's screen shows.
++ *
++ * Packets: one op byte, then the fields, little endian. Paths are absolute, UTF-8.
++ *   HELLO   01 ver:u8 codeLen:u8 code name            -> 81 st ver:u8 maxPacket:u16 name
++ *   LIST    02 path                                    -> 82 st last:u8 {flags:u8 size:u32 len:u8 name}...
++ *   READ    03 tag:u8 offset:u32 count:u8 path         -> count x 83 st tag:u8 offset:u32 data
++ *           (an empty data part is the end of the file; a new READ ends the one before)
++ *   STAT    04 path                                    -> 84 st isDir:u8 size:u32
++ *   CREATE  05 size:u32 path                           -> 85 st  (written to path.btpart until FINISH)
++ *   DATA    06 offset:u32 data   (write without response; ignored unless offset is where the file is)
++ *   SYNC    07                                         -> 87 st written:u32
++ *   FINISH  08                                         -> 88 st
++ *   DELETE  09 path (a folder with all in it)          -> 89 st
++ *   MKDIR   0a path                                    -> 8a st
++ *   RENAME  0b from 00 to                              -> 8b st
++ *   INFO    0c                                         -> 8c st freeKB:u32 totalKB:u32
++ *   ABORT   0d (stops a READ, drops a CREATE)          -> 8d st
++ *   CRC     0e path                                    -> 8e st crc32:u32 size:u32  (zlib's CRC-32)
++ */
++namespace bts
++{
++#define BTS_SERVICE_UUID "5753c0de-0001-4a5a-b1e5-000000000000"
++#define BTS_RX_UUID "5753c0de-0002-4a5a-b1e5-000000000000"
++#define BTS_TX_UUID "5753c0de-0003-4a5a-b1e5-000000000000"
++
++constexpr uint8_t kVersion = 1;
++
++enum Op : uint8_t {
++    eHello = 0x01,
++    eList,
++    eRead,
++    eStat,
++    eCreate,
++    eData,
++    eSync,
++    eFinish,
++    eDelete,
++    eMkdir,
++    eRename,
++    eInfo,
++    eAbort,
++    eCrc,
++    eReply = 0x80, // a reply's op is the request's with this bit
++};
++
++enum Status : uint8_t { eOk = 0, eBadCode, eNotFound, eIoError, eBadRequest, eExists, eNoSession, eFull };
++
++const char *statusText(uint8_t st);
++
++struct Peer {
++    std::string id;   // what connect() takes (the address)
++    std::string name; // what it calls itself
++    int rssi;
++};
++
++/**
++ * The radio, from the firmware (ESP32: NimBLE) or the simulator's stand-in. Not thread bound itself;
++ * the app calls it from the UI task only
++ */
++class Link
++{
++  public:
++    enum State { eOff, eStarting, eReady, eStopping, eFailed };
++    virtual ~Link() = default;
++
++    // takes Bluetooth over from Meshtastic (its phone link pauses) and becomes visible as name
++    virtual void begin(const char *name) = 0;
++    // gives Bluetooth back to Meshtastic
++    virtual void end(void) = 0;
++    virtual State state(void) = 0;
++
++    // someone connected to us (a T-Deck or the web page)
++    virtual bool serverConnected(void) = 0;
++    virtual bool serverRecv(std::vector<uint8_t> &pkt) = 0;
++    // false when the radio's buffers are full: send it again later
++    virtual bool serverSend(const uint8_t *data, size_t len) = 0;
++    virtual size_t serverMaxPacket(void) = 0;
++    virtual void serverKick(void) = 0;
++
++    // us connected to another T-Deck
++    virtual void scan(bool on) = 0;
++    virtual std::vector<Peer> peers(void) = 0;
++    virtual void connect(const std::string &id) = 0;
++    virtual void disconnect(void) = 0;
++    enum ClientState { eIdle, eConnecting, eConnected, eLost };
++    virtual ClientState clientState(void) = 0;
++    virtual bool clientRecv(std::vector<uint8_t> &pkt) = 0;
++    virtual bool clientSend(const uint8_t *data, size_t len) = 0;
++    virtual size_t clientMaxPacket(void) = 0;
++};
++
++// the firmware's link, or the simulator's (a simulated T-Deck that serves this SD card under code 123456)
++Link *radio(IStorage *(*storage)(void));
++// the firmware's link (ESP32 with NimBLE), where the firmware has one
++Link *firmwareLink(void);
++
++/**
++ * The server side, on the UI task: answers what a client asks, from the SD card
++ */
++class Server
++{
++  public:
++    explicit Server(IStorage *(*storage)(void)) : sd(storage) {}
++    ~Server();
++    // a new session (someone connected): asks for HELLO with this code
++    void reset(const std::string &code);
++    // the biggest packet the link takes now (its MTU - 3), which HELLO tells the client
++    void setMaxPacket(size_t n) { maxPkt = n < 20 ? 20 : n; }
++    void receive(const uint8_t *pkt, size_t len);
++    // sends what's waiting while send() takes it, for up to budgetMs; true when there was something to do
++    bool poll(bool (*send)(void *ctx, const uint8_t *, size_t), void *ctx, size_t maxPacket, uint32_t budgetMs);
++    bool wantsInput(void) const { return outbox.size() < 4; }
++    // the client's name after HELLO ("" before), what it did last ("Sending a.jpg 45%"); wrong codes
++    const std::string &peerName(void) const { return peer; }
++    bool activityChanged(void);
++    const std::string &activity(void) const { return act; }
++    int badCodes(void) const { return wrongCodes; }
++
++  private:
++    void reply(std::vector<uint8_t> &&pkt);
++    void status(uint8_t op, uint8_t st);
++    void dropUpload(void);
++    void setActivity(const std::string &text);
++    bool flush(void);
++
++    IStorage *(*sd)(void);
++    std::string code, peer, act;
++    bool authed = false, actNew = false;
++    int wrongCodes = 0;
++    size_t maxPkt = 20;
++    std::vector<std::vector<uint8_t>> outbox;
++    size_t outHead = 0;
++    // READ under way
++    std::unique_ptr<IFile> rfile;
++    std::string rpath;
++    uint64_t rsize = 0;
++    uint32_t roff = 0;
++    int rcount = 0;
++    uint8_t rtag = 0;
++    // CREATE under way
++    std::unique_ptr<IFile> wfile;
++    std::string wpath;
++    uint32_t wsize = 0, wdone = 0;
++    std::vector<uint8_t> wbuf;
++    uint32_t lastPct = 101;
++    // CRC under way
++    std::unique_ptr<IFile> cfile;
++    std::string cpath;
++    uint64_t csize = 0, cdone = 0;
++    uint32_t crc = 0;
++};
++
++struct Entry {
++    std::string name;
++    bool isDir;
++    uint32_t size;
++};
++
++/**
++ * The client side, on the UI task: a session with another T-Deck, one job at a time
++ */
++class Client
++{
++  public:
++    enum State { eIdle, eConnecting, eLogin, eReady, eFailed };
++    enum Job { eNone, eListing, eDownload, eUpload, eRemove, eRenaming };
++
++    void start(Link *link, const std::string &peerId, const std::string &code, const std::string &myName);
++    void stop(void);
++    State state(void) const { return st; }
++    const std::string &error(void) const { return err; }
++    const std::string &peerName(void) const { return peer; }
++
++    bool list(const std::string &dir);
++    bool download(const std::string &remote, uint32_t size, IStorage *to, const std::string &local);
++    bool upload(IStorage *from, const std::string &local, const std::string &remote);
++    bool remove(const std::string &remote);
++    bool rename(const std::string &from, const std::string &to);
++    void cancel(void);
++    Job job(void) const { return jb; }
++    // true once when a job ended; jobError() is empty when it went well
++    bool jobDone(void);
++    const std::string &jobError(void) const { return jerr; }
++    const std::vector<Entry> &entries(void) const { return listing; }
++    const std::string &listDir(void) const { return ldir; }
++    uint64_t done(void) const { return bytes; }
++    uint64_t total(void) const { return totalBytes; }
++
++    void poll(uint32_t budgetMs);
++
++  private:
++    bool send(const std::vector<uint8_t> &pkt);
++    void handle(const std::vector<uint8_t> &pkt);
++    void endJob(const std::string &error);
++    void sendRead(void);
++    void fail(const std::string &error);
++
++    Link *ln = nullptr;
++    State st = eIdle;
++    Job jb = eNone;
++    bool jbDone = false;
++    std::string err, jerr, peer, code, myName, peerId;
++    size_t maxPkt = 20;
++    uint32_t waitSince = 0;
++    std::vector<uint8_t> pending; // a request the radio didn't take yet
++    std::vector<Entry> listing, found;
++    std::string ldir;
++    // transfers
++    IStorage *local = nullptr;
++    std::unique_ptr<IFile> file;
++    std::string localPath, tmpPath, remotePath;
++    uint64_t bytes = 0, totalBytes = 0;
++    uint8_t tag = 0;
++    int got = 0, window = 16, retries = 0;
++    uint32_t offset = 0;
++    int sentSinceSync = 0;
++    bool syncing = false, finishing = false, created = false;
++    std::vector<uint8_t> chunk;
++};
++
++} // namespace bts
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -78,6 +78,9 @@
+     // the WUI takes every key and the trackball while it's open; true when it did
+     static bool wuiKey(lv_indev_t *indev, uint32_t key);
+     static bool wuiEncoder(lv_indev_t *indev, lv_indev_data_t *data);
++    // Bluetooth files takes every key and the trackball while it's open; true when it did
++    static bool btFilesKey(lv_indev_t *indev, uint32_t key);
++    static bool btFilesEncoder(lv_indev_t *indev, lv_indev_data_t *data);
+ 
+     // methods to update view
+     void setMyInfo(uint32_t nodeNum, meshtastic_MyNodeInfo_device_id_t device_id) override;
+@@ -585,6 +588,9 @@
+     static void ui_event_usb_copy(lv_event_t *e);
+     void createWuiButton(void);
+     void createWui(void);
++    void createBtFilesButton(void);
++    void createBtFiles(void);
++    static void ui_event_bt_files(lv_event_t *e);
+     static void ui_event_wui(lv_event_t *e);
+     void createChessButton(void);
+     void createChess(void);
+--- /dev/null
++++ b/source/comms/BtShare.cpp
+@@ -0,0 +1,1110 @@
++#include "comms/BtShare.h"
++
++#include "lvgl.h"
++#include "storage/IStorage.h"
++#include "util/ILog.h"
++#include <algorithm>
++#include <cstring>
++#include <deque>
++#include <strings.h>
++
++namespace bts
++{
++namespace
++{
++constexpr uint32_t kWriteBuf = 4096;     // the server writes an upload to the card in pieces this big
++constexpr uint32_t kHelloTimeout = 8000; // ms
++constexpr uint32_t kReplyTimeout = 4000; // ms; a job without an answer for this long fails
++constexpr uint32_t kRetryTimeout = 1500; // ms; a READ or SYNC without an answer is asked again after this
++constexpr uint32_t kConnectTimeout = 20000;
++
++void put16(std::vector<uint8_t> &v, uint16_t n)
++{
++    v.push_back(n & 0xff);
++    v.push_back(n >> 8);
++}
++
++void put32(std::vector<uint8_t> &v, uint32_t n)
++{
++    for (int i = 0; i < 4; i++)
++        v.push_back((n >> (8 * i)) & 0xff);
++}
++
++uint16_t get16(const uint8_t *p)
++{
++    return p[0] | (p[1] << 8);
++}
++
++uint32_t get32(const uint8_t *p)
++{
++    return p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++void putStr(std::vector<uint8_t> &v, const std::string &s)
++{
++    v.insert(v.end(), s.begin(), s.end());
++}
++
++// an absolute path without "." or ".." parts, empty parts or a slash at the end; false when it isn't one
++bool cleanPath(std::string &path)
++{
++    if (path.empty() || path[0] != '/' || path.find('\\') != std::string::npos || path.find('\0') != std::string::npos)
++        return false;
++    std::string out;
++    size_t pos = 1;
++    while (pos <= path.size()) {
++        size_t end = path.find('/', pos);
++        if (end == std::string::npos)
++            end = path.size();
++        std::string part = path.substr(pos, end - pos);
++        if (part == "." || part == "..")
++            return false;
++        if (!part.empty())
++            out += "/" + part;
++        pos = end + 1;
++    }
++    path = out.empty() ? "/" : out;
++    return true;
++}
++
++std::string baseName(const std::string &path)
++{
++    return path.substr(path.find_last_of('/') + 1);
++}
++
++// deletes a file, or a folder with all in it
++bool removeTree(IStorage *sd, const std::string &path, int depth = 0)
++{
++    std::vector<std::pair<std::string, bool>> entries;
++    if (depth < 32 && sd->list(path.c_str(), [&entries](const char *name, bool isDir) { entries.push_back({name, isDir}); })) {
++        for (auto &e : entries) {
++            std::string sub = path == "/" ? "/" + e.first : path + "/" + e.first;
++            if (!(e.second ? removeTree(sd, sub, depth + 1) : sd->remove(sub.c_str())))
++                return false;
++        }
++    }
++    return sd->remove(path.c_str());
++}
++
++// zlib's CRC-32, going on from crc (0 to start)
++uint32_t crc32(uint32_t crc, const uint8_t *p, size_t n)
++{
++    static uint32_t table[256];
++    if (!table[1])
++        for (uint32_t i = 0; i < 256; i++) {
++            uint32_t c = i;
++            for (int k = 0; k < 8; k++)
++                c = c & 1 ? 0xedb88320u ^ (c >> 1) : c >> 1;
++            table[i] = c;
++        }
++    crc = ~crc;
++    while (n--)
++        crc = table[(crc ^ *p++) & 0xff] ^ (crc >> 8);
++    return ~crc;
++}
++
++std::string pathOf(const uint8_t *p, size_t len)
++{
++    return std::string((const char *)p, len);
++}
++} // namespace
++
++const char *statusText(uint8_t st)
++{
++    switch (st) {
++    case eOk:
++        return "OK";
++    case eBadCode:
++        return "Wrong code";
++    case eNotFound:
++        return "Not found";
++    case eIoError:
++        return "SD card error";
++    case eBadRequest:
++        return "Bad request";
++    case eExists:
++        return "Already there";
++    case eNoSession:
++        return "Not logged in";
++    case eFull:
++        return "SD card full";
++    default:
++        return "Error";
++    }
++}
++
++// ---------------------------------------------------------------------------------------------- server
++
++Server::~Server()
++{
++    dropUpload();
++}
++
++void Server::reset(const std::string &newCode)
++{
++    code = newCode;
++    authed = false;
++    peer.clear();
++    wrongCodes = 0;
++    outbox.clear();
++    outHead = 0;
++    rfile.reset();
++    rpath.clear();
++    rcount = 0;
++    cfile.reset();
++    dropUpload();
++    setActivity("");
++}
++
++bool Server::activityChanged(void)
++{
++    bool changed = actNew;
++    actNew = false;
++    return changed;
++}
++
++void Server::setActivity(const std::string &text)
++{
++    if (text != act) {
++        act = text;
++        actNew = true;
++    }
++}
++
++void Server::reply(std::vector<uint8_t> &&pkt)
++{
++    outbox.push_back(std::move(pkt));
++}
++
++void Server::status(uint8_t op, uint8_t st)
++{
++    reply({(uint8_t)(op | eReply), st});
++}
++
++// an upload that won't be finished: the part written so far goes
++void Server::dropUpload(void)
++{
++    if (wfile) {
++        wfile.reset();
++        if (IStorage *s = sd())
++            s->remove((wpath + ".btpart").c_str());
++    }
++    wbuf.clear();
++    wpath.clear();
++}
++
++// what's buffered of an upload onto the card
++bool Server::flush(void)
++{
++    if (!wfile || wbuf.empty())
++        return true;
++    bool ok = wfile->write(wbuf.data(), wbuf.size()) == (int32_t)wbuf.size();
++    wbuf.clear();
++    return ok;
++}
++
++void Server::receive(const uint8_t *p, size_t len)
++{
++    if (len < 1)
++        return;
++    uint8_t op = p[0];
++    IStorage *s = sd();
++    if (op == eHello) {
++        if (len < 3 || len < 3u + p[2]) {
++            status(op, eBadRequest);
++            return;
++        }
++        std::string given((const char *)p + 3, p[2]);
++        if (given != code) {
++            wrongCodes++;
++            authed = false;
++            status(op, eBadCode);
++            return;
++        }
++        authed = true;
++        wrongCodes = 0;
++        peer.assign((const char *)p + 3 + p[2], len - 3 - p[2]);
++        if (peer.size() > 40)
++            peer.resize(40);
++        std::vector<uint8_t> r{(uint8_t)(op | eReply), eOk, kVersion};
++        put16(r, maxPkt);
++        reply(std::move(r));
++        setActivity("Connected: " + (peer.empty() ? std::string("?") : peer));
++        return;
++    }
++    if (!authed) {
++        if (op != eData)
++            status(op, eNoSession);
++        return;
++    }
++    if (!s) {
++        if (op != eData)
++            status(op, eIoError);
++        return;
++    }
++
++    switch (op) {
++    case eList: {
++        std::string path = pathOf(p + 1, len - 1);
++        if (!cleanPath(path)) {
++            status(op, eBadRequest);
++            break;
++        }
++        std::vector<uint8_t> pkt{(uint8_t)(op | eReply), eOk, 0};
++        bool any = false;
++        bool ok = s->listSized(path.c_str(), [&](const char *name, bool isDir, uint64_t size) {
++            size_t n = strlen(name);
++            if (n > 255 || 3 + 6 + n > maxPkt)
++                return; // doesn't fit into a packet
++            if (pkt.size() + 6 + n > maxPkt) {
++                reply(std::move(pkt));
++                pkt = {(uint8_t)(op | eReply), eOk, 0};
++            }
++            pkt.push_back(isDir ? 1 : 0);
++            put32(pkt, size > 0xffffffffull ? 0xffffffffu : (uint32_t)size);
++            pkt.push_back((uint8_t)n);
++            pkt.insert(pkt.end(), name, name + n);
++            any = true;
++        });
++        if (!ok) {
++            status(op, eNotFound);
++            break;
++        }
++        (void)any;
++        pkt[2] = 1; // the last one
++        reply(std::move(pkt));
++        break;
++    }
++    case eRead: {
++        if (len < 7) {
++            status(op, eBadRequest);
++            break;
++        }
++        uint8_t tag = p[1];
++        uint32_t off = get32(p + 2);
++        int count = p[6];
++        std::string path = pathOf(p + 7, len - 7);
++        bool ok = cleanPath(path);
++        if (ok && (!rfile || rpath != path)) {
++            rfile = s->open(path.c_str(), OpenMode::Read);
++            rpath = path;
++            rsize = rfile ? rfile->size() : 0;
++            lastPct = 101;
++        }
++        if (!ok || !rfile) {
++            rfile.reset();
++            std::vector<uint8_t> r{(uint8_t)(op | eReply), ok ? (uint8_t)eNotFound : (uint8_t)eBadRequest, tag};
++            put32(r, off);
++            reply(std::move(r));
++            rcount = 0;
++            break;
++        }
++        rtag = tag;
++        roff = off;
++        rcount = std::max(count, 1);
++        break;
++    }
++    case eStat: {
++        std::string path = pathOf(p + 1, len - 1);
++        if (!cleanPath(path)) {
++            status(op, eBadRequest);
++            break;
++        }
++        std::unique_ptr<IFile> f = path == "/" ? nullptr : s->open(path.c_str(), OpenMode::Read);
++        std::vector<uint8_t> r{(uint8_t)(op | eReply), eOk, 0};
++        if (f) {
++            uint64_t size = f->size();
++            put32(r, size > 0xffffffffull ? 0xffffffffu : (uint32_t)size);
++        } else if (s->list(path.c_str(), [](const char *, bool) {})) {
++            r[2] = 1;
++            put32(r, 0);
++        } else {
++            status(op, eNotFound);
++            break;
++        }
++        reply(std::move(r));
++        break;
++    }
++    case eCreate: {
++        if (len < 6) {
++            status(op, eBadRequest);
++            break;
++        }
++        uint32_t size = get32(p + 1);
++        std::string path = pathOf(p + 5, len - 5);
++        dropUpload();
++        if (!cleanPath(path) || path == "/") {
++            status(op, eBadRequest);
++            break;
++        }
++        StorageInfo info;
++        if (s->info(info) && info.statsValid && info.free && info.free < (uint64_t)size + 65536) {
++            status(op, eFull);
++            break;
++        }
++        wfile = s->open((path + ".btpart").c_str(), OpenMode::Write);
++        if (!wfile) {
++            status(op, eIoError);
++            break;
++        }
++        wpath = path;
++        wsize = size;
++        wdone = 0;
++        wbuf.reserve(kWriteBuf + 512);
++        lastPct = 101;
++        status(op, eOk);
++        setActivity("Receiving " + baseName(path));
++        break;
++    }
++    case eData: {
++        if (!wfile || len < 5 || get32(p + 1) != wdone)
++            break; // out of order: the client sends it again after SYNC
++        uint32_t n = len - 5;
++        wbuf.insert(wbuf.end(), p + 5, p + len);
++        wdone += n;
++        if (wbuf.size() >= kWriteBuf && !flush()) {
++            dropUpload();
++            break;
++        }
++        uint32_t pct = wsize ? (uint32_t)((uint64_t)wdone * 100 / wsize) : 100;
++        if (pct != lastPct) {
++            lastPct = pct;
++            setActivity("Receiving " + baseName(wpath) + " " + std::to_string(pct) + "%");
++        }
++        break;
++    }
++    case eSync: {
++        bool ok = flush();
++        std::vector<uint8_t> r{(uint8_t)(op | eReply), (uint8_t)(wfile && ok ? eOk : eIoError)};
++        put32(r, wdone);
++        reply(std::move(r));
++        break;
++    }
++    case eFinish: {
++        if (!wfile || !flush() || wdone != wsize) {
++            dropUpload();
++            status(op, eIoError);
++            break;
++        }
++        wfile.reset();
++        std::string tmp = wpath + ".btpart";
++        if (s->exists(wpath.c_str()))
++            s->remove(wpath.c_str());
++        bool ok = s->rename(tmp.c_str(), wpath.c_str());
++        if (!ok)
++            s->remove(tmp.c_str());
++        setActivity((ok ? "Received " : "Failed: ") + baseName(wpath));
++        wpath.clear();
++        status(op, ok ? eOk : eIoError);
++        break;
++    }
++    case eDelete: {
++        std::string path = pathOf(p + 1, len - 1);
++        if (!cleanPath(path) || path == "/") {
++            status(op, eBadRequest);
++            break;
++        }
++        bool ok = s->exists(path.c_str()) && removeTree(s, path);
++        if (ok)
++            setActivity("Deleted " + baseName(path));
++        status(op, ok ? eOk : eNotFound);
++        break;
++    }
++    case eMkdir: {
++        std::string path = pathOf(p + 1, len - 1);
++        if (!cleanPath(path) || path == "/") {
++            status(op, eBadRequest);
++            break;
++        }
++        status(op, s->mkdir(path.c_str()) ? eOk : eIoError);
++        break;
++    }
++    case eRename: {
++        const uint8_t *zero = (const uint8_t *)memchr(p + 1, 0, len - 1);
++        if (!zero) {
++            status(op, eBadRequest);
++            break;
++        }
++        std::string from = pathOf(p + 1, zero - p - 1), to = pathOf(zero + 1, p + len - zero - 1);
++        if (!cleanPath(from) || !cleanPath(to) || from == "/" || to == "/") {
++            status(op, eBadRequest);
++            break;
++        }
++        if (s->exists(to.c_str())) {
++            status(op, eExists);
++            break;
++        }
++        if (rpath == from)
++            rfile.reset();
++        status(op, s->rename(from.c_str(), to.c_str()) ? eOk : eIoError);
++        break;
++    }
++    case eInfo: {
++        StorageInfo info;
++        std::vector<uint8_t> r{(uint8_t)(op | eReply), eOk};
++        if (!s->info(info)) {
++            status(op, eIoError);
++            break;
++        }
++        put32(r, (uint32_t)std::min<uint64_t>(info.free / 1024, 0xffffffffu));
++        put32(r, (uint32_t)std::min<uint64_t>(info.size / 1024, 0xffffffffu));
++        reply(std::move(r));
++        break;
++    }
++    case eCrc: {
++        std::string path = pathOf(p + 1, len - 1);
++        if (!cleanPath(path)) {
++            status(op, eBadRequest);
++            break;
++        }
++        cfile = s->open(path.c_str(), OpenMode::Read);
++        if (!cfile) {
++            status(op, eNotFound);
++            break;
++        }
++        cpath = path;
++        csize = cfile->size();
++        cdone = 0;
++        crc = 0;
++        lastPct = 101;
++        break;
++    }
++    case eAbort:
++        rcount = 0;
++        cfile.reset();
++        rfile.reset();
++        rpath.clear();
++        dropUpload();
++        status(op, eOk);
++        break;
++    default:
++        status(op, eBadRequest);
++        break;
++    }
++}
++
++bool Server::poll(bool (*send)(void *ctx, const uint8_t *, size_t), void *ctx, size_t maxPacket, uint32_t budgetMs)
++{
++    maxPkt = std::max<size_t>(maxPacket, 20);
++    uint32_t start = lv_tick_get();
++    bool did = false;
++    for (;;) {
++        while (outHead < outbox.size()) {
++            const std::vector<uint8_t> &pkt = outbox[outHead];
++            if (!send(ctx, pkt.data(), pkt.size()))
++                return true;
++            outHead++;
++            did = true;
++        }
++        outbox.clear();
++        outHead = 0;
++        if (cfile && rcount <= 0 && lv_tick_elaps(start) < budgetMs) {
++            // the CRC in slices: the SD card is shared with the screen
++            uint8_t buf[2048];
++            int32_t n = csize > cdone ? cfile->read(buf, sizeof(buf)) : 0;
++            if (n > 0) {
++                crc = crc32(crc, buf, n);
++                cdone += n;
++                uint32_t pct = (uint32_t)(cdone * 100 / csize);
++                if (pct != lastPct) {
++                    lastPct = pct;
++                    setActivity("Checking " + baseName(cpath) + " " + std::to_string(pct) + "%");
++                }
++                did = true;
++                continue;
++            }
++            std::vector<uint8_t> r{(uint8_t)(eCrc | eReply), (uint8_t)(n < 0 ? eIoError : eOk)};
++            put32(r, crc);
++            put32(r, csize > 0xffffffffull ? 0xffffffffu : (uint32_t)csize);
++            cfile.reset();
++            setActivity("Checked " + baseName(cpath));
++            reply(std::move(r));
++            continue;
++        }
++        if (rcount <= 0 || !rfile || lv_tick_elaps(start) >= budgetMs)
++            break;
++        // the next piece of the file being read
++        std::vector<uint8_t> pkt{(uint8_t)(eRead | eReply), eOk, rtag};
++        put32(pkt, roff);
++        uint32_t room = maxPkt - pkt.size();
++        uint32_t n = roff >= rsize ? 0 : (uint32_t)std::min<uint64_t>(room, rsize - roff);
++        if (n) {
++            pkt.resize(pkt.size() + n);
++            if (!rfile->readAt(roff, pkt.data() + 7, n)) {
++                pkt.resize(7);
++                pkt[1] = eIoError;
++                rcount = 0;
++                rfile.reset();
++                rpath.clear();
++            } else {
++                roff += n;
++                rcount--;
++            }
++        } else {
++            rcount = 0; // the end of the file
++        }
++        uint32_t pct = rsize ? (uint32_t)((uint64_t)roff * 100 / rsize) : 100;
++        if (pct != lastPct) {
++            lastPct = pct;
++            setActivity((pct == 100 ? "Sent " : "Sending ") + baseName(rpath) + (pct == 100 ? "" : " " + std::to_string(pct) + "%"));
++        }
++        reply(std::move(pkt));
++    }
++    return did;
++}
++
++// ---------------------------------------------------------------------------------------------- client
++
++void Client::start(Link *link, const std::string &id, const std::string &theCode, const std::string &name)
++{
++    stop();
++    ln = link;
++    peerId = id;
++    code = theCode;
++    myName = name;
++    err.clear();
++    peer.clear();
++    st = eConnecting;
++    waitSince = lv_tick_get();
++    ln->connect(id);
++}
++
++void Client::stop(void)
++{
++    if (jb != eNone)
++        endJob("Stopped");
++    jbDone = false;
++    if (ln && st != eIdle)
++        ln->disconnect();
++    pending.clear();
++    st = eIdle;
++}
++
++void Client::fail(const std::string &error)
++{
++    if (jb != eNone)
++        endJob(error);
++    err = error;
++    if (ln)
++        ln->disconnect();
++    pending.clear();
++    st = eFailed;
++}
++
++// a request to the server; one the radio can't take now waits in pending (only one at a time)
++bool Client::send(const std::vector<uint8_t> &pkt)
++{
++    if (!pending.empty())
++        return false;
++    if (ln->clientSend(pkt.data(), pkt.size()))
++        return true;
++    pending = pkt;
++    return true;
++}
++
++void Client::endJob(const std::string &error)
++{
++    if (file) {
++        file.reset();
++        if (jb == eDownload && local)
++            local->remove(tmpPath.c_str());
++    }
++    jerr = error;
++    jb = eNone;
++    jbDone = true;
++    syncing = finishing = created = false;
++}
++
++bool Client::jobDone(void)
++{
++    bool d = jbDone;
++    jbDone = false;
++    return d;
++}
++
++bool Client::list(const std::string &dir)
++{
++    if (st != eReady || jb != eNone)
++        return false;
++    std::vector<uint8_t> pkt{eList};
++    putStr(pkt, dir);
++    found.clear();
++    ldir = dir;
++    jb = eListing;
++    jerr.clear();
++    waitSince = lv_tick_get();
++    send(pkt);
++    return true;
++}
++
++
++void Client::sendRead(void)
++{
++    tag++;
++    got = 0;
++    std::vector<uint8_t> pkt{eRead, tag};
++    put32(pkt, offset);
++    pkt.push_back((uint8_t)window);
++    putStr(pkt, remotePath);
++    waitSince = lv_tick_get();
++    send(pkt);
++}
++
++bool Client::download(const std::string &remote, uint32_t size, IStorage *to, const std::string &localFile)
++{
++    if (st != eReady || jb != eNone || !to)
++        return false;
++    local = to;
++    localPath = localFile;
++    tmpPath = localFile + ".btpart";
++    remotePath = remote;
++    file = to->open(tmpPath.c_str(), OpenMode::Write);
++    jerr.clear();
++    if (!file) {
++        jb = eDownload;
++        endJob("Can't write to the SD card");
++        return true;
++    }
++    jb = eDownload;
++    bytes = offset = 0;
++    totalBytes = size;
++    sendRead();
++    return true;
++}
++
++bool Client::upload(IStorage *from, const std::string &localFile, const std::string &remote)
++{
++    if (st != eReady || jb != eNone || !from)
++        return false;
++    local = from;
++    localPath = localFile;
++    remotePath = remote;
++    file = from->open(localFile.c_str(), OpenMode::Read);
++    jerr.clear();
++    jb = eUpload;
++    if (!file) {
++        endJob("Can't read the file");
++        return true;
++    }
++    uint64_t size = file->size();
++    if (size > 0xffffffffull) {
++        endJob("Too big (4 GB or more)");
++        return true;
++    }
++    bytes = offset = 0;
++    totalBytes = size;
++    sentSinceSync = 0;
++    syncing = finishing = created = false;
++    std::vector<uint8_t> pkt{eCreate};
++    put32(pkt, (uint32_t)size);
++    putStr(pkt, remote);
++    waitSince = lv_tick_get();
++    send(pkt);
++    return true;
++}
++
++bool Client::remove(const std::string &remote)
++{
++    if (st != eReady || jb != eNone)
++        return false;
++    std::vector<uint8_t> pkt{eDelete};
++    putStr(pkt, remote);
++    jb = eRemove;
++    jerr.clear();
++    waitSince = lv_tick_get();
++    send(pkt);
++    return true;
++}
++
++bool Client::rename(const std::string &from, const std::string &to)
++{
++    if (st != eReady || jb != eNone)
++        return false;
++    std::vector<uint8_t> pkt{eRename};
++    putStr(pkt, from);
++    pkt.push_back(0);
++    putStr(pkt, to);
++    jb = eRenaming;
++    jerr.clear();
++    waitSince = lv_tick_get();
++    send(pkt);
++    return true;
++}
++
++void Client::cancel(void)
++{
++    if (jb == eNone)
++        return;
++    if (jb == eDownload || jb == eUpload) {
++        pending.clear();
++        send({eAbort});
++    }
++    endJob("Stopped");
++}
++
++void Client::handle(const std::vector<uint8_t> &pkt)
++{
++    if (pkt.size() < 2 || !(pkt[0] & eReply))
++        return;
++    uint8_t op = pkt[0] & ~eReply, status = pkt[1];
++    const uint8_t *p = pkt.data();
++    size_t len = pkt.size();
++    if (op == eHello) {
++        if (st != eLogin)
++            return;
++        if (status != eOk) {
++            fail(statusText(status));
++            return;
++        }
++        if (len >= 5)
++            maxPkt = std::min<size_t>(maxPkt, std::max<uint16_t>(get16(p + 3), 20));
++        st = eReady;
++        return;
++    }
++    retries = 0;
++    switch (jb) {
++    case eListing:
++        if (op != eList)
++            return;
++        if (status != eOk) {
++            endJob(statusText(status));
++            return;
++        }
++        waitSince = lv_tick_get();
++        for (size_t i = 3; i + 6 <= len;) {
++            uint8_t n = p[i + 5];
++            if (i + 6 + n > len)
++                break;
++            found.push_back({std::string((const char *)p + i + 6, n), (p[i] & 1) != 0, get32(p + i + 1)});
++            i += 6 + n;
++        }
++        if (len >= 3 && p[2]) {
++            std::sort(found.begin(), found.end(), [](const Entry &a, const Entry &b) {
++                return a.isDir != b.isDir ? a.isDir : strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
++            });
++            listing.swap(found);
++            found.clear();
++            endJob("");
++        }
++        break;
++    case eDownload: {
++        if (op != eRead || len < 7 || p[2] != tag)
++            return;
++        if (status != eOk) {
++            endJob(statusText(status));
++            return;
++        }
++        waitSince = lv_tick_get();
++        got++;
++        if (get32(p + 3) == offset) {
++            size_t n = len - 7;
++            if (n == 0) {
++                // the end: the file takes the place of one with its name
++                file.reset();
++                if (local->exists(localPath.c_str()))
++                    local->remove(localPath.c_str());
++                bool ok = local->rename(tmpPath.c_str(), localPath.c_str());
++                if (!ok)
++                    local->remove(tmpPath.c_str());
++                endJob(ok ? "" : "Can't write to the SD card");
++                return;
++            }
++            if (file->write(p + 7, n) != (int32_t)n) {
++                endJob("Can't write to the SD card");
++                return;
++            }
++            offset += n;
++            bytes = offset;
++        } else if (get32(p + 3) > offset) {
++            sendRead(); // one got lost: again from there, without waiting for the rest
++            return;
++        }
++        if (got >= window)
++            sendRead();
++        break;
++    }
++    case eUpload:
++        if (op == eCreate) {
++            if (status != eOk)
++                endJob(statusText(status));
++            else
++                created = true;
++            waitSince = lv_tick_get();
++        } else if (op == eSync && syncing && len >= 6) {
++            if (status != eOk) {
++                endJob(statusText(status));
++                return;
++            }
++            uint32_t written = get32(p + 2);
++            syncing = false;
++            sentSinceSync = 0;
++            waitSince = lv_tick_get();
++            if (written != offset) {
++                // some got lost on the way: again from where the server is
++                offset = written;
++                if (!file->seek(offset)) {
++                    endJob("Can't read the file");
++                    return;
++                }
++            }
++            bytes = offset;
++            if (offset >= totalBytes) {
++                finishing = true;
++                send({eFinish});
++            }
++        } else if (op == eFinish && finishing) {
++            endJob(status == eOk ? "" : statusText(status));
++        }
++        break;
++    case eRemove:
++        if (op == eDelete)
++            endJob(status == eOk ? "" : statusText(status));
++        break;
++    case eRenaming:
++        if (op == eRename)
++            endJob(status == eOk ? "" : statusText(status));
++        break;
++    default:
++        break;
++    }
++}
++
++void Client::poll(uint32_t budgetMs)
++{
++    if (!ln || st == eIdle || st == eFailed)
++        return;
++    uint32_t start = lv_tick_get();
++    Link::ClientState cs = ln->clientState();
++    if (st == eConnecting) {
++        if (cs == Link::eConnected) {
++            maxPkt = std::max<size_t>(ln->clientMaxPacket(), 20);
++            std::vector<uint8_t> pkt{eHello, kVersion, (uint8_t)code.size()};
++            putStr(pkt, code);
++            putStr(pkt, myName);
++            st = eLogin;
++            waitSince = lv_tick_get();
++            send(pkt);
++        } else if (cs == Link::eLost || lv_tick_elaps(waitSince) > kConnectTimeout) {
++            fail("Can't connect");
++        }
++        return;
++    }
++    if (cs != Link::eConnected) {
++        fail("Connection lost");
++        return;
++    }
++    if (!pending.empty() && ln->clientSend(pending.data(), pending.size()))
++        pending.clear();
++    std::vector<uint8_t> pkt;
++    while (ln->clientRecv(pkt)) {
++        handle(pkt);
++        if (st != eLogin && st != eReady)
++            return;
++    }
++    if (st == eLogin) {
++        if (lv_tick_elaps(waitSince) > kHelloTimeout)
++            fail("No answer");
++        return;
++    }
++    // the upload: the next window of pieces, then SYNC
++    while (jb == eUpload && created && !syncing && !finishing && pending.empty() && lv_tick_elaps(start) < budgetMs) {
++        if (sentSinceSync >= window || offset >= totalBytes) {
++            syncing = true;
++            waitSince = lv_tick_get();
++            send({eSync});
++            break;
++        }
++        uint32_t n = (uint32_t)std::min<uint64_t>(maxPkt - 5, totalBytes - offset);
++        chunk.assign({eData});
++        put32(chunk, offset);
++        chunk.resize(5 + n);
++        if (file->read(chunk.data() + 5, n) != (int32_t)n) {
++            endJob("Can't read the file");
++            break;
++        }
++        if (!ln->clientSend(chunk.data(), chunk.size())) {
++            file->seek(offset); // the radio is full: this piece again next time
++            break;
++        }
++        offset += n;
++        sentSinceSync++;
++    }
++    uint32_t waited = lv_tick_elaps(waitSince);
++    if (jb == eDownload && waited > kRetryTimeout) {
++        if (++retries > 8)
++            endJob("No answer");
++        else
++            sendRead(); // asks again from where we are
++    } else if (jb == eUpload && syncing && waited > kRetryTimeout) {
++        if (++retries > 8) {
++            endJob("No answer");
++        } else {
++            waitSince = lv_tick_get();
++            send({eSync});
++        }
++    } else if (jb != eNone && waited > kReplyTimeout) {
++        endJob("No answer");
++    }
++}
++
++// ---------------------------------------------------------------------------------------------- simulator
++
++namespace
++{
++/**
++ * The simulator's radio: no Bluetooth, but one T-Deck nearby, "WSHTF-SIM", that serves this computer's SD
++ * card folder under code 123456, so that the app's client and server can be tried out against each other
++ */
++class SimLink : public Link
++{
++  public:
++    explicit SimLink(IStorage *(*storage)(void)) : peer(storage) {}
++
++    void begin(const char *) override
++    {
++        st = eStarting;
++        since = lv_tick_get();
++    }
++    void end(void) override
++    {
++        disconnect();
++        st = eOff;
++    }
++    State state(void) override
++    {
++        if (st == eStarting && lv_tick_elaps(since) > 600)
++            st = eReady;
++        return st;
++    }
++
++    bool serverConnected(void) override { return false; }
++    bool serverRecv(std::vector<uint8_t> &) override { return false; }
++    bool serverSend(const uint8_t *, size_t) override { return false; }
++    size_t serverMaxPacket(void) override { return 244; }
++    void serverKick(void) override {}
++
++    void scan(bool on) override
++    {
++        scanning = on;
++        if (on)
++            scanSince = lv_tick_get();
++    }
++    std::vector<Peer> peers(void) override
++    {
++        if (st != eReady || lv_tick_elaps(scanSince) < 1200)
++            return {};
++        return {{"sim", "WSHTF-SIM", -48}};
++    }
++    void connect(const std::string &id) override
++    {
++        cs = id == "sim" ? eConnecting : eLost;
++        connSince = lv_tick_get();
++        toClient.clear();
++        peer.reset("123456");
++        peer.setMaxPacket(244);
++    }
++    void disconnect(void) override
++    {
++        cs = eIdle;
++        toClient.clear();
++        peer.reset("123456");
++    }
++    ClientState clientState(void) override
++    {
++        if (cs == eConnecting && lv_tick_elaps(connSince) > 800)
++            cs = eConnected;
++        return cs;
++    }
++    bool clientSend(const uint8_t *data, size_t len) override
++    {
++        if (cs != eConnected)
++            return false;
++        // a bit of the radio's limits: the other side takes a few pieces per tick
++        if (++burst > 12) {
++            burst = 0;
++            pump();
++            return false;
++        }
++        peer.receive(data, len);
++        return true;
++    }
++    bool clientRecv(std::vector<uint8_t> &pkt) override
++    {
++        if (cs != eConnected)
++            return false;
++        burst = 0;
++        if (toClient.empty())
++            pump();
++        if (toClient.empty())
++            return false;
++        pkt = std::move(toClient.front());
++        toClient.pop_front();
++        return true;
++    }
++    size_t clientMaxPacket(void) override { return 244; }
++
++  private:
++    void pump(void)
++    {
++        peer.poll(
++            [](void *ctx, const uint8_t *data, size_t len) {
++                auto *self = (SimLink *)ctx;
++                if (self->toClient.size() >= 24)
++                    return false;
++                self->toClient.emplace_back(data, data + len);
++                return true;
++            },
++            this, 244, 10);
++    }
++
++    Server peer;
++    State st = eOff;
++    ClientState cs = eIdle;
++    bool scanning = false;
++    uint32_t since = 0, scanSince = 0, connSince = 0;
++    int burst = 0;
++    std::deque<std::vector<uint8_t>> toClient;
++};
++
++// hardware without the firmware's link: Bluetooth files can't start
++class NullLink : public Link
++{
++  public:
++    void begin(const char *) override { st = eFailed; }
++    void end(void) override { st = eOff; }
++    State state(void) override { return st; }
++    bool serverConnected(void) override { return false; }
++    bool serverRecv(std::vector<uint8_t> &) override { return false; }
++    bool serverSend(const uint8_t *, size_t) override { return false; }
++    size_t serverMaxPacket(void) override { return 20; }
++    void serverKick(void) override {}
++    void scan(bool) override {}
++    std::vector<Peer> peers(void) override { return {}; }
++    void connect(const std::string &) override {}
++    void disconnect(void) override {}
++    ClientState clientState(void) override { return eLost; }
++    bool clientRecv(std::vector<uint8_t> &) override { return false; }
++    bool clientSend(const uint8_t *, size_t) override { return false; }
++    size_t clientMaxPacket(void) override { return 20; }
++
++  private:
++    State st = eOff;
++};
++} // namespace
++
++Link *firmwareLink(void) __attribute__((weak)); // the firmware's Bluetooth (ESP32)
++
++Link *radio(IStorage *(*storage)(void))
++{
++    if (firmwareLink)
++        return firmwareLink();
++#ifdef ARCH_PORTDUINO
++    static SimLink sim(storage);
++    return &sim;
++#else
++    static NullLink none;
++    return &none;
++#endif
++}
++
++} // namespace bts
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -30,6 +30,7 @@
+ #include "input/policy/UICommandDispatcher.h"
+ #include "lv_i18n.h"
+ #include "lvgl_private.h"
++#include "comms/BtShare.h"
+ #include "comms/WuiServer.h"
+ #include "storage/IStorage.h"
+ #include "storage/MapStorage.h"
+@@ -209,7 +210,7 @@
+ {
+     if (TFTView_320x240::mapKey(indev, key) || TFTView_320x240::lovedOnesKey(indev, key) ||
+         TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
+-        TFTView_320x240::wuiKey(indev, key))
++        TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key))
+         return 0; // used up
+     bool slide = key == 'a' || key == 'A' || key == 'd' || key == 'D';
+     bool up = key == 'w' || key == 'W' || key == 'k' || key == 'K';
+@@ -265,6 +266,7 @@
+     TFTView_320x240::notesEncoder(indev, data);
+     TFTView_320x240::usbCopyEncoder(indev, data);
+     TFTView_320x240::wuiEncoder(indev, data);
++    TFTView_320x240::btFilesEncoder(indev, data);
+ }
+ 
+ // puts keypadRead in front of every keyboard (also one plugged in later), encoderRead in front of every encoder
+@@ -25984,6 +25986,1064 @@
+     lv_timer_resume(wuiApp.timer);
+ }
+ 
++// "Bluetooth": files over Bluetooth Low Energy, with other T-Decks and with the Bluetooth files web page
++// (Chrome). While it's open the T-Deck takes Bluetooth over from Meshtastic (the phone's link pauses, and
++// comes back when it closes) and is visible under its name; whoever wants its files gives the code on its
++// screen (made at the first start after a restart). The home page lists the T-Decks nearby; Enter on one
++// asks for its code and connects, and then two panes show this SD card on the left and that one on the
++// right: C copies the file at the cursor into the other pane's folder. The work is done in slices on
++// the UI task, as the SD card shares its bus with the screen and the radio. In the simulator there's no
++// Bluetooth, but a simulated T-Deck nearby (WSHTF-SIM, code 123456) that serves this SD card's folder
++enum BtStage { eBtAsk, eBtStarting, eBtHome, eBtCode, eBtConnecting, eBtBrowse, eBtStopping };
++
++struct BtRow {
++    std::string name;
++    bool isDir;
++    uint32_t size;
++};
++
++struct BtPane {
++    std::string dir = "/";
++    std::vector<BtRow> rows; // ".." first when not at the top, then the folders, then the files
++    int cursor = 0, top = 0;
++    std::string note;
++};
++
++static struct {
++    lv_obj_t *button, *panel, *home, *browse, *title, *text, *startBtn, *codeTitle, *codeLabel, *peerList, *status, *keys;
++    lv_obj_t *path[2], *list[2], *copy, *bStatus, *bInfo;
++    lv_timer_t *timer;
++    bts::Link *link;
++    bts::Server *server;
++    bts::Client client;
++    BtStage stage;
++    std::string code, myName, typed, peerId, peerName, confirm, select;
++    bool renaming;          // typing a new name for the entry at the cursor
++    std::string renameText; // the name typed so far
++    std::map<std::string, std::string> codes; // the codes that worked, by T-Deck
++    std::vector<bts::Peer> peers;
++    int peerCursor;
++    bool serverOn;
++    BtPane pane[2];
++    int active;
++    bts::Client::Job job;
++    std::string jobName;
++    int jobDest; // the pane copied into
++    uint32_t jobStart, lastRefresh, lastPeers;
++} btApp;
++
++constexpr int32_t btRowH = 15;
++
++static std::string btJoin(const std::string &dir, const std::string &name)
++{
++    return dir == "/" ? "/" + name : dir + "/" + name;
++}
++
++static void btSetText(lv_obj_t *label, const std::string &text)
++{
++    if (strcmp(lv_label_get_text(label), text.c_str()) != 0)
++        lv_label_set_text(label, text.c_str());
++}
++
++static lv_obj_t *btListObj(int i)
++{
++    return i < 2 ? btApp.list[i] : btApp.peerList;
++}
++
++static int btRows(int i)
++{
++    return std::max((int)((lv_obj_get_height(btListObj(i)) - 4) / btRowH), 1);
++}
++
++static int btCount(int i)
++{
++    return i < 2 ? (int)btApp.pane[i].rows.size() : (int)btApp.peers.size();
++}
++
++// the first row shown such that the cursor is in sight
++static void btScroll(int i, int &cursor, int &top)
++{
++    int rows = btRows(i), n = btCount(i);
++    cursor = std::min(std::max(cursor, 0), std::max(n - 1, 0));
++    if (cursor < top)
++        top = cursor;
++    else if (cursor >= top + rows)
++        top = cursor - rows + 1;
++    top = std::min(std::max(top, 0), std::max(n - rows, 0));
++}
++
++/**
++ * @brief the panes (0 this SD card, 1 the other T-Deck's) and the list of T-Decks nearby (2), drawn
++ *        like USB copy's
++ */
++static void btDrawList(lv_event_t *e)
++{
++    int i = (int)(intptr_t)lv_event_get_user_data(e);
++    lv_obj_t *obj = btListObj(i);
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(obj, &area);
++    bool focused = i == 2 || i == btApp.active;
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff23272e);
++    rect.radius = 4;
++    rect.border_width = 1;
++    rect.border_color = lv_color_hex(focused ? 0xff67ea94 : 0xff3a4049);
++    lv_draw_rect(layer, &rect, &area);
++
++    lv_draw_label_dsc_t label;
++    lv_draw_label_dsc_init(&label);
++    label.font = &ui_font_montserrat_12;
++    label.text_local = 1;
++    lv_area_t clip = layer->_clip_area;
++    int n = btCount(i);
++    if (n == 0) {
++        std::string note = i < 2 ? btApp.pane[i].note : std::string(_("Looking for T-Decks with Bluetooth open..."));
++        label.color = lv_color_hex(0xffa0a0a0);
++        label.text = note.c_str();
++        lv_area_t t = {area.x1 + 5, area.y1 + 4, area.x2 - 5, area.y2 - 4};
++        lv_draw_label(layer, &label, &t);
++        return;
++    }
++    label.flag = LV_TEXT_FLAG_EXPAND;
++    rect.radius = 0;
++    rect.border_width = 0;
++    rect.bg_color = lv_color_hex(focused ? 0xff216ad8 : 0xff3a4049);
++    int top = i < 2 ? btApp.pane[i].top : 0, cursor = i < 2 ? btApp.pane[i].cursor : btApp.peerCursor;
++    if (i == 2) {
++        int t = 0;
++        btScroll(2, cursor, t);
++        top = t;
++    }
++    int rows = btRows(i);
++    for (int r = 0; r < rows && top + r < n; r++) {
++        std::string text, right;
++        uint32_t color = 0xffffffff;
++        if (i < 2) {
++            const BtRow &row = btApp.pane[i].rows[top + r];
++            text = row.isDir && row.name != ".." ? row.name + "/" : row.name;
++            color = row.isDir ? 0xffffd75e : 0xffffffff;
++            if (!row.isDir) {
++                char size[16];
++                ucSize(row.size, size, sizeof(size));
++                right = size;
++            }
++        } else {
++            const bts::Peer &p = btApp.peers[top + r];
++            text = p.name;
++            right = std::to_string(p.rssi) + " dBm";
++            if (btApp.codes.count(p.id))
++                text += "  " LV_SYMBOL_OK;
++        }
++        int32_t y = area.y1 + 2 + r * btRowH;
++        lv_area_t row = {area.x1 + 2, y, area.x2 - 2, y + btRowH - 1};
++        if (top + r == cursor)
++            lv_draw_rect(layer, &rect, &row);
++        int32_t rightW = right.empty() ? 0 : 58; // the size or the signal, right-aligned in a column
++        label.color = lv_color_hex(color);
++        label.text = text.c_str();
++        lv_area_t t = {area.x1 + 5, y, area.x2 - 4 - rightW, y + btRowH - 1};
++        if (lv_area_intersect(&layer->_clip_area, &clip, &t))
++            lv_draw_label(layer, &label, &t);
++        layer->_clip_area = clip;
++        if (!right.empty()) {
++            label.color = lv_color_hex(0xffa0a0a0);
++            label.text = right.c_str();
++            label.align = LV_TEXT_ALIGN_RIGHT;
++            label.flag = LV_TEXT_FLAG_NONE;
++            lv_area_t rt = {area.x2 - 4 - rightW, y, area.x2 - 4, y + btRowH - 1};
++            if (lv_area_intersect(&layer->_clip_area, &clip, &rt))
++                lv_draw_label(layer, &label, &rt);
++            layer->_clip_area = clip;
++            label.align = LV_TEXT_ALIGN_LEFT;
++            label.flag = LV_TEXT_FLAG_EXPAND;
++        }
++    }
++}
++
++static void btShowPath(int i)
++{
++    std::string volume = i == 0 ? "SD " : btApp.peerName + " ";
++    std::string dir = btApp.pane[i].dir;
++    if (dir.size() > 16) {
++        size_t cut = dir.size() - 14;
++        while (cut < dir.size() && (dir[cut] & 0xC0) == 0x80) // not in the middle of a character
++            cut++;
++        dir = "..." + dir.substr(cut);
++    }
++    btSetText(btApp.path[i], volume + dir);
++}
++
++// a pane filled from a listing, the cursor on select if it's there (else where it was)
++static void btFill(int i, std::vector<BtRow> &&found, const std::string &select)
++{
++    BtPane &p = btApp.pane[i];
++    std::string keep = select;
++    if (keep.empty() && p.cursor < (int)p.rows.size())
++        keep = p.rows[p.cursor].name;
++    p.rows.clear();
++    if (p.dir != "/")
++        p.rows.push_back({"..", true, 0});
++    p.rows.insert(p.rows.end(), found.begin(), found.end());
++    if (p.note.empty() && p.rows.empty())
++        p.note = _("Empty");
++    auto it = std::find_if(p.rows.begin(), p.rows.end(), [&keep](const BtRow &r) { return r.name == keep; });
++    if (it != p.rows.end())
++        p.cursor = it - p.rows.begin();
++    btScroll(i, p.cursor, p.top);
++    btShowPath(i);
++    lv_obj_invalidate(btApp.list[i]);
++}
++
++// this SD card's folder read again
++static void btLoadLocal(const std::string &select = "")
++{
++    BtPane &p = btApp.pane[0];
++    std::vector<BtRow> found;
++    p.note.clear();
++    IStorage *s = sdCard();
++    if (!s) {
++        p.dir = "/";
++        p.note = _("No SD card");
++    } else {
++        auto add = [&found](const char *name, bool isDir, uint64_t size) {
++            found.push_back({name, isDir, size > 0xffffffffull ? 0xffffffffu : (uint32_t)size});
++        };
++        if (!s->listSized(p.dir.c_str(), add) && p.dir != "/") {
++            p.dir = "/";
++            found.clear();
++            s->listSized("/", add);
++        }
++        std::sort(found.begin(), found.end(), [](const BtRow &a, const BtRow &b) {
++            return a.isDir != b.isDir ? a.isDir : strcasecmp(a.name.c_str(), b.name.c_str()) < 0;
++        });
++    }
++    btFill(0, std::move(found), select);
++}
++
++// the other T-Deck's folder asked for again; the pane is filled when the answer is there
++static void btLoadRemote(const std::string &select = "")
++{
++    if (btApp.client.list(btApp.pane[1].dir)) {
++        btApp.job = bts::Client::eListing;
++        btApp.select = select;
++        btApp.pane[1].note = _("Reading...");
++    }
++}
++
++static void btBrowseStatus(const std::string &text, const std::string &info = "")
++{
++    btSetText(btApp.bStatus, text);
++    btSetText(btApp.bInfo, info);
++}
++
++static void btShowActive(void)
++{
++    if (btApp.job != bts::Client::eDownload && btApp.job != bts::Client::eUpload)
++        lv_label_set_text(lv_obj_get_child(btApp.copy, 0), btApp.active == 0 ? _("Send " LV_SYMBOL_RIGHT) : _(LV_SYMBOL_LEFT " Get"));
++    lv_obj_invalidate(btApp.list[0]);
++    lv_obj_invalidate(btApp.list[1]);
++}
++
++// what the home page shows, from the stage and the radio
++static void btRefresh(void)
++{
++    btApp.lastRefresh = lv_tick_get();
++    std::string text, keys, codeTitle, code;
++    bool home = btApp.stage != eBtBrowse;
++    lv_obj_set_flag(btApp.home, LV_OBJ_FLAG_HIDDEN, !home);
++    lv_obj_set_flag(btApp.browse, LV_OBJ_FLAG_HIDDEN, home);
++    switch (btApp.stage) {
++    case eBtAsk:
++        text = _("Shares files on the SD card over Bluetooth, with other T-Decks and with the Bluetooth files web "
++                 "page in Chrome. Meshtastic's Bluetooth link to the phone pauses while this is open.");
++        keys = _("Enter starts, Esc goes back");
++        break;
++    case eBtStarting:
++        text = btApp.link->state() == bts::Link::eFailed ? _("Bluetooth can't start") : _("Starting Bluetooth...");
++        keys = _("Esc closes");
++        break;
++    case eBtStopping:
++        text = _("Giving Bluetooth back to Meshtastic...");
++        break;
++    case eBtCode: {
++        char t[120];
++        lv_snprintf(t, sizeof(t), _("Type the code that %s shows:"), btApp.peerName.c_str());
++        text = t;
++        codeTitle = " ";
++        code = btApp.typed + std::string(6 - std::min<size_t>(btApp.typed.size(), 6), '_');
++        keys = _("Enter connects, Esc goes back");
++        break;
++    }
++    default: {
++        char t[120];
++        lv_snprintf(t, sizeof(t), _("Visible as %s"), btApp.myName.c_str());
++        text = t;
++        codeTitle = _("Code:");
++        code = btApp.code;
++        keys = btApp.stage == eBtConnecting ? _("Esc stops") : _("Enter connects, R looks again, Esc closes");
++        break;
++    }
++    }
++    bool listShown = btApp.stage == eBtHome || btApp.stage == eBtConnecting;
++    lv_obj_set_width(btApp.text, codeTitle.empty() ? lv_obj_get_width(btApp.panel) - 16 : lv_obj_get_width(btApp.panel) - 110);
++    lv_obj_set_flag(btApp.peerList, LV_OBJ_FLAG_HIDDEN, !listShown);
++    lv_obj_set_flag(btApp.startBtn, LV_OBJ_FLAG_HIDDEN, btApp.stage != eBtAsk);
++    btSetText(btApp.text, text);
++    btSetText(btApp.codeTitle, codeTitle);
++    btSetText(btApp.codeLabel, code);
++    btSetText(btApp.keys, keys);
++    if (listShown)
++        lv_obj_invalidate(btApp.peerList);
++}
++
++static void btHome(const std::string &status)
++{
++    btApp.stage = eBtHome;
++    btApp.link->scan(true);
++    btApp.lastPeers = 0;
++    btSetText(btApp.status, status);
++    btRefresh();
++}
++
++// the T-Deck at the cursor: connects with the code that worked before, or asks for it
++static void btPick(void)
++{
++    if (btApp.peers.empty())
++        return;
++    const bts::Peer &p = btApp.peers[std::min(btApp.peerCursor, (int)btApp.peers.size() - 1)];
++    btApp.peerId = p.id;
++    btApp.peerName = p.name;
++    auto it = btApp.codes.find(p.id);
++    if (it == btApp.codes.end()) {
++        btApp.typed.clear();
++        btApp.stage = eBtCode;
++        btRefresh();
++        return;
++    }
++    btApp.typed = it->second;
++    btApp.link->scan(false);
++    btApp.client.start(btApp.link, btApp.peerId, btApp.typed, btApp.myName);
++    btApp.stage = eBtConnecting;
++    char t[120];
++    lv_snprintf(t, sizeof(t), _("Connecting to %s..."), btApp.peerName.c_str());
++    btSetText(btApp.status, t);
++    btRefresh();
++}
++
++static void btConnectTyped(void)
++{
++    if (btApp.typed.size() != 6)
++        return;
++    btApp.codes[btApp.peerId] = btApp.typed;
++    btPick();
++}
++
++static void btBegin(void)
++{
++    if (btApp.stage != eBtAsk)
++        return;
++    btApp.stage = eBtStarting;
++    btApp.link->begin(btApp.myName.c_str());
++    btRefresh();
++}
++
++static void btClose(void)
++{
++    if (btApp.stage == eBtStopping)
++        return;
++    if (btApp.stage == eBtAsk) {
++        lv_timer_pause(btApp.timer);
++        lv_obj_add_flag(btApp.panel, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(btApp.button);
++        return;
++    }
++    btApp.client.stop();
++    btApp.job = bts::Client::eNone;
++    btApp.link->scan(false);
++    btApp.link->end();
++    if (btApp.server)
++        btApp.server->reset(btApp.code); // drops what's half received
++    btApp.serverOn = false;
++    btApp.stage = eBtStopping;
++    btSetText(btApp.status, "");
++    btRefresh();
++}
++
++// into the folder at the cursor, or up for ".."
++static void btOpen(void)
++{
++    BtPane &p = btApp.pane[btApp.active];
++    if (p.rows.empty() || btApp.job != bts::Client::eNone)
++        return;
++    const BtRow &row = p.rows[p.cursor];
++    std::string select;
++    if (row.name == "..") {
++        size_t slash = p.dir.find_last_of('/');
++        select = p.dir.substr(slash + 1);
++        p.dir = slash ? p.dir.substr(0, slash) : "/";
++    } else if (row.isDir) {
++        p.dir = btJoin(p.dir, row.name);
++        p.cursor = p.top = 0;
++        select = "..";
++    } else {
++        char size[16], text[300];
++        ucSize(row.size, size, sizeof(size));
++        lv_snprintf(text, sizeof(text), "%s: %s", row.name.c_str(), size);
++        btBrowseStatus(text);
++        return;
++    }
++    if (btApp.active == 0)
++        btLoadLocal(select);
++    else
++        btLoadRemote(select);
++}
++
++static void btUp(void)
++{
++    BtPane &p = btApp.pane[btApp.active];
++    if (p.dir == "/" || p.rows.empty())
++        return;
++    p.cursor = 0;
++    btOpen(); // the ".." row
++}
++
++// deletes a file, or a folder with all in it, on this SD card
++static bool btRemoveTree(IStorage *sd, const std::string &path, int depth = 0)
++{
++    std::vector<std::pair<std::string, bool>> entries;
++    if (depth < 32 && sd->list(path.c_str(), [&entries](const char *name, bool isDir) { entries.push_back({name, isDir}); })) {
++        for (auto &e : entries) {
++            std::string sub = btJoin(path, e.first);
++            if (!(e.second ? btRemoveTree(sd, sub, depth + 1) : sd->remove(sub.c_str())))
++                return false;
++        }
++    }
++    return sd->remove(path.c_str());
++}
++
++// X: the entry at the cursor deleted (a folder with all in it), when X is pressed a second time
++static void btDelete(void)
++{
++    BtPane &p = btApp.pane[btApp.active];
++    if (btApp.job != bts::Client::eNone || p.rows.empty() || p.rows[p.cursor].name == "..")
++        return;
++    const BtRow row = p.rows[p.cursor];
++    std::string path = btJoin(p.dir, row.name);
++    char text[300];
++    if (btApp.confirm != "x:" + path) {
++        btApp.confirm = "x:" + path;
++        lv_snprintf(text, sizeof(text), row.isDir ? _("X again deletes %s/ with all in it") : _("X again deletes %s"), row.name.c_str());
++        btBrowseStatus(text);
++        return;
++    }
++    btApp.confirm.clear();
++    if (btApp.active == 1) {
++        if (btApp.client.remove(path)) {
++            btApp.job = bts::Client::eRemove;
++            btApp.jobName = row.name;
++            btBrowseStatus(_("Deleting..."));
++        }
++        return;
++    }
++    bool ok = sdCard() && btRemoveTree(sdCard(), path);
++    lv_snprintf(text, sizeof(text), ok ? _("Deleted: %s") : _("Can't delete %s"), row.name.c_str());
++    btBrowseStatus(text);
++    btLoadLocal();
++}
++
++// N: a new name for the entry at the cursor, typed in the status line
++static void btRenameStart(void)
++{
++    BtPane &p = btApp.pane[btApp.active];
++    if (btApp.job != bts::Client::eNone || p.rows.empty() || p.rows[p.cursor].name == "..")
++        return;
++    btApp.renaming = true;
++    btApp.renameText = p.rows[p.cursor].name;
++    btBrowseStatus(_("New name: ") + btApp.renameText + "_", _("Enter renames, Esc doesn't"));
++}
++
++static void btRenameDone(void)
++{
++    btApp.renaming = false;
++    BtPane &p = btApp.pane[btApp.active];
++    if (p.rows.empty())
++        return;
++    std::string old = p.rows[p.cursor].name, name = btApp.renameText;
++    if (name.empty() || name == old || name.find('/') != std::string::npos || name == "." || name == "..") {
++        btBrowseStatus(name == old ? "" : _("Not a name for a file"));
++        return;
++    }
++    std::string from = btJoin(p.dir, old), to = btJoin(p.dir, name);
++    if (btApp.active == 1) {
++        if (btApp.client.rename(from, to)) {
++            btApp.job = bts::Client::eRenaming;
++            btApp.jobName = name;
++            btBrowseStatus(_("Renaming..."));
++        }
++        return;
++    }
++    IStorage *sd = sdCard();
++    bool ok = sd && !sd->exists(to.c_str()) && sd->rename(from.c_str(), to.c_str());
++    char text[300];
++    lv_snprintf(text, sizeof(text), ok ? _("Renamed: %s") : _("Can't rename it to %s"), name.c_str());
++    btBrowseStatus(text);
++    btLoadLocal(ok ? name : "");
++}
++
++// C: the file at the cursor copied into the other pane's folder (sent or fetched); something there with
++// that name is only replaced when C is pressed a second time. While copying: stops
++static void btCopy(void)
++{
++    if (btApp.job == bts::Client::eDownload || btApp.job == bts::Client::eUpload) {
++        btApp.client.cancel();
++        return;
++    }
++    if (btApp.job != bts::Client::eNone)
++        return;
++    int a = btApp.active, b = 1 - a;
++    BtPane &p = btApp.pane[a];
++    if (p.rows.empty() || p.rows[p.cursor].name == "..")
++        return;
++    const BtRow row = p.rows[p.cursor];
++    if (row.isDir) {
++        btBrowseStatus(_("Only files can be copied, not folders"));
++        return;
++    }
++    if (!sdCard()) {
++        btBrowseStatus(_("No SD card"));
++        return;
++    }
++    std::string src = btJoin(p.dir, row.name), dst = btJoin(btApp.pane[b].dir, row.name);
++    const std::vector<BtRow> &there = btApp.pane[b].rows;
++    bool exists = std::any_of(there.begin(), there.end(), [&row](const BtRow &r) { return r.name == row.name; });
++    char text[300];
++    if (exists && btApp.confirm != dst) {
++        btApp.confirm = dst;
++        lv_snprintf(text, sizeof(text), _("%s is there already: C again replaces it"), row.name.c_str());
++        btBrowseStatus(text);
++        return;
++    }
++    btApp.confirm.clear();
++    bool ok = a == 0 ? btApp.client.upload(sdCard(), src, dst) : btApp.client.download(src, row.size, sdCard(), dst);
++    if (!ok)
++        return;
++    btApp.job = a == 0 ? bts::Client::eUpload : bts::Client::eDownload;
++    btApp.jobName = row.name;
++    btApp.jobDest = b;
++    btApp.jobStart = lv_tick_get();
++    lv_label_set_text(lv_obj_get_child(btApp.copy, 0), _("Stop"));
++    btBrowseStatus(a == 0 ? _("Sending...") : _("Getting..."));
++}
++
++static void btShowProgress(void)
++{
++    char text[300], done[16], total[16], speed[16];
++    uint64_t d = btApp.client.done(), t = btApp.client.total();
++    unsigned pct = t ? (unsigned)(d * 100 / t) : 100;
++    lv_snprintf(text, sizeof(text), "%u%%  %s", pct, btApp.jobName.c_str());
++    uint32_t ms = std::max<uint32_t>(lv_tick_elaps(btApp.jobStart), 1);
++    ucSize(d, done, sizeof(done));
++    ucSize(t, total, sizeof(total));
++    ucSize(d * 1000 / ms, speed, sizeof(speed));
++    char info[100];
++    lv_snprintf(info, sizeof(info), _("%s of %s, %s/s"), done, total, speed);
++    btBrowseStatus(text, info);
++}
++
++// a job of the client ended: the panes follow
++static void btJobDone(void)
++{
++    bts::Client::Job job = btApp.job;
++    btApp.job = bts::Client::eNone;
++    const std::string &error = btApp.client.jobError();
++    if (job == bts::Client::eListing) {
++        std::vector<BtRow> found;
++        btApp.pane[1].note.clear();
++        if (error.empty()) {
++            for (const bts::Entry &e : btApp.client.entries())
++                found.push_back({e.name, e.isDir, e.size});
++        } else if (btApp.pane[1].dir != "/") {
++            btApp.pane[1].dir = "/"; // gone: back to the top
++            btLoadRemote();
++            return;
++        } else {
++            btApp.pane[1].note = error;
++        }
++        btFill(1, std::move(found), btApp.select);
++        return;
++    }
++    if (job == bts::Client::eRemove || job == bts::Client::eRenaming) {
++        char text[300];
++        if (error.empty())
++            lv_snprintf(text, sizeof(text), job == bts::Client::eRemove ? _("Deleted: %s") : _("Renamed: %s"), btApp.jobName.c_str());
++        else
++            lv_snprintf(text, sizeof(text), "%s: %s", btApp.jobName.c_str(), error.c_str());
++        btBrowseStatus(text);
++        btLoadRemote(job == bts::Client::eRenaming && error.empty() ? btApp.jobName : "");
++        return;
++    }
++    if (job == bts::Client::eDownload || job == bts::Client::eUpload) {
++        char text[300], size[16], speed[16];
++        uint32_t ms = std::max<uint32_t>(lv_tick_elaps(btApp.jobStart), 1);
++        ucSize(btApp.client.done(), size, sizeof(size));
++        ucSize(btApp.client.done() * 1000 / ms, speed, sizeof(speed));
++        if (error.empty()) {
++            lv_snprintf(text, sizeof(text), job == bts::Client::eUpload ? _("Sent: %s") : _("Got: %s"), btApp.jobName.c_str());
++            char info[100];
++            lv_snprintf(info, sizeof(info), _("%s in %u s, %s/s"), size, (unsigned)((ms + 500) / 1000), speed);
++            btBrowseStatus(text, info);
++        } else {
++            lv_snprintf(text, sizeof(text), "%s: %s", btApp.jobName.c_str(), error.c_str());
++            btBrowseStatus(text);
++        }
++        if (btApp.jobDest == 0)
++            btLoadLocal(error.empty() ? btApp.jobName : "");
++        else
++            btLoadRemote(error.empty() ? btApp.jobName : "");
++        btShowActive();
++    }
++}
++
++static bool btServerSend(void *ctx, const uint8_t *data, size_t len)
++{
++    return ((bts::Link *)ctx)->serverSend(data, len);
++}
++
++/**
++ * @brief the radio's state, the server (someone connected to us), the client (us connected to a T-Deck)
++ *        and the screen, every few ms
++ */
++static void btTick(lv_timer_t *timer)
++{
++    bts::Link *link = btApp.link;
++    bts::Link::State st = link->state();
++    if (btApp.stage == eBtStopping) {
++        if (st == bts::Link::eOff || st == bts::Link::eFailed) {
++            lv_timer_pause(btApp.timer);
++            lv_obj_add_flag(btApp.panel, LV_OBJ_FLAG_HIDDEN);
++            lv_group_focus_obj(btApp.button);
++            btApp.stage = eBtAsk;
++        }
++        return;
++    }
++    if (btApp.stage == eBtStarting && st == bts::Link::eReady) {
++        btHome("");
++    }
++    if (st != bts::Link::eReady)
++        goto screen;
++
++    // the server: a session per connection
++    {
++        bool on = link->serverConnected();
++        if (on != btApp.serverOn) {
++            btApp.serverOn = on;
++            btApp.server->reset(btApp.code);
++            if (!on && btApp.stage != eBtBrowse)
++                btSetText(btApp.status, _("Disconnected"));
++        }
++        if (on) {
++            std::vector<uint8_t> pkt;
++            uint32_t start = lv_tick_get();
++            btApp.server->setMaxPacket(link->serverMaxPacket());
++            while (btApp.server->wantsInput() && lv_tick_elaps(start) < 20 && link->serverRecv(pkt))
++                btApp.server->receive(pkt.data(), pkt.size());
++            if (btApp.server->poll(btServerSend, link, link->serverMaxPacket(), 20))
++                lv_display_trigger_activity(lv_display_get_default());
++            if (btApp.server->badCodes() >= 3)
++                link->serverKick(); // a few wrong codes: they have to connect again
++            if (btApp.server->activityChanged() && btApp.stage != eBtBrowse)
++                btSetText(btApp.status, btApp.server->activity());
++        }
++    }
++
++    // the client
++    btApp.client.poll(20);
++    if (btApp.stage == eBtConnecting) {
++        if (btApp.client.state() == bts::Client::eReady) {
++            btApp.stage = eBtBrowse;
++            btApp.active = 0;
++            btApp.pane[1] = BtPane();
++            btLoadLocal();
++            btShowPath(1);
++            btLoadRemote();
++            btShowActive();
++            btApp.renaming = false;
++            btBrowseStatus(_("C copies, N renames, X deletes"), _("Enter opens, Esc disconnects"));
++            btRefresh();
++        } else if (btApp.client.state() == bts::Client::eFailed) {
++            if (btApp.client.error() == bts::statusText(bts::eBadCode))
++                btApp.codes.erase(btApp.peerId);
++            btHome(btApp.peerName + ": " + btApp.client.error());
++        }
++    } else if (btApp.stage == eBtBrowse) {
++        if (btApp.client.jobDone())
++            btJobDone();
++        if (btApp.client.state() == bts::Client::eFailed) {
++            btApp.job = bts::Client::eNone;
++            btHome(btApp.peerName + ": " + btApp.client.error());
++        } else if (btApp.job == bts::Client::eDownload || btApp.job == bts::Client::eUpload) {
++            lv_display_trigger_activity(lv_display_get_default());
++            if (lv_tick_elaps(btApp.lastRefresh) > 250) {
++                btApp.lastRefresh = lv_tick_get();
++                btShowProgress();
++            }
++        }
++    }
++
++screen:
++    if (btApp.stage == eBtHome && lv_tick_elaps(btApp.lastPeers) > 1000) {
++        btApp.lastPeers = lv_tick_get();
++        std::string id = btApp.peerCursor < (int)btApp.peers.size() ? btApp.peers[btApp.peerCursor].id : "";
++        btApp.peers = link->peers();
++        std::sort(btApp.peers.begin(), btApp.peers.end(), [](const bts::Peer &a, const bts::Peer &b) { return a.name < b.name; });
++        auto it = std::find_if(btApp.peers.begin(), btApp.peers.end(), [&id](const bts::Peer &p) { return p.id == id; });
++        if (it != btApp.peers.end())
++            btApp.peerCursor = it - btApp.peers.begin();
++        lv_obj_invalidate(btApp.peerList);
++    }
++    if (btApp.stage != eBtBrowse && lv_tick_elaps(btApp.lastRefresh) > 500)
++        btRefresh();
++}
++
++/**
++ * @brief keys: on the home page up and down (the trackball, W S, K J) choose a T-Deck, Enter connects,
++ *        R looks again; the code is typed in digits; in the panes as in USB copy: left and right choose
++ *        the pane, Enter opens, Backspace goes up, C copies (while copying: stops), R reads both again.
++ *        Esc (Q) goes back, and on the home page closes
++ */
++static void btInput(uint32_t key)
++{
++    uint32_t k = key < 0x80 ? tolower(key) : key;
++    bool up = key == LV_KEY_UP || k == 'w' || k == 'k', down = key == LV_KEY_DOWN || k == 's' || k == 'j';
++    bool enter = key == LV_KEY_ENTER || k == ' ' || k == '\r' || k == '\n', esc = k == 'q' || key == LV_KEY_ESC;
++    switch (btApp.stage) {
++    case eBtAsk:
++        if (esc)
++            btClose();
++        else if (enter)
++            btBegin();
++        break;
++    case eBtStarting:
++    case eBtHome:
++        if (esc) {
++            btClose();
++        } else if (btApp.stage == eBtHome) {
++            if (up || down) {
++                int top = 0;
++                btApp.peerCursor += up ? -1 : 1;
++                btScroll(2, btApp.peerCursor, top);
++                lv_obj_invalidate(btApp.peerList);
++            } else if (enter) {
++                btPick();
++            } else if (k == 'r') {
++                btApp.peers.clear();
++                btApp.link->scan(false);
++                btHome("");
++            }
++        }
++        break;
++    case eBtCode:
++        if (key == LV_KEY_ESC || k == 'q') {
++            btHome("");
++        } else if (key >= '0' && key <= '9' && btApp.typed.size() < 6) {
++            btApp.typed += (char)key;
++            btRefresh();
++        } else if ((key == LV_KEY_BACKSPACE || key == LV_KEY_DEL) && !btApp.typed.empty()) {
++            btApp.typed.pop_back();
++            btRefresh();
++        } else if (enter) {
++            btConnectTyped();
++        }
++        break;
++    case eBtConnecting:
++        if (esc) {
++            btApp.client.stop();
++            btHome(_("Stopped"));
++        }
++        break;
++    case eBtBrowse: {
++        if (btApp.renaming) {
++            if (key == LV_KEY_ESC) {
++                btApp.renaming = false;
++                btBrowseStatus("");
++            } else if (key == LV_KEY_ENTER || key == '\r' || key == '\n') {
++                btRenameDone();
++            } else {
++                if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL) {
++                    while (!btApp.renameText.empty() && (btApp.renameText.back() & 0xC0) == 0x80)
++                        btApp.renameText.pop_back(); // a whole character
++                    if (!btApp.renameText.empty())
++                        btApp.renameText.pop_back();
++                } else if (key >= 0x20 && key < 0x7f && key != '/' && btApp.renameText.size() < 200) {
++                    btApp.renameText += (char)key;
++                }
++                btBrowseStatus(_("New name: ") + btApp.renameText + "_", _("Enter renames, Esc doesn't"));
++            }
++            break;
++        }
++        if (k != 'c' && k != 'x')
++            btApp.confirm.clear();
++        bool copying = btApp.job == bts::Client::eDownload || btApp.job == bts::Client::eUpload;
++        if (copying) {
++            if (k == 'c' || esc)
++                btApp.client.cancel();
++            break;
++        }
++        BtPane &p = btApp.pane[btApp.active];
++        if (up || down) {
++            p.cursor += up ? -1 : 1;
++            btScroll(btApp.active, p.cursor, p.top);
++            lv_obj_invalidate(btApp.list[btApp.active]);
++        } else if (key == LV_KEY_LEFT || k == 'a' || k == 'h') {
++            btApp.active = 0;
++            btShowActive();
++        } else if (key == LV_KEY_RIGHT || k == 'd' || k == 'l') {
++            btApp.active = 1;
++            btShowActive();
++        } else if (enter) {
++            btOpen();
++        } else if (key == LV_KEY_BACKSPACE || key == LV_KEY_DEL) {
++            btUp();
++        } else if (k == 'c') {
++            btCopy();
++        } else if (k == 'x') {
++            btDelete();
++        } else if (k == 'n') {
++            btRenameStart();
++        } else if (k == 'r') {
++            btLoadLocal();
++            btLoadRemote();
++        } else if (esc) {
++            btApp.client.stop();
++            btApp.job = bts::Client::eNone;
++            btHome(_("Disconnected"));
++        }
++        break;
++    }
++    default:
++        break;
++    }
++}
++
++static bool btActive(bool locked)
++{
++    return btApp.panel && !lv_obj_has_flag(btApp.panel, LV_OBJ_FLAG_HIDDEN) && !locked;
++}
++
++bool TFTView_320x240::btFilesKey(lv_indev_t *indev, uint32_t key)
++{
++    if (!btActive(screenLocked))
++        return false;
++    btInput(key);
++    return true;
++}
++
++// the trackball: up and down turned into the arrow keys, left and right too (the driver sends them as
++// down and up, for sliders), pressed it's Enter
++bool TFTView_320x240::btFilesEncoder(lv_indev_t *indev, lv_indev_data_t *data)
++{
++    if (!btActive(screenLocked))
++        return false;
++    if (data->enc_diff)
++        for (int k = 0; k < std::abs(data->enc_diff); k++)
++            btInput(data->enc_diff < 0 ? LV_KEY_UP : LV_KEY_DOWN);
++    if (data->state == LV_INDEV_STATE_PRESSED && data->key)
++        btInput(data->key == LV_KEY_DOWN ? LV_KEY_LEFT : data->key == LV_KEY_UP ? LV_KEY_RIGHT : data->key);
++    if (data->enc_diff || data->state == LV_INDEV_STATE_PRESSED)
++        lv_display_trigger_activity(lv_display_get_default());
++    data->enc_diff = 0;
++    data->state = LV_INDEV_STATE_RELEASED;
++    data->key = 0;
++    return true;
++}
++
++// a list touched: a tap chooses the row (and the pane), a tap on the chosen row opens it
++static void btListEvent(lv_event_t *e)
++{
++    int i = (int)(intptr_t)lv_event_get_user_data(e);
++    lv_indev_t *indev = lv_indev_active();
++    if (lv_event_get_code(e) != LV_EVENT_CLICKED || !indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++        return;
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    lv_area_t area;
++    lv_obj_get_coords(btListObj(i), &area);
++    int rowAt = (pt.y - area.y1 - 2) / btRowH;
++    if (i == 2) {
++        if (btApp.stage != eBtHome)
++            return;
++        int top = 0, cursor = btApp.peerCursor;
++        btScroll(2, cursor, top);
++        int row = top + rowAt;
++        if (row >= (int)btApp.peers.size())
++            return;
++        bool again = row == btApp.peerCursor;
++        btApp.peerCursor = row;
++        lv_obj_invalidate(btApp.peerList);
++        if (again)
++            btPick();
++        return;
++    }
++    if (btApp.job == bts::Client::eDownload || btApp.job == bts::Client::eUpload)
++        return;
++    BtPane &p = btApp.pane[i];
++    int row = p.top + rowAt;
++    bool again = i == btApp.active && row == p.cursor;
++    btApp.active = i;
++    btShowActive();
++    if (row >= (int)p.rows.size())
++        return;
++    p.cursor = row;
++    if (again)
++        btOpen();
++    lv_obj_invalidate(btApp.list[i]);
++}
++
++// the icon: the Bluetooth rune (a vertical line with two arrow heads to the right), in the 36 x 36 design
++static bool btIconShape(float x, float y)
++{
++    constexpr float line = 1.6f;
++    if (ucSegmentDistance(x, y, 17, 4, 17, 32) < line)
++        return true;
++    if (ucSegmentDistance(x, y, 17, 4, 25, 11) < line || ucSegmentDistance(x, y, 25, 11, 10, 25) < line)
++        return true;
++    return ucSegmentDistance(x, y, 17, 32, 25, 25) < line || ucSegmentDistance(x, y, 25, 25, 10, 11) < line;
++}
++
++void TFTView_320x240::createBtFilesButton(void)
++{
++    static lv_image_dsc_t icon;
++    btApp.button = createAppTile(shapeIcon(icon, btIconShape), _("Bluetooth"), ui_event_bt_files);
++}
++
++static lv_obj_t *btBox(lv_obj_t *panel)
++{
++    lv_obj_t *box = lv_obj_create(panel);
++    lv_obj_remove_style_all(box);
++    lv_obj_set_pos(box, 0, 0);
++    lv_obj_set_size(box, LV_PCT(100), LV_PCT(100));
++    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
++    return box;
++}
++
++static lv_obj_t *btList(lv_obj_t *parent, int i, int32_t x, int32_t y, int32_t w, int32_t h)
++{
++    lv_obj_t *list = lv_obj_create(parent);
++    lv_obj_remove_style_all(list);
++    lv_obj_set_pos(list, x, y);
++    lv_obj_set_size(list, w, h);
++    lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(list, LV_OBJ_FLAG_CLICKABLE);
++    lv_obj_add_event_cb(list, btDrawList, LV_EVENT_DRAW_MAIN_END, (void *)(intptr_t)i);
++    lv_obj_add_event_cb(list, btListEvent, LV_EVENT_CLICKED, (void *)(intptr_t)i);
++    return list;
++}
++
++/**
++ * @brief the app over the whole screen, in two layouts: the home page (the title and close on top, the
++ *        stage's text with our name, the code on the right, the T-Decks nearby, the status and the keys)
++ *        and the panes (as in USB copy: the folders on top, the panes, the status, Send/Get and close)
++ */
++void TFTView_320x240::createBtFiles(void)
++{
++    lv_obj_t *panel = btApp.panel = lv_obj_create(objects.main_screen);
++    lv_obj_set_pos(panel, 0, 0);
++    lv_obj_set_size(panel, LV_PCT(100), LV_PCT(100));
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_update_layout(panel);
++    int32_t w = lv_obj_get_width(panel), h = lv_obj_get_height(panel);
++    auto noKeys = [](lv_event_t *e) {}; // the keys go to btInput (btFilesKey)
++
++    // the home page
++    constexpr int32_t gap = 6, bh = 28, codeW = 92;
++    lv_obj_t *home = btApp.home = btBox(panel);
++    btApp.title = lv_label_create(home);
++    lv_label_set_text(btApp.title, _("Bluetooth files"));
++    lv_obj_set_style_text_font(btApp.title, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(btApp.title, gap + 2, gap + 6);
++    kcButton(home, "X", w - gap - 36, gap, 36, bh, [](lv_event_t *e) { btClose(); }, noKeys);
++    btApp.text = ecLabel(home, "", gap + 2, 42, w - 3 * gap - codeW);
++    lv_label_set_long_mode(btApp.text, LV_LABEL_LONG_WRAP);
++    btApp.codeTitle = ecLabel(home, "", w - gap - codeW, 40, codeW);
++    lv_obj_set_style_text_color(btApp.codeTitle, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++    btApp.codeLabel = ecLabel(home, "", w - gap - codeW, 54, codeW);
++    lv_obj_set_style_text_font(btApp.codeLabel, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btApp.codeLabel, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    btApp.startBtn = kcButton(home, _("Start"), gap, 150, 90, bh, [](lv_event_t *e) { btBegin(); }, noKeys);
++    btApp.peerList = btList(home, 2, gap, 76, w - 2 * gap, h - 76 - 44);
++    btApp.status = ecLabel(home, "", gap + 2, h - 40, w - 2 * gap - 4);
++    btApp.keys = ecLabel(home, "", gap + 2, h - gap - 14, w - 2 * gap - 4);
++    lv_obj_set_style_text_color(btApp.keys, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    // the panes
++    constexpr int32_t pgap = 4, copyW = 70, closeW = 30, listY = 20;
++    lv_obj_t *browse = btApp.browse = btBox(panel);
++    int32_t paneW = (w - 3 * pgap) / 2, bottomY = h - pgap - bh;
++    for (int i = 0; i < 2; i++) {
++        int32_t x = pgap + i * (paneW + pgap);
++        btApp.path[i] = ecLabel(browse, "", x + 3, 3, paneW - 6);
++        btApp.list[i] = btList(browse, i, x, listY, paneW, bottomY - pgap - listY);
++    }
++    btApp.copy = kcButton(browse, "", w - 2 * pgap - closeW - copyW, bottomY, copyW, bh, [](lv_event_t *e) { btCopy(); }, noKeys);
++    kcButton(
++        browse, "X", w - pgap - closeW, bottomY, closeW, bh,
++        [](lv_event_t *e) {
++            btApp.client.stop();
++            btApp.job = bts::Client::eNone;
++            btHome(_("Disconnected"));
++        },
++        noKeys);
++    int32_t textW = w - 4 * pgap - closeW - copyW;
++    btApp.bStatus = ecLabel(browse, "", pgap + 2, bottomY - 1, textW);
++    btApp.bInfo = ecLabel(browse, "", pgap + 2, bottomY + 14, textW);
++    lv_obj_set_height(btApp.bStatus, 15);
++    lv_obj_set_height(btApp.bInfo, 15);
++    lv_obj_set_style_text_color(btApp.bInfo, lv_color_hex(0xffa0a0a0), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_flag(browse, LV_OBJ_FLAG_HIDDEN);
++
++    btApp.timer = lv_timer_create(btTick, 5, NULL);
++    lv_timer_pause(btApp.timer);
++}
++
++void TFTView_320x240::ui_event_bt_files(lv_event_t *e)
++{
++    if (!btApp.panel)
++        THIS->createBtFiles();
++    if (!btApp.link) {
++        btApp.link = bts::radio(sdCard);
++        btApp.server = new bts::Server(sdCard);
++    }
++    if (btApp.code.empty()) {
++#ifdef ESP_PLATFORM
++        uint32_t r = esp_random();
++#else
++        std::random_device rd;
++        uint32_t r = rd();
++#endif
++        char text[16];
++        lv_snprintf(text, sizeof(text), "%06u", (unsigned)(r % 1000000u));
++        btApp.code = text;
++    }
++    char name[16];
++    lv_snprintf(name, sizeof(name), "WSHTF-%04X", (unsigned)(THIS->getMyNodeNum() & 0xffff));
++    btApp.myName = name;
++    btApp.stage = eBtAsk;
++    btApp.peers.clear();
++    btApp.peerCursor = 0;
++    btApp.job = bts::Client::eNone;
++    btSetText(btApp.status, "");
++    lv_obj_clear_flag(btApp.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(btApp.panel);
++    btRefresh();
++    lv_timer_resume(btApp.timer);
++}
++
+ // sets the clock to a time (seconds since 1970, UTC) entered by hand; defined by the firmware
+ // (tftSetup.cpp), absent elsewhere
+ void setClockTime(uint32_t utc) __attribute__((weak));
+@@ -27931,6 +28991,7 @@
+     createKeyCopierButton();
+     createUsbCopyButton();
+     createWuiButton();
++    createBtFilesButton();
+     createPianoTile();
+     // the games, and the tools for cryptography, each in a folder
+     static lv_image_dsc_t gamesIcon, cryptoIcon;

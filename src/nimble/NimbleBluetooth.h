@@ -6,7 +6,8 @@ class NimbleBluetooth : BluetoothApi
   public:
     void setup();
     void shutdown();
-    void deinit();
+    // releaseMemory false keeps the controller's memory, so the stack can be brought up again (Bluetooth files)
+    void deinit(bool releaseMemory = true);
     void clearBonds();
     bool isActive();
     bool isConnected();

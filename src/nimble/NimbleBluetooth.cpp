@@ -845,7 +845,7 @@ void NimbleBluetooth::shutdown()
 #endif
 }
 
-void NimbleBluetooth::deinit()
+void NimbleBluetooth::deinit(bool releaseMemory)
 {
 #ifdef ARCH_ESP32
     LOG_INFO("Disable bluetooth until reboot");
@@ -876,7 +876,7 @@ void NimbleBluetooth::deinit()
     digitalWrite(BLE_LED, LED_STATE_OFF);
 #endif
 
-    BLEDevice::deinit(true);
+    BLEDevice::deinit(releaseMemory);
     bleServer = nullptr;             // deleted by deinit(); clear the dangling copy
     BatteryCharacteristic = nullptr; // freed by deinit; clear so updateBatteryLevel() won't touch it
     fromNumCharacteristic = nullptr; // freed by deinit; a late onNowHasData() must not notify freed memory

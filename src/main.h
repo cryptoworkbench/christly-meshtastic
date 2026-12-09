@@ -125,6 +125,10 @@ void nrf52Setup(), esp32Setup(), nrf52Loop(), esp32Loop(), rp2040Setup(), rp2040
 void esp32ReleaseBluetoothMemoryIfUnused();
 // Bluetooth off and its memory freed until the reboot, for WiFi of the UI's own (main task only)
 void esp32BluetoothOffUntilReboot();
+// Bluetooth lent to the UI's Bluetooth files app: Meshtastic's stack off with its memory kept (false when
+// that memory is released already), and back again (main task only)
+bool esp32BluetoothLend();
+void esp32BluetoothReturn();
 #endif
 
 meshtastic_DeviceMetadata getDeviceMetadata();

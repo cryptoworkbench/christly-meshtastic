@@ -1,0 +1,502 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bluetooth Files</title>
+<style>
+:root {
+  --bg: #f4f5f7; --panel: #ffffff; --text: #1d2026; --muted: #6b7280; --line: #e2e5ea;
+  --accent: #216ad8; --accent-text: #ffffff; --ok: #1f9d55; --bad: #c53030; --folder: #b7791f; --hover: #eef3fc;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171b; --panel: #1f2328; --text: #e6e8eb; --muted: #9aa1ab; --line: #30353c;
+    --accent: #3b82f6; --accent-text: #ffffff; --ok: #48bb78; --bad: #fc8181; --folder: #ffd75e; --hover: #262c35;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171b; --panel: #1f2328; --text: #e6e8eb; --muted: #9aa1ab; --line: #30353c;
+  --accent: #3b82f6; --accent-text: #ffffff; --ok: #48bb78; --bad: #fc8181; --folder: #ffd75e; --hover: #262c35;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 20px 16px 60px; }
+h1 { font-size: 22px; margin: 0 0 4px; }
+h2 { font-size: 16px; margin: 0 0 10px; }
+.sub { color: var(--muted); margin: 0 0 18px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+.row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+button, .btn { font: inherit; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 7px; padding: 7px 12px; cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button:disabled { opacity: .5; cursor: default; }
+button.small { padding: 3px 8px; font-size: 13px; }
+button.danger { color: var(--bad); }
+input[type=text], input[type=number] { font: inherit; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); }
+input.code { width: 9ch; letter-spacing: .15em; font-variant-numeric: tabular-nums; }
+.status { color: var(--muted); min-height: 1.4em; }
+.status.bad { color: var(--bad); }
+.status.ok { color: var(--ok); }
+.path { font-weight: 600; word-break: break-all; }
+.crumb { color: var(--accent); cursor: pointer; }
+table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+td { padding: 6px 6px; border-top: 1px solid var(--line); vertical-align: middle; }
+td.name { word-break: break-all; }
+td.size { color: var(--muted); white-space: nowrap; text-align: right; font-variant-numeric: tabular-nums; }
+td.act { white-space: nowrap; text-align: right; }
+tr:hover td { background: var(--hover); }
+.dir { color: var(--folder); cursor: pointer; font-weight: 600; }
+.bar { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin-top: 8px; }
+.bar > div { height: 100%; width: 0; background: var(--accent); transition: width .15s; }
+.drop { border: 2px dashed var(--line); border-radius: 10px; padding: 14px; text-align: center; color: var(--muted); margin-top: 10px; }
+.drop.over { border-color: var(--accent); color: var(--accent); }
+.hidden { display: none !important; }
+ol.plan { margin: 8px 0; padding-left: 20px; }
+code { font-size: 13px; }
+@media (max-width: 560px) { td.size { display: none; } button.small { padding: 3px 6px; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bluetooth Files</h1>
+  <p class="sub">A T-Deck's SD card over Bluetooth. Open the <b>Bluetooth</b> app on the T-Deck, press Start, then connect here. Needs Chrome or Edge (Android, Windows, Linux, macOS); iPhone browsers have no Web Bluetooth.</p>
+
+  <div class="card" id="connectCard">
+    <h2>Connect</h2>
+    <div class="row">
+      <button class="primary" id="connectBtn">Find T-Deck…</button>
+      <label>Code on its screen <input class="code" id="code" type="text" inputmode="numeric" maxlength="6" autocomplete="off" placeholder="000000"></label>
+      <button id="disconnectBtn" class="hidden">Disconnect</button>
+    </div>
+    <p class="status" id="connStatus"></p>
+  </div>
+
+  <div id="app" class="hidden">
+    <div class="card">
+      <h2>Firmware update</h2>
+      <p class="sub" style="margin:0 0 10px">Uploads a <code>.bin</code> as <code>A WSHTF - Jezus Edition v&lt;N&gt;.bin</code> and checks it (CRC-32). The previous build becomes <code>WSHTF - Jezus Edition v&lt;N-1&gt;.bin</code>, and older WSHTF/SHTF builds are deleted. <code>MESHTASTIC*.bin</code> files are never touched. Then install it with the Launcher.</p>
+      <div class="row">
+        <input type="file" id="fwFile" accept=".bin">
+        <label>Version <input type="number" id="fwVersion" min="1" style="width:7ch"></label>
+        <button class="primary" id="fwBtn" disabled>Upload and install as v…</button>
+      </div>
+      <ol class="plan" id="fwPlan"></ol>
+      <p class="status" id="fwStatus"></p>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div class="path" id="crumbs"></div>
+        <div class="row">
+          <button id="refreshBtn" class="small">Refresh</button>
+          <button id="mkdirBtn" class="small">New folder</button>
+          <label class="btn small">Upload files<input type="file" id="upFiles" multiple class="hidden"></label>
+        </div>
+      </div>
+      <div class="drop" id="drop">Drop files here to upload them into this folder</div>
+      <div id="xfer" class="hidden">
+        <p class="status" id="xferStatus" style="margin:10px 0 0"></p>
+        <div class="bar"><div id="xferBar"></div></div>
+        <div class="row" style="margin-top:8px"><button class="small" id="cancelBtn">Stop</button></div>
+      </div>
+      <table><tbody id="list"></tbody></table>
+      <p class="status" id="free"></p>
+    </div>
+  </div>
+</main>
+
+<script>
+'use strict';
+// the protocol: see include/comms/BtShare.h in the device-ui patch 0114
+const SERVICE = '5753c0de-0001-4a5a-b1e5-000000000000';
+const RX = '5753c0de-0002-4a5a-b1e5-000000000000';
+const TX = '5753c0de-0003-4a5a-b1e5-000000000000';
+const OP = { HELLO: 1, LIST: 2, READ: 3, STAT: 4, CREATE: 5, DATA: 6, SYNC: 7, FINISH: 8, DELETE: 9, MKDIR: 10, RENAME: 11, INFO: 12, ABORT: 13, CRC: 14 };
+const STATUS = ['OK', 'Wrong code', 'Not found', 'SD card error', 'Bad request', 'Already there', 'Not logged in', 'SD card full'];
+const WINDOW = 16;
+
+const $ = id => document.getElementById(id);
+const enc = new TextEncoder(), dec = new TextDecoder();
+let device = null, rx = null, tx = null, maxPacket = 20, cwd = '/', entries = [], busy = false, stopWanted = false;
+let waiters = [];          // {op, resolve, reject, timer, onPacket}
+let writeChain = Promise.resolve();
+
+function setStatus(el, text, kind) { el.textContent = text; el.className = 'status' + (kind ? ' ' + kind : ''); }
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  const u = ['KB', 'MB', 'GB']; let i = -1;
+  do { n /= 1024; i++; } while (n >= 1024 && i < 2);
+  return n.toFixed(1) + ' ' + u[i];
+}
+function join(dir, name) { return dir === '/' ? '/' + name : dir + '/' + name; }
+function u32(v, o, n) { v.setUint32(o, n >>> 0, true); }
+
+// ---- the link: writes one after the other, replies to whoever waits for them
+
+function write(bytes) {
+  const p = writeChain.then(() => rx.writeValueWithoutResponse(bytes));
+  writeChain = p.catch(() => {});
+  return p;
+}
+
+function packet(op, ...parts) {
+  let len = 1; for (const p of parts) len += p.length;
+  const out = new Uint8Array(len); out[0] = op; let o = 1;
+  for (const p of parts) { out.set(p, o); o += p.length; }
+  return out;
+}
+function num32(n) { const b = new Uint8Array(4); u32(new DataView(b.buffer), 0, n); return b; }
+
+function onNotify(e) {
+  const v = e.target.value, b = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (b.length < 2) return;
+  const op = b[0] & 0x7f;
+  const w = waiters.find(w => w.op === op);
+  if (w) w.onPacket(b);
+}
+
+// a request and its one reply (op | 0x80)
+function call(op, payload, timeout = 6000, expect = op) {
+  return new Promise((resolve, reject) => {
+    const w = { op: expect };
+    const done = (fn, arg) => { clearTimeout(w.timer); waiters = waiters.filter(x => x !== w); fn(arg); };
+    w.timer = setTimeout(() => done(reject, new Error('No answer')), timeout);
+    w.onPacket = b => done(resolve, b);
+    waiters.push(w);
+    write(packet(op, payload || new Uint8Array(0))).catch(err => done(reject, err));
+  });
+}
+function check(b) { if (b[1] !== 0) throw new Error(STATUS[b[1]] || 'Error ' + b[1]); return b; }
+
+// ---- connecting
+
+$('connectBtn').onclick = async () => {
+  if (!navigator.bluetooth) { setStatus($('connStatus'), 'This browser has no Web Bluetooth: use Chrome or Edge.', 'bad'); return; }
+  const code = $('code').value.trim();
+  if (!/^\d{6}$/.test(code)) { setStatus($('connStatus'), 'First type the 6-digit code that the T-Deck shows.', 'bad'); $('code').focus(); return; }
+  try {
+    setStatus($('connStatus'), 'Choose the T-Deck (WSHTF-…) in the list…');
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [SERVICE] }] });
+    device.addEventListener('gattserverdisconnected', onDisconnected);
+    setStatus($('connStatus'), 'Connecting to ' + device.name + '…');
+    const gatt = await device.gatt.connect();
+    const svc = await gatt.getPrimaryService(SERVICE);
+    rx = await svc.getCharacteristic(RX);
+    tx = await svc.getCharacteristic(TX);
+    tx.addEventListener('characteristicvaluechanged', onNotify);
+    await tx.startNotifications();
+    await hello(code);
+    if (maxPacket < 100) { await new Promise(r => setTimeout(r, 700)); await hello(code); } // the MTU may come later
+    setStatus($('connStatus'), 'Connected to ' + device.name + ' (packets of ' + maxPacket + ' bytes)' +
+      (maxPacket < 100 ? ': small packets, so transfers are slow and long file names are left out of the lists' : ''), maxPacket < 100 ? 'bad' : 'ok');
+    $('disconnectBtn').classList.remove('hidden');
+    $('connectBtn').disabled = true;
+    $('app').classList.remove('hidden');
+    cwd = '/';
+    await refresh();
+  } catch (err) {
+    setStatus($('connStatus'), err.message || String(err), 'bad');
+    if (device && device.gatt.connected) device.gatt.disconnect();
+  }
+};
+
+async function hello(code) {
+  const name = enc.encode('Web page');
+  const b = check(await call(OP.HELLO, new Uint8Array([1, code.length, ...enc.encode(code), ...name])));
+  maxPacket = Math.max(20, b[3] | (b[4] << 8));
+}
+
+$('disconnectBtn').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
+
+function onDisconnected() {
+  for (const w of waiters) { clearTimeout(w.timer); }
+  waiters = [];
+  stopWanted = true;
+  setStatus($('connStatus'), 'Disconnected', 'bad');
+  $('disconnectBtn').classList.add('hidden');
+  $('connectBtn').disabled = false;
+  $('app').classList.add('hidden');
+}
+
+// ---- folders
+
+function list(dir) {
+  return new Promise((resolve, reject) => {
+    const out = [];
+    const w = { op: OP.LIST };
+    const done = (fn, arg) => { clearTimeout(w.timer); waiters = waiters.filter(x => x !== w); fn(arg); };
+    const arm = () => { clearTimeout(w.timer); w.timer = setTimeout(() => done(reject, new Error('No answer')), 6000); };
+    w.onPacket = b => {
+      if (b[1] !== 0) return done(reject, new Error(STATUS[b[1]] || 'Error'));
+      arm();
+      const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+      for (let i = 3; i + 6 <= b.length;) {
+        const n = b[i + 5];
+        if (i + 6 + n > b.length) break;
+        out.push({ name: dec.decode(b.subarray(i + 6, i + 6 + n)), dir: (b[i] & 1) !== 0, size: v.getUint32(i + 1, true) });
+        i += 6 + n;
+      }
+      if (b[2]) done(resolve, out);
+    };
+    arm();
+    waiters.push(w);
+    write(packet(OP.LIST, enc.encode(dir))).catch(err => done(reject, err));
+  });
+}
+
+async function refresh() {
+  try {
+    entries = await list(cwd);
+  } catch (err) {
+    if (cwd !== '/') { cwd = '/'; return refresh(); }
+    throw err;
+  }
+  entries.sort((a, b) => a.dir !== b.dir ? (a.dir ? -1 : 1) : a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+  render();
+  try {
+    const b = check(await call(OP.INFO));
+    const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    $('free').textContent = fmtSize(v.getUint32(2, true) * 1024) + ' free of ' + fmtSize(v.getUint32(6, true) * 1024);
+  } catch (e) { $('free').textContent = ''; }
+  if (cwd === '/') planFirmware();
+}
+
+function render() {
+  const crumbs = $('crumbs'); crumbs.textContent = '';
+  const parts = cwd === '/' ? [] : cwd.slice(1).split('/');
+  const add = (label, path) => {
+    const s = document.createElement('span'); s.className = 'crumb'; s.textContent = label;
+    s.onclick = () => { if (!busy) { cwd = path; refresh().catch(showErr); } };
+    crumbs.appendChild(s);
+  };
+  add('SD card', '/');
+  parts.forEach((p, i) => { crumbs.appendChild(document.createTextNode(' / ')); add(p, '/' + parts.slice(0, i + 1).join('/')); });
+
+  const tbody = $('list'); tbody.textContent = '';
+  if (cwd !== '/') tbody.appendChild(row({ name: '..', dir: true, up: true }));
+  for (const e of entries) tbody.appendChild(row(e));
+  if (!entries.length) { const tr = document.createElement('tr'); tr.innerHTML = '<td class="status">Empty</td>'; tbody.appendChild(tr); }
+}
+
+function row(e) {
+  const tr = document.createElement('tr');
+  const name = document.createElement('td'); name.className = 'name';
+  if (e.dir) {
+    const s = document.createElement('span'); s.className = 'dir'; s.textContent = e.up ? '.. (up)' : e.name + '/';
+    s.onclick = () => {
+      if (busy) return;
+      cwd = e.up ? (cwd.lastIndexOf('/') > 0 ? cwd.slice(0, cwd.lastIndexOf('/')) : '/') : join(cwd, e.name);
+      refresh().catch(showErr);
+    };
+    name.appendChild(s);
+  } else name.textContent = e.name;
+  const size = document.createElement('td'); size.className = 'size'; size.textContent = e.dir ? '' : fmtSize(e.size);
+  const act = document.createElement('td'); act.className = 'act';
+  if (!e.up) {
+    if (!e.dir) act.appendChild(btn('Download', () => download(e)));
+    act.appendChild(btn('Rename', () => renameEntry(e)));
+    act.appendChild(btn('Delete', () => deleteEntry(e), 'danger'));
+  }
+  tr.append(name, size, act);
+  return tr;
+}
+function btn(label, fn, cls) {
+  const b = document.createElement('button'); b.className = 'small ' + (cls || ''); b.textContent = label;
+  b.onclick = () => { if (!busy) fn(); };
+  b.style.marginLeft = '4px';
+  return b;
+}
+function showErr(err) { setStatus($('xferStatus'), err.message || String(err), 'bad'); $('xfer').classList.remove('hidden'); $('xferBar').style.width = '0'; }
+
+function guarded(fn) { return guardedRun(fn); }
+async function guardedRun(fn) {
+  if (busy) return; busy = true; stopWanted = false;
+  try { await fn(); } catch (err) { showErr(err); } finally { busy = false; $('cancelBtn').disabled = true; }
+}
+
+function renameEntry(e) {
+  const to = prompt('New name for ' + e.name, e.name);
+  if (!to || to === e.name) return;
+  if (to.includes('/')) { alert('A name can\'t contain /'); return; }
+  guarded(async () => {
+    check(await call(OP.RENAME, new Uint8Array([...enc.encode(join(cwd, e.name)), 0, ...enc.encode(join(cwd, to))])));
+    await refresh();
+  });
+}
+function deleteEntry(e) {
+  if (!confirm('Delete ' + e.name + (e.dir ? ' with everything in it' : '') + '?')) return;
+  guarded(async () => { check(await call(OP.DELETE, enc.encode(join(cwd, e.name)), 60000)); await refresh(); });
+}
+$('mkdirBtn').onclick = () => {
+  const name = prompt('Name of the new folder');
+  if (!name || name.includes('/')) return;
+  guarded(async () => { check(await call(OP.MKDIR, enc.encode(join(cwd, name)))); await refresh(); });
+};
+$('refreshBtn').onclick = () => guarded(refresh);
+$('cancelBtn').onclick = () => { stopWanted = true; };
+
+// ---- transfers
+
+function progress(label, done, total, t0) {
+  const secs = Math.max((performance.now() - t0) / 1000, 0.001);
+  setStatus($('xferStatus'), `${label}: ${fmtSize(done)} of ${fmtSize(total)} · ${fmtSize(done / secs)}/s`);
+  $('xferBar').style.width = (total ? (done * 100 / total) : 100) + '%';
+}
+
+// one file up to path: CREATE, windows of DATA each followed by SYNC, FINISH
+async function uploadTo(path, file, label) {
+  $('xfer').classList.remove('hidden'); $('cancelBtn').disabled = false;
+  const data = new Uint8Array(await file.arrayBuffer());
+  const t0 = performance.now();
+  check(await call(OP.CREATE, new Uint8Array([...num32(data.length), ...enc.encode(path)])));
+  const room = maxPacket - 5;
+  let off = 0, last = 0;
+  while (true) {
+    if (stopWanted) { await call(OP.ABORT).catch(() => {}); throw new Error('Stopped'); }
+    let o = off;
+    for (let k = 0; k < WINDOW && o < data.length; k++) {
+      const n = Math.min(room, data.length - o);
+      const pkt = new Uint8Array(5 + n); pkt[0] = OP.DATA;
+      u32(new DataView(pkt.buffer), 1, o); pkt.set(data.subarray(o, o + n), 5);
+      await write(pkt);
+      o += n;
+    }
+    let b = null;
+    for (let tries = 0; !b; tries++) {
+      try { b = check(await call(OP.SYNC, null, 2000)); } catch (err) { if (err.message !== 'No answer' || tries >= 6) throw err; }
+    }
+    off = new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(2, true); // where the T-Deck is: again from there
+    if (performance.now() - last > 200) { progress(label, off, data.length, t0); last = performance.now(); }
+    if (off >= data.length) break;
+  }
+  check(await call(OP.FINISH, null, 15000));
+  progress(label, data.length, data.length, t0);
+  return data;
+}
+
+async function remoteCrc(path, size) {
+  setStatus($('xferStatus'), 'Checking ' + path.split('/').pop() + ' on the T-Deck…');
+  const b = check(await call(OP.CRC, enc.encode(path), 20000 + size / 50));
+  const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+  return { crc: v.getUint32(2, true), size: v.getUint32(6, true) };
+}
+
+const CRC_TABLE = (() => { const t = new Uint32Array(256); for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[i] = c >>> 0; } return t; })();
+function crc32(data) { let c = 0xffffffff; for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; }
+
+async function uploadVerified(path, file, label) {
+  const data = await uploadTo(path, file, label);
+  const r = await remoteCrc(path, data.length);
+  if (r.size !== data.length || r.crc !== crc32(data)) throw new Error(label + ': the copy on the T-Deck is different (CRC). Upload it again.');
+  return data;
+}
+
+async function uploadFiles(files) {
+  guarded(async () => {
+    for (const f of files) {
+      if (entries.some(e => e.name === f.name) && !confirm(f.name + ' is there already. Replace it?')) continue;
+      await uploadVerified(join(cwd, f.name), f, 'Uploading ' + f.name);
+      setStatus($('xferStatus'), 'Uploaded and checked: ' + f.name, 'ok');
+    }
+    await refresh();
+  });
+}
+$('upFiles').onchange = e => { uploadFiles([...e.target.files]); e.target.value = ''; };
+const drop = $('drop');
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); uploadFiles([...e.dataTransfer.files]); };
+
+function download(e) {
+  guarded(async () => {
+    $('xfer').classList.remove('hidden'); $('cancelBtn').disabled = false;
+    const path = join(cwd, e.name), chunks = [], t0 = performance.now();
+    let off = 0, tag = 0, last = 0;
+    await new Promise((resolve, reject) => {
+      const w = { op: OP.READ };
+      let got = 0;
+      const done = (fn, arg) => { clearTimeout(w.timer); waiters = waiters.filter(x => x !== w); fn(arg); };
+      let retries = 0;
+      const ask = () => {
+        if (stopWanted) { write(packet(OP.ABORT)).catch(() => {}); return done(reject, new Error('Stopped')); }
+        tag = (tag + 1) & 0xff; got = 0;
+        clearTimeout(w.timer);
+        w.timer = setTimeout(() => { if (++retries > 8) done(reject, new Error('No answer')); else ask(); }, 1500);
+        write(packet(OP.READ, new Uint8Array([tag]), num32(off), new Uint8Array([WINDOW]), enc.encode(path))).catch(err => done(reject, err));
+      };
+      w.onPacket = b => {
+        if (b.length < 7 || b[2] !== tag) return;
+        if (b[1] !== 0) return done(reject, new Error(STATUS[b[1]] || 'Error'));
+        retries = 0;
+        got++;
+        const at = new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(3, true);
+        if (at === off) {
+          if (b.length === 7) return done(resolve);
+          chunks.push(b.slice(7)); off += b.length - 7;
+          if (performance.now() - last > 200) { progress('Downloading ' + e.name, off, e.size, t0); last = performance.now(); }
+        } else if (at > off) return ask();
+        if (got >= WINDOW) ask();
+      };
+      waiters.push(w);
+      ask();
+    });
+    progress('Downloaded ' + e.name, off, off, t0);
+    const url = URL.createObjectURL(new Blob(chunks));
+    const a = document.createElement('a'); a.href = url; a.download = e.name; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  });
+}
+
+// ---- firmware: the naming of the SD card's builds (A WSHTF - Jezus Edition vN.bin and the one before it)
+
+const BUILD = /^(A )?(W?SHTF) - Jezus [Ee]dition v(\d+)\.bin$/;
+function builds() { return entries.filter(e => !e.dir && BUILD.test(e.name)).map(e => ({ name: e.name, v: +BUILD.exec(e.name)[3], a: !!BUILD.exec(e.name)[1] })); }
+
+function planFirmware() {
+  const bs = builds();
+  const top = bs.reduce((m, b) => Math.max(m, b.v), 0);
+  if (!$('fwVersion').dataset.touched) $('fwVersion').value = top + 1;
+  showPlan();
+}
+function showPlan() {
+  const plan = $('fwPlan'); plan.textContent = '';
+  const n = +$('fwVersion').value, file = $('fwFile').files[0];
+  $('fwBtn').textContent = 'Upload and install as v' + (n || '…');
+  $('fwBtn').disabled = !file || !(n > 0);
+  if (!file || !(n > 0) || cwd !== '/') { if (cwd !== '/') plan.innerHTML = '<li>Go to the top of the SD card first.</li>'; return; }
+  for (const step of firmwareSteps(n, file)) { const li = document.createElement('li'); li.textContent = step.text; plan.appendChild(li); }
+}
+function firmwareSteps(n, file) {
+  const bs = builds().filter(b => b.v !== n).sort((x, y) => y.v - x.v);
+  const target = `A WSHTF - Jezus Edition v${n}.bin`, steps = [];
+  steps.push({ text: `Upload ${file.name} (${fmtSize(file.size)}) as “${target}” and check it`, run: () => uploadVerified('/' + target, file, 'Uploading ' + target) });
+  const prev = bs[0];
+  if (prev) {
+    const prevName = `WSHTF - Jezus Edition v${prev.v}.bin`;
+    if (prev.name !== prevName) steps.push({ text: `Rename “${prev.name}” to “${prevName}”`, run: () => call(OP.RENAME, new Uint8Array([...enc.encode('/' + prev.name), 0, ...enc.encode('/' + prevName)])).then(check) });
+    for (const old of bs.slice(1)) steps.push({ text: `Delete “${old.name}”`, run: () => call(OP.DELETE, enc.encode('/' + old.name)).then(check) });
+  }
+  if (entries.some(e => e.name === target)) steps.splice(0, 0, { text: `Replace the “${target}” that's there`, run: async () => {} });
+  return steps;
+}
+$('fwFile').onchange = showPlan;
+$('fwVersion').oninput = () => { $('fwVersion').dataset.touched = '1'; showPlan(); };
+$('fwBtn').onclick = () => {
+  const n = +$('fwVersion').value, file = $('fwFile').files[0];
+  if (!file || !(n > 0) || cwd !== '/') return;
+  guarded(async () => {
+    setStatus($('fwStatus'), '');
+    try {
+      for (const step of firmwareSteps(n, file)) { setStatus($('fwStatus'), step.text + '…'); await step.run(); }
+    } catch (err) {
+      setStatus($('fwStatus'), 'Stopped: ' + (err.message || err), 'bad');
+      throw err;
+    }
+    delete $('fwVersion').dataset.touched;
+    await refresh();
+    setStatus($('fwStatus'), `Done: v${n} is on the card and checked. Close the Bluetooth app, then install it with the Launcher.`, 'ok');
+  });
+};
+</script>
+</body>
+</html>
