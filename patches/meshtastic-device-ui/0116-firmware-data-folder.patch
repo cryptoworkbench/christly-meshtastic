@@ -1,0 +1,308 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1119,7 +1119,7 @@
+ }
+ 
+ // "Logo": on the boot screen, in the top bar of the home tab and on the slider knobs. The logos are PNG and
+-// JPEG files in /Logos on the SD card (made with the Christian cross and the Meshtastic logo in it when it
++// JPEG files in /.WSHTF-firmware-data/Logos on the SD card (made with the Christian cross and the Meshtastic logo in it when it
+ // isn't there), chosen in the settings; the chosen one is kept scaled on flash, as the boot screen comes
+ // before the SD card, and taken again from the card when its file there has changed
+ extern "C" {
+@@ -1131,9 +1131,13 @@
+ static IStorage *sdCard(void);
+ static std::string lowercaseExtension(const std::string &name);
+ 
+-static const char *logosDir = "/Logos";
++// everything of the firmware on the SD card is in the hidden folder /.WSHTF-firmware-data: the apps' files
++// in .WSHTF-app-data (hidden too, a folder per app) and the logos in Logos
++static const char *firmwareDataDir = "/.WSHTF-firmware-data";
++static const char *appDataDir = "/.WSHTF-firmware-data/.WSHTF-app-data";
++static const char *logosDir = "/.WSHTF-firmware-data/Logos";
++static void sdDataDirs(void);
+ static const char *logoCacheFile = "/prefs/uilogo.bin";
+-static const char *oldLogosFile = "/prefs/uilogos.dat"; // "1": the Meshtastic logo, from before the logo files
+ static const uint32_t logoCacheMagic = 0x31474c57;      // "WLG1"
+ constexpr size_t maxLogoFile = 2 * 1024 * 1024;
+ constexpr uint32_t maxLogoPixels = 1024 * 1024;
+@@ -1146,7 +1150,7 @@
+ 
+ static struct {
+     LogoKind kind = eLogoCross;
+-    std::string name = builtinLogoNames[0]; // its file in /Logos
++    std::string name = builtinLogoNames[0]; // its file in logosDir
+     uint32_t fileSize = 0, fileCrc = 0;     // that file when it was taken (0: not seen on an SD card yet)
+     lv_image_dsc_t image[2][3] = {};        // eLogoFile: the file scaled for the three places, in image[set]
+     int set = 0;                            // a new logo goes in the other set: lvgl caches images by address
+@@ -1480,23 +1484,13 @@
+             file.write(dsc.data, dsc.data_size);
+         }
+     file.close();
+-    fileSystem.remove(oldLogosFile);
+ }
+ 
+ static void loadLogos(void)
+ {
+     File file = fileSystem.open(logoCacheFile, "r");
+-    if (!file) {
+-        file = fileSystem.open(oldLogosFile, "r");
+-        if (file) {
+-            char on = '0';
+-            file.read((uint8_t *)&on, 1);
+-            file.close();
+-            if (on == '1')
+-                setLogo(eLogoMeshtastic, builtinLogoNames[1], 0, 0, nullptr);
+-        }
++    if (!file)
+         return;
+-    }
+     auto read = [&file](void *buf, size_t len) { return file.read((uint8_t *)buf, len) == len; };
+     uint8_t head[6];
+     uint32_t magic, fileSize, fileCrc;
+@@ -1587,12 +1581,15 @@
+ }
+ 
+ /**
+- * @brief /Logos on the SD card with the built-in logos in it, when there is no /Logos
++ * @brief the logos folder on the SD card with the built-in logos in it, when there is none
+  */
+ static void makeLogosDir(void)
+ {
+     IStorage *sd = sdCard();
+-    if (!sd || sd->exists(logosDir))
++    if (!sd)
++        return;
++    sdDataDirs();
++    if (sd->exists(logosDir))
+         return;
+     if (!sd->mkdir(logosDir)) {
+         ILOG_ERROR("cannot make %s", logosDir);
+@@ -1609,7 +1606,7 @@
+ }
+ 
+ /**
+- * @brief an SD card is there: makes /Logos when it's missing, and takes the chosen logo again when its file
++ * @brief an SD card is there: makes the logos folder when it's missing, and takes the chosen logo again when its file
+  *        on the card has changed (another picture under the same name)
+  */
+ static void syncSdLogos(void)
+@@ -1659,7 +1656,7 @@
+     lv_obj_t *preview;
+     lv_obj_t *info;
+     lv_obj_t *focusChain[2];        // Cancel, OK
+-    std::vector<std::string> names; // the logos in the roller, their files in /Logos
++    std::vector<std::string> names; // the logos in the roller, their files in logosDir
+     bool onCard;                    // false: no logos on an SD card, the built-in ones
+     lv_image_dsc_t previewImage[2]; // the preview in one, the next one in the other (lvgl caches by address)
+     int previewSet;
+@@ -1667,8 +1664,8 @@
+ 
+ static const char *logoPageInfo(void)
+ {
+-    return logoPage.onCard ? _("PNG or JPEG files in /Logos on the SD card")
+-           : sdCard()      ? _("No logos in /Logos on the SD card, the built-in ones")
++    return logoPage.onCard ? _("PNG or JPEG files in .WSHTF-firmware-data/Logos")
++           : sdCard()      ? _("No logos in .WSHTF-firmware-data/Logos, the built-in ones")
+                            : _("No SD card, the built-in logos");
+ }
+ 
+@@ -1830,7 +1827,7 @@
+ }
+ 
+ /**
+- * @brief open the logo page with the logos in /Logos (made when it's missing), the chosen one selected
++ * @brief open the logo page with the logos in logosDir (made when it's missing), the chosen one selected
+  */
+ void TFTView_320x240::showLogoPage(void)
+ {
+@@ -2428,13 +2425,11 @@
+     lv_timer_resume(colorEditor.applyTimer);
+ }
+ 
+-// "Photos": photo viewer for the JPEG/PNG images in /.WSHTF-app-DATA/Photos on the SD card
++// "Photos": photo viewer for the JPEG/PNG images in /.WSHTF-firmware-data/.WSHTF-app-data/Photos on the SD card
+ // lodepng.h of lvgl can't be included from C++; lvgl's version returns an RGBA lv_draw_buf_t in out
+ extern "C" unsigned lodepng_decode32(unsigned char **out, unsigned *w, unsigned *h, const unsigned char *in, size_t insize);
+-// the apps keep their files on the SD card in the hidden folder /.WSHTF-app-DATA, a folder per app
+-static const char *appDataDir = "/.WSHTF-app-DATA";
+-static const char *lovedOnesDir = "/.WSHTF-app-DATA/Photos";
+-static const char *lovedOnesOldDir = "/LOVED ONES"; // where the photos were before
++// the apps keep their files on the SD card in appDataDir, a folder per app
++static const char *lovedOnesDir = "/.WSHTF-firmware-data/.WSHTF-app-data/Photos";
+ using SdFileT = std::unique_ptr<IFile>;
+ 
+ void TFTView_320x240::focusPanelGroup(void)
+@@ -2468,23 +2463,40 @@
+ }
+ 
+ /**
+- * @brief makes an app's folder in /.WSHTF-app-DATA (made hidden when it's new); the app's folder from
+- *        before (oldDir) is moved there when the app's folder isn't there yet
++ * @brief a hidden folder on the SD card, made (and hidden) when it isn't there
++ */
++static void sdHiddenDir(IStorage *sd, const char *dir)
++{
++    if (!sd->exists(dir) && sd->mkdir(dir))
++        sd->hide(dir);
++}
++
++/**
++ * @brief the firmware's folders on the SD card, made when they're missing: /.WSHTF-firmware-data with
++ *        .WSHTF-app-data (both hidden) and Logos in it. Only made, never moved: older folders on the card
++ *        are left as they are
+  */
+-static bool sdAppDir(const char *dir, const char *oldDir)
++static void sdDataDirs(void)
++{
++    IStorage *sd = sdCard();
++    if (!sd)
++        return;
++    sdHiddenDir(sd, firmwareDataDir);
++    sdHiddenDir(sd, appDataDir);
++    if (!sd->exists(logosDir))
++        sd->mkdir(logosDir);
++}
++
++/**
++ * @brief makes an app's folder in appDataDir when it's missing
++ */
++static bool sdAppDir(const char *dir)
+ {
+     IStorage *sd = sdCard();
+     if (!sd)
+         return false;
+-    if (!sd->exists(appDataDir) && sd->mkdir(appDataDir))
+-        sd->hide(appDataDir);
+-    if (oldDir && !sd->exists(dir) && sd->exists(oldDir)) {
+-        if (sd->rename(oldDir, dir))
+-            ILOG_INFO("moved %s to %s", oldDir, dir);
+-        else
+-            ILOG_WARN("cannot move %s to %s", oldDir, dir);
+-    }
+-    return sd->mkdir(dir);
++    sdDataDirs();
++    return sd->exists(dir) || sd->mkdir(dir);
+ }
+ constexpr int32_t lovedOnesBarHeight = 48;
+ constexpr size_t lovedOnesMaxPngFile = 2 * 1024 * 1024;
+@@ -2532,7 +2544,7 @@
+     IStorage *sd = sdCard();
+     if (!sd)
+         return files;
+-    sdAppDir(lovedOnesDir, lovedOnesOldDir);
++    sdAppDir(lovedOnesDir);
+     sd->list(lovedOnesDir, [&files](const char *name, bool isDir) {
+         std::string ext = lowercaseExtension(name);
+         if (!isDir && name[0] != '.' && (ext == "jpg" || ext == "jpeg" || ext == "png"))
+@@ -3160,7 +3172,7 @@
+ #endif
+     lovedOnes.files = listLovedOnes();
+     if (lovedOnes.files.empty()) {
+-        showLovedOnesPhoto(-1, _("No photos in .WSHTF-app-DATA/Photos"));
++        showLovedOnesPhoto(-1, _("No photos in .WSHTF-app-data/Photos"));
+         lv_group_focus_obj(lovedOnes.close);
+         return;
+     }
+@@ -6509,10 +6521,11 @@
+ bool getGpsFix(int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *time, uint32_t *sats) __attribute__((weak));
+ void setGpsUpdateInterval(uint32_t secs) __attribute__((weak)); // 0: back to the configured interval
+ 
+-static const char *gpsDir = "/GPS LOGGER";
+-static const char *gpsTrackDir = "/GPS LOGGER/tracks";
+-static const char *gpsCurrentFile = "/GPS LOGGER/current.csv"; // the track being logged, until it's saved
+-static const char *gpsPointsFile = "/GPS LOGGER/points.csv";
++static const char *gpsDir = "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER";
++static const char *gpsTrackDir = "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER/tracks";
++static const char *gpsCurrentFile =
++    "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER/current.csv"; // the track being logged, until it's saved
++static const char *gpsPointsFile = "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER/points.csv";
+ static const char *gpsPrefsFile = "/prefs/uigpslog.dat";
+ static TFTView_320x240 *gpsView; // for the static functions below
+ constexpr size_t gpsMaxPathPoints = 20000; // per track on the map
+@@ -6843,7 +6856,7 @@
+ 
+ static bool savePoints(void)
+ {
+-    sdMkdir(gpsDir);
++    sdAppDir(gpsDir);
+     SdFileT file = gpsOpen(gpsPointsFile, eGpsWrite);
+     if (!file)
+         return false;
+@@ -7007,7 +7020,7 @@
+ static void startLogging(bool resume)
+ {
+     if (!resume) {
+-        sdMkdir(gpsDir);
++        sdAppDir(gpsDir);
+         sdRemove(gpsCurrentFile);
+         gpsLog.points = 0;
+         gpsLog.meters = 0;
+@@ -7069,6 +7082,7 @@
+     });
+     if (!points)
+         return true; // nothing to keep
++    sdAppDir(gpsDir);
+     sdMkdir(gpsTrackDir);
+     std::string name = newTrackName(first);
+     SdFileT file = gpsOpen(trackPath(name).c_str(), eGpsWrite);
+@@ -18947,7 +18961,7 @@
+ {
+     if (!qr.code)
+         return;
+-    if (!sdCard() || !sdAppDir(lovedOnesDir, lovedOnesOldDir)) {
++    if (!sdCard() || !sdAppDir(lovedOnesDir)) {
+         qrSetInfo(_("No SD card"), true);
+         return;
+     }
+@@ -19233,7 +19247,7 @@
+     });
+ }
+ 
+-// "Notes": a little Vim for the text files in /.WSHTF-app-DATA/Notes on the SD card. Normal, Insert, Replace, Visual and
++// "Notes": a little Vim for the text files in /.WSHTF-firmware-data/.WSHTF-app-data/Notes on the SD card. Normal, Insert, Replace, Visual and
+ // Visual line mode; operators with motions and text objects, counts, registers, undo and redo, the dot
+ // command, macros, marks, searching with a small Vim regular expression; Ex commands with ranges (:w :q
+ // :e :s :g :sort :normal ... :tabnew :tabn :tabclose ...), mappings, and the settings of Notes/.vimrc,
+@@ -19242,9 +19256,8 @@
+ 
+ extern "C" const lv_font_t notes_font_mono_12;
+ 
+-static const char *notesDir = "/.WSHTF-app-DATA/Notes";
+-static const char *notesVimrc = "/.WSHTF-app-DATA/Notes/.vimrc";
+-static const char *notesOldDir = "/NOTES"; // where the notes were before
++static const char *notesDir = "/.WSHTF-firmware-data/.WSHTF-app-data/Notes";
++static const char *notesVimrc = "/.WSHTF-firmware-data/.WSHTF-app-data/Notes/.vimrc";
+ static const char *notesWelcome = "welcome.txt";
+ static const char *const notesDefaultWelcome =
+     "Welcome to Notes, a little Vim.\n"
+@@ -19260,7 +19273,8 @@
+     "it's Enter.\n"
+     "\n"
+     "Your notes are the files in the folder\n"
+-    "/.WSHTF-app-DATA/Notes on the SD card:\n"
++    "/.WSHTF-firmware-data/.WSHTF-app-data/\n"
++    "Notes on the SD card:\n"
+     "  :e name.txt   open or start a note\n"
+     "  :w            save it\n"
+     "  :e .          list the notes\n"
+@@ -21403,8 +21417,9 @@
+ 
+ static const char *const notesHelp[] = {
+     "# Notes: a little Vim",
+-    "The files are in /.WSHTF-app-DATA/Notes",
+-    "on the SD card.",
++    "The files are in the SD card folder",
++    "/.WSHTF-firmware-data/.WSHTF-app-data/",
++    "Notes.",
+     "It starts with welcome.txt; :e . lists",
+     "the notes.",
+     "Notes/.vimrc is read at the start; :so",
+@@ -24104,7 +24119,7 @@
+     nt.tabs.clear();
+     nNewTab();
+     if (sdCard()) {
+-        sdAppDir(notesDir, notesOldDir);
++        sdAppDir(notesDir);
+         if (!sdExists(notesVimrc)) {
+             std::vector<std::string> lines = nSplit(notesDefaultVimrc, '\n');
+             lines.pop_back();
