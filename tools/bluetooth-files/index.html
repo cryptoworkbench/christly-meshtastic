@@ -203,7 +203,7 @@ $('connectBtn').onclick = async () => {
 async function hello(code) {
   const name = enc.encode('Web page');
   const b = check(await call(OP.HELLO, new Uint8Array([1, code.length, ...enc.encode(code), ...name])));
-  maxPacket = Math.max(20, b[3] | (b[4] << 8));
+  maxPacket = Math.min(512, Math.max(20, b[3] | (b[4] << 8))); // Web Bluetooth writes at most 512 bytes
 }
 
 $('disconnectBtn').onclick = () => { if (device && device.gatt.connected) device.gatt.disconnect(); };
