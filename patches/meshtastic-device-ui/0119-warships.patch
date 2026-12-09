@@ -1,0 +1,788 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -29198,6 +29198,777 @@
+ 
+ #undef bk
+ 
++// "Warships": the classic game of ships on squares. Each side hides five ships on its sea of ten by ten
++// squares (5, 4, 3, 3 and 2 long, in a row or a column, not over each other); then the sides take turns
++// firing at a square of the other's sea, a hit or a miss, and a ship with all its squares hit is sunk.
++// Who sinks the whole other fleet first wins. 1P against the device; 2P on this device, handed over between
++// the turns with a screen in between that hides the fleets. Each game is kept while the app is closed
++
++constexpr int wsN = 10, wsShips = 5;
++constexpr uint32_t wsDeviceMs = 700; // the device waits this long before it fires
++static const uint8_t wsLen[wsShips] = {5, 4, 3, 3, 2};
++static const char *const wsNames[wsShips] = {"Carrier", "Battleship", "Cruiser", "Submarine", "Destroyer"};
++
++enum WsPhase : uint8_t { wsPlace, wsBattle, wsShot, wsCover, wsOver };
++
++struct WsSea {
++    uint8_t ship[wsN][wsN]; // 0 water, else the ship + 1
++    uint8_t shot[wsN][wsN]; // 0 not fired at, 1 a miss, 2 a hit
++    uint8_t placed;         // the ships placed so far, in the order of wsLen
++};
++
++struct WsGame {
++    WsSea sea[2];               // player 1's (yours in 1P) and player 2's (the device's in 1P)
++    uint8_t phase, turn;        // the phase, and whose turn it is: placing, firing, or behind the cover
++    uint8_t afterCover;         // the phase the cover leads to
++    uint8_t winner;
++    int8_t cx, cy;              // the cursor
++    uint8_t vertical;           // the ship being placed lies in a column
++    int8_t lastX[2], lastY[2];  // each side's last shot (-1: none yet), shown with a ring
++    char msg[2][64];            // each side's last shot in words; msg[0] also a hint while placing
++    bool started;
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct WarshipsState {
++    WsGame game[2]; // 1P, 2P
++    uint8_t twoPlayers;
++    uint32_t deviceAt; // lv_tick when the device fires in 1P, 0 when it's not its turn
++    lv_timer_t *timer; // paused while the game is closed
++    lv_obj_t *panel, *sea[2], *seaTitle[2], *status, *title, *close, *newButton, *autoButton;
++    std::vector<lv_obj_t *> chain; // the focus order
++    int32_t cell;
++};
++static lv_obj_t *wsTile; // the app tile
++static WarshipsState *wsStatePtr;
++#define ws (psramState(wsStatePtr))
++#define wg (ws.game[ws.twoPlayers])
++
++static bool wsFits(const WsSea &s, int len, int x, int y, bool vertical)
++{
++    for (int i = 0; i < len; i++) {
++        int sx = x + (vertical ? 0 : i), sy = y + (vertical ? i : 0);
++        if (sx < 0 || sy < 0 || sx >= wsN || sy >= wsN || s.ship[sy][sx])
++            return false;
++    }
++    return true;
++}
++
++static void wsPut(WsSea &s, int ship, int x, int y, bool vertical, uint8_t value)
++{
++    for (int i = 0; i < wsLen[ship]; i++)
++        s.ship[y + (vertical ? i : 0)][x + (vertical ? 0 : i)] = value;
++}
++
++// the ships still to place, each where it fits at random
++static void wsRandomFleet(WsSea &s)
++{
++    while (s.placed < wsShips) {
++        int len = wsLen[s.placed];
++        bool v = lv_rand(0, 1);
++        int x = lv_rand(0, wsN - (v ? 1 : len)), y = lv_rand(0, wsN - (v ? len : 1));
++        if (wsFits(s, len, x, y, v)) {
++            wsPut(s, s.placed, x, y, v, s.placed + 1);
++            s.placed++;
++        }
++    }
++}
++
++static bool wsSunk(const WsSea &s, int ship)
++{
++    for (int y = 0; y < wsN; y++)
++        for (int x = 0; x < wsN; x++)
++            if (s.ship[y][x] == ship + 1 && s.shot[y][x] != 2)
++                return false;
++    return true;
++}
++
++static int wsAfloat(const WsSea &s)
++{
++    int n = 0;
++    for (int i = 0; i < wsShips; i++)
++        n += !wsSunk(s, i);
++    return n;
++}
++
++// whose eyes the screen is for: you in 1P, the player whose turn it is in 2P
++static int wsViewer(void)
++{
++    return ws.twoPlayers ? wg.turn : 0;
++}
++
++static const char *wsPlayerName(int player)
++{
++    if (!ws.twoPlayers)
++        return player ? _("Device") : _("You");
++    return player ? _("Player 2") : _("Player 1");
++}
++
++static void wsNewGame(WsGame &g, bool twoPlayers)
++{
++    memset(&g, 0, sizeof(g));
++    g.started = true;
++    g.phase = wsPlace;
++    g.lastX[0] = g.lastX[1] = g.lastY[0] = g.lastY[1] = -1;
++    if (!twoPlayers) {
++        wsRandomFleet(g.sea[1]); // the device's fleet
++        ws.deviceAt = 0;
++    }
++}
++
++static void wsShowStatus(void)
++{
++    if (!ws.panel)
++        return;
++    WsGame &g = wg;
++    int viewer = wsViewer();
++    char text[320], line[128];
++    text[0] = '\0';
++    auto add = [&text](const char *s) {
++        if (!*s)
++            return;
++        if (text[0])
++            strncat(text, "\n", sizeof(text) - strlen(text) - 1);
++        strncat(text, s, sizeof(text) - strlen(text) - 1);
++    };
++    switch (g.phase) {
++    case wsPlace: {
++        const WsSea &s = g.sea[g.turn];
++        if (ws.twoPlayers)
++            lv_snprintf(line, sizeof(line), _("%s: place your %s (%d)"), wsPlayerName(g.turn), _(wsNames[s.placed]),
++                        wsLen[s.placed]);
++        else
++            lv_snprintf(line, sizeof(line), _("Place your %s (%d)"), _(wsNames[s.placed]), wsLen[s.placed]);
++        add(line);
++        add(_("Enter places, R turns, Backspace takes back, F: the rest at random"));
++        add(g.msg[0]);
++        break;
++    }
++    case wsBattle:
++        add(g.msg[0]);
++        add(g.msg[1]);
++        if (!ws.twoPlayers && g.turn == 1)
++            add(_("The device aims..."));
++        else if (ws.twoPlayers) {
++            lv_snprintf(line, sizeof(line), _("%s: aim with the arrows, Enter fires"), wsPlayerName(g.turn));
++            add(line);
++        } else
++            add(_("Aim with the arrows, Enter fires"));
++        break;
++    case wsShot:
++        add(g.msg[0]);
++        add(g.msg[1]);
++        lv_snprintf(line, sizeof(line), _("Enter: hand the T-Deck to %s"), wsPlayerName(1 - g.turn));
++        add(line);
++        break;
++    case wsCover:
++        lv_snprintf(line, sizeof(line), _("Hand the T-Deck to %s."), wsPlayerName(g.turn));
++        add(line);
++        lv_snprintf(line, sizeof(line), _("%s: press Enter when only you see the screen"), wsPlayerName(g.turn));
++        add(line);
++        break;
++    default: // over
++        add(g.msg[0]);
++        add(g.msg[1]);
++        if (!ws.twoPlayers)
++            add(g.winner == 0 ? _("You win! New plays again") : _("The device wins. New plays again"));
++        else {
++            lv_snprintf(line, sizeof(line), _("%s wins! New plays again"), wsPlayerName(g.winner));
++            add(line);
++        }
++        break;
++    }
++    lv_label_set_text(ws.status, text);
++
++    bool covered = g.phase == wsCover;
++    for (int side = 0; side < 2; side++) {
++        int owner = side == 0 ? viewer : 1 - viewer;
++        const char *name = side == 0         ? _("Your fleet")
++                           : !ws.twoPlayers ? _("Device's sea")
++                           : owner          ? _("Player 2's sea")
++                                            : _("Player 1's sea");
++        if (covered)
++            line[0] = '\0';
++        else if (g.phase == wsPlace)
++            lv_snprintf(line, sizeof(line), "%s", side == 0 ? name : "");
++        else
++            lv_snprintf(line, sizeof(line), "%s %d/%d", name, wsAfloat(g.sea[owner]), wsShips); // ships afloat
++        lv_label_set_text(ws.seaTitle[side], line);
++        lv_obj_invalidate(ws.sea[side]);
++    }
++    lv_label_set_text(ws.title, ws.twoPlayers ? _("Warships 2P") : _("Warships 1P"));
++    lv_obj_set_flag(ws.autoButton, LV_OBJ_FLAG_HIDDEN, g.phase != wsPlace);
++}
++
++// the cover before the turn of player
++static void wsCoverFor(int player, uint8_t after)
++{
++    WsGame &g = wg;
++    g.turn = player;
++    g.afterCover = after;
++    g.phase = wsCover;
++    g.cx = g.cy = 0;
++    g.vertical = 0;
++}
++
++static void wsPlacedAll(void)
++{
++    WsGame &g = wg;
++    g.msg[0][0] = '\0';
++    g.cx = g.cy = 0;
++    if (!ws.twoPlayers) {
++        g.phase = wsBattle;
++        g.turn = 0;
++    } else if (g.turn == 0) {
++        wsCoverFor(1, wsPlace);
++    } else {
++        wsCoverFor(0, wsBattle);
++    }
++    wsShowStatus();
++}
++
++static void wsPlaceShip(void)
++{
++    WsGame &g = wg;
++    WsSea &s = g.sea[g.turn];
++    if (g.phase != wsPlace || s.placed >= wsShips)
++        return;
++    if (!wsFits(s, wsLen[s.placed], g.cx, g.cy, g.vertical)) {
++        lv_snprintf(g.msg[0], sizeof(g.msg[0]), "%s", _("It doesn't fit there"));
++        wsShowStatus();
++        return;
++    }
++    wsPut(s, s.placed, g.cx, g.cy, g.vertical, s.placed + 1);
++    s.placed++;
++    g.msg[0][0] = '\0';
++    if (s.placed == wsShips)
++        wsPlacedAll();
++    else
++        wsShowStatus();
++}
++
++// the last placed ship taken back, under the cursor again
++static void wsTakeBack(void)
++{
++    WsGame &g = wg;
++    WsSea &s = g.sea[g.turn];
++    if (g.phase != wsPlace || !s.placed)
++        return;
++    int ship = s.placed - 1;
++    bool found = false;
++    for (int y = 0; y < wsN; y++)
++        for (int x = 0; x < wsN; x++)
++            if (s.ship[y][x] == ship + 1) {
++                if (!found) { // its first square, the top or left end
++                    found = true;
++                    g.cx = x;
++                    g.cy = y;
++                    g.vertical = y + 1 < wsN && s.ship[y + 1][x] == ship + 1;
++                }
++                s.ship[y][x] = 0;
++            }
++    s.placed--;
++    g.msg[0][0] = '\0';
++    wsShowStatus();
++}
++
++static void wsAuto(void)
++{
++    WsGame &g = wg;
++    if (g.phase != wsPlace)
++        return;
++    wsRandomFleet(g.sea[g.turn]);
++    wsPlacedAll();
++}
++
++// a shot of shooter at the other's square x, y, in words in msg[shooter]; true when it won the game
++static bool wsShoot(int shooter, int x, int y)
++{
++    WsGame &g = wg;
++    WsSea &s = g.sea[1 - shooter];
++    int ship = s.ship[y][x];
++    s.shot[y][x] = ship ? 2 : 1;
++    g.lastX[shooter] = x;
++    g.lastY[shooter] = y;
++    char result[48];
++    if (!ship)
++        lv_snprintf(result, sizeof(result), "%s", _("miss"));
++    else if (wsSunk(s, ship - 1))
++        lv_snprintf(result, sizeof(result), _("hit, the %s is sunk!"), _(wsNames[ship - 1]));
++    else
++        lv_snprintf(result, sizeof(result), "%s", _("hit"));
++    lv_snprintf(g.msg[shooter], sizeof(g.msg[shooter]), "%s: %c%d, %s", wsPlayerName(shooter), 'A' + x, y + 1, result);
++    if (wsAfloat(s))
++        return false;
++    g.phase = wsOver;
++    g.winner = shooter;
++    return true;
++}
++
++static void wsFire(void)
++{
++    WsGame &g = wg;
++    if (g.phase != wsBattle || (!ws.twoPlayers && g.turn != 0))
++        return;
++    if (g.sea[1 - g.turn].shot[g.cy][g.cx]) {
++        lv_snprintf(g.msg[g.turn], sizeof(g.msg[g.turn]), _("%s: fired at %c%d already"), wsPlayerName(g.turn), 'A' + g.cx,
++                    g.cy + 1);
++        wsShowStatus();
++        return;
++    }
++    if (!wsShoot(g.turn, g.cx, g.cy)) {
++        if (ws.twoPlayers) {
++            g.phase = wsShot;
++        } else {
++            g.turn = 1;
++            ws.deviceAt = lv_tick_get();
++        }
++    }
++    wsShowStatus();
++}
++
++/**
++ * @brief where the device fires on sea s: each square not fired at yet gets a score, how many places of the
++ *        ships still afloat go over it (not over a miss or a sunk ship), many times more for a place over
++ *        squares that are hit but not sunk yet. With such hits it fires at the best square; without, at one
++ *        of the good ones at random, so it doesn't play the same each time
++ */
++static void wsDeviceAim(const WsSea &s, int &bx, int &by)
++{
++    bool sunk[wsShips];
++    for (int i = 0; i < wsShips; i++)
++        sunk[i] = wsSunk(s, i);
++    int score[wsN][wsN] = {};
++    bool openHits = false;
++    for (int y = 0; y < wsN; y++)
++        for (int x = 0; x < wsN; x++)
++            openHits |= s.shot[y][x] == 2 && !sunk[s.ship[y][x] - 1];
++    for (int i = 0; i < wsShips; i++) {
++        if (sunk[i])
++            continue;
++        int len = wsLen[i];
++        for (int v = 0; v < 2; v++)
++            for (int y = 0; y <= wsN - (v ? len : 1); y++)
++                for (int x = 0; x <= wsN - (v ? 1 : len); x++) {
++                    int hits = 0;
++                    bool ok = true;
++                    for (int k = 0; k < len && ok; k++) {
++                        int sx = x + (v ? 0 : k), sy = y + (v ? k : 0);
++                        uint8_t shot = s.shot[sy][sx];
++                        if (shot == 1 || (shot == 2 && sunk[s.ship[sy][sx] - 1]))
++                            ok = false;
++                        else if (shot == 2)
++                            hits++;
++                    }
++                    if (!ok || (openHits && !hits))
++                        continue;
++                    int weight = hits ? 50 * hits : 1;
++                    for (int k = 0; k < len; k++) {
++                        int sx = x + (v ? 0 : k), sy = y + (v ? k : 0);
++                        if (!s.shot[sy][sx])
++                            score[sy][sx] += weight;
++                    }
++                }
++    }
++    int best = 0;
++    for (int y = 0; y < wsN; y++)
++        for (int x = 0; x < wsN; x++)
++            if (!s.shot[y][x])
++                best = std::max(best, score[y][x]);
++    int least = openHits ? best : best * 3 / 4; // the squares to choose from
++    int seen = 0;
++    bx = by = -1;
++    for (int y = 0; y < wsN; y++)
++        for (int x = 0; x < wsN; x++)
++            if (!s.shot[y][x] && score[y][x] >= least && lv_rand(0, seen++) == 0) {
++                bx = x;
++                by = y;
++            }
++    for (int y = 0; y < wsN && bx < 0; y++) // can't be: a square not fired at yet, whichever
++        for (int x = 0; x < wsN && bx < 0; x++)
++            if (!s.shot[y][x]) {
++                bx = x;
++                by = y;
++            }
++}
++
++static void wsTick(lv_timer_t *timer)
++{
++    if (ws.twoPlayers || !ws.deviceAt || lv_tick_elaps(ws.deviceAt) < wsDeviceMs)
++        return;
++    ws.deviceAt = 0;
++    WsGame &g = wg;
++    if (g.phase != wsBattle || g.turn != 1)
++        return;
++    int x, y;
++    wsDeviceAim(g.sea[0], x, y);
++    if (x >= 0 && !wsShoot(1, x, y))
++        g.turn = 0;
++    wsShowStatus();
++}
++
++// Enter: places, fires, or goes on after a shot or the cover
++static void wsEnter(void)
++{
++    WsGame &g = wg;
++    switch (g.phase) {
++    case wsPlace:
++        wsPlaceShip();
++        break;
++    case wsBattle:
++        wsFire();
++        break;
++    case wsShot:
++        wsCoverFor(1 - g.turn, wsBattle);
++        wsShowStatus();
++        break;
++    case wsCover:
++        g.phase = g.afterCover;
++        wsShowStatus();
++        break;
++    default:
++        break;
++    }
++}
++
++// the cursor moves: while placing, and in the battle (also while the device aims: only firing waits)
++static bool wsAiming(void)
++{
++    WsGame &g = wg;
++    return g.phase == wsPlace || g.phase == wsBattle;
++}
++
++static void wsMove(int dx, int dy)
++{
++    WsGame &g = wg;
++    g.cx = std::max(0, std::min(wsN - 1, g.cx + dx));
++    g.cy = std::max(0, std::min(wsN - 1, g.cy + dy));
++    lv_obj_invalidate(ws.sea[0]);
++    lv_obj_invalidate(ws.sea[1]);
++}
++
++static void wsTurnShip(void)
++{
++    WsGame &g = wg;
++    if (g.phase != wsPlace)
++        return;
++    g.vertical = !g.vertical;
++    lv_obj_invalidate(ws.sea[0]);
++}
++
++static void closeWs(void)
++{
++    lv_timer_pause(ws.timer);
++    lv_obj_add_flag(ws.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(wsTile);
++}
++
++static void wsCell(lv_layer_t *layer, lv_draw_rect_dsc_t *rect, const lv_area_t &area, int x, int y, int32_t inset)
++{
++    int32_t c = ws.cell;
++    lv_area_t a = {area.x1 + x * c + inset, area.y1 + y * c + inset, area.x1 + (x + 1) * c - 1 - inset,
++                   area.y1 + (y + 1) * c - 1 - inset};
++    lv_draw_rect(layer, rect, &a);
++}
++
++/**
++ * @brief draws a sea (user data 0: the viewer's fleet on the left, 1: the other's sea on the right): the
++ *        water, the ships (on the right only the sunk ones, and at the end all), the hits and the misses,
++ *        the last shot on it, and the cursor with the ship being placed
++ */
++static void wsDrawSea(lv_event_t *e)
++{
++    int side = (int)(intptr_t)lv_event_get_user_data(e);
++    WsGame &g = wg;
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t area;
++    lv_obj_get_coords(ws.sea[side], &area);
++    int viewer = wsViewer(), owner = side == 0 ? viewer : 1 - viewer;
++    const WsSea &s = g.sea[owner];
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = lv_color_hex(0xff17324d);
++    rect.border_color = lv_color_hex(0xff2b5478);
++    rect.border_width = 1;
++    for (int y = 0; y < wsN; y++)
++        for (int x = 0; x < wsN; x++)
++            wsCell(layer, &rect, area, x, y, 0);
++    if (g.phase == wsCover || (g.phase == wsPlace && side == 1))
++        return;
++    bool sunk[wsShips];
++    for (int i = 0; i < wsShips; i++)
++        sunk[i] = wsSunk(s, i);
++    bool allShips = side == 0 || g.phase == wsOver;
++    int32_t c = ws.cell;
++    rect.border_width = 0;
++    for (int y = 0; y < wsN; y++)
++        for (int x = 0; x < wsN; x++) {
++            int ship = s.ship[y][x];
++            if (ship && (allShips || sunk[ship - 1])) {
++                rect.radius = 2;
++                rect.bg_color = lv_color_hex(sunk[ship - 1] ? 0xff7a3030 : 0xff8c98a6);
++                wsCell(layer, &rect, area, x, y, 1);
++            }
++            if (s.shot[y][x]) {
++                rect.radius = LV_RADIUS_CIRCLE;
++                rect.bg_color = lv_color_hex(s.shot[y][x] == 2 ? 0xffe8483a : 0xffd2dae2);
++                wsCell(layer, &rect, area, x, y, s.shot[y][x] == 2 ? c / 5 : c * 3 / 8);
++            }
++        }
++    rect.bg_opa = LV_OPA_TRANSP;
++    rect.radius = 2;
++    int shooter = 1 - owner;
++    if (g.lastX[shooter] >= 0 && g.phase != wsPlace) {
++        rect.border_color = lv_color_hex(0xffffd24a);
++        rect.border_width = 1;
++        wsCell(layer, &rect, area, g.lastX[shooter], g.lastY[shooter], 0);
++    }
++    if (!wsAiming() || side != (g.phase == wsPlace ? 0 : 1))
++        return;
++    if (g.phase == wsPlace && s.placed < wsShips) {
++        int len = wsLen[s.placed];
++        rect.border_color = lv_color_hex(wsFits(s, len, g.cx, g.cy, g.vertical) ? 0xff67ea94 : 0xffe8483a);
++        rect.border_width = 2;
++        for (int i = 0; i < len; i++) {
++            int x = g.cx + (g.vertical ? 0 : i), y = g.cy + (g.vertical ? i : 0);
++            if (x < wsN && y < wsN)
++                wsCell(layer, &rect, area, x, y, 1);
++        }
++        return;
++    }
++    rect.border_color = lv_color_hex(0xff67ea94);
++    rect.border_width = 2;
++    wsCell(layer, &rect, area, g.cx, g.cy, 0);
++}
++
++/**
++ * @brief keys: the arrows (W A S D, H J K L, the trackball) aim, Enter or Space (the trackball press) places
++ *        or fires and goes on, R turns the ship, Backspace takes the last one back, F places the rest at
++ *        random, Esc closes; on the buttons the arrows go along them, Esc goes back to the seas
++ */
++static void wsKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    lv_obj_t *board = ws.sea[1];
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    // the letters act on the seas also when one of the buttons has the focus
++    if (obj != board && k && k < 0x80 && strchr("adwsrf ", (int)k)) {
++        obj = board;
++        lv_group_focus_obj(board);
++    }
++    if (obj == board) {
++        uint32_t arrow = gameArrow(key);
++        bool isArrow = arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN;
++        if (isArrow && wsAiming())
++            wsMove(arrow == LV_KEY_LEFT ? -1 : arrow == LV_KEY_RIGHT ? 1 : 0, arrow == LV_KEY_UP ? -1 : arrow == LV_KEY_DOWN ? 1 : 0);
++        else if (isArrow && wg.phase == wsOver)
++            lv_group_focus_obj(ws.newButton); // nothing to aim at: the trackball goes to the buttons
++        else if (isArrow) {
++            // after a shot or behind the cover: waiting for Enter
++        }
++        else if (k == ' ' || k == LV_KEY_ENTER || k == '\r' || k == '\n')
++            wsEnter();
++        else if (k == 'r')
++            wsTurnShip();
++        else if (k == 'f')
++            wsAuto();
++        else if (key == LV_KEY_BACKSPACE)
++            wsTakeBack();
++        else if (key == LV_KEY_ESC)
++            closeWs();
++        else
++            return;
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        std::vector<lv_obj_t *> shown;
++        for (lv_obj_t *o : ws.chain)
++            if (!lv_obj_has_flag(o, LV_OBJ_FLAG_HIDDEN))
++                shown.push_back(o);
++        auto it = std::find(shown.begin(), shown.end(), obj);
++        if (it != shown.end()) {
++            int32_t i = it - shown.begin() + (key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++            if (i >= 0 && i < (int32_t)shown.size())
++                lv_group_focus_obj(shown[i]);
++        }
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *wsButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, wsKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++// a touch on a sea: the square there gets the cursor and is placed on or fired at; behind the cover or
++// after a shot it goes on
++static void wsSeaPressed(lv_event_t *e)
++{
++    lv_indev_t *indev = lv_indev_active();
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++        return; // Enter comes as a key
++    int side = (int)(intptr_t)lv_event_get_user_data(e);
++    WsGame &g = wg;
++    lv_group_focus_obj(ws.sea[1]);
++    if (g.phase == wsShot || g.phase == wsCover) {
++        wsEnter();
++        return;
++    }
++    if (!wsAiming() || side != (g.phase == wsPlace ? 0 : 1))
++        return;
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    lv_area_t a;
++    lv_obj_get_coords(ws.sea[side], &a);
++    int x = (pt.x - a.x1) / ws.cell, y = (pt.y - a.y1) / ws.cell;
++    if (x < 0 || y < 0 || x >= wsN || y >= wsN)
++        return;
++    g.cx = x;
++    g.cy = y;
++    wsEnter();
++}
++
++/**
++ * @brief Warships over the whole home panel: the name and the buttons on top, the two seas side by side
++ *        (the viewer's fleet left, the other's sea right) with their names above them, the status below
++ */
++static void createWs(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = ws.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, seaGap = 14, bh = 26, titleH = 15, statusH = 44;
++    int32_t seaY = gap + bh + 4 + titleH;
++    ws.cell = std::max((int32_t)6, std::min((w - 2 * gap - seaGap) / (2 * wsN), (h - seaY - statusH - gap) / wsN));
++    int32_t size = wsN * ws.cell;
++    int32_t left = (w - 2 * size - seaGap) / 2;
++
++    // top: the name, then Auto (while placing), New and close on the right
++    ws.title = lv_label_create(panel);
++    lv_obj_set_style_text_font(ws.title, &ui_font_montserrat_14, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(ws.title, gap + 2, gap + 5);
++    ws.close = wsButton(panel, "X", w - gap - 32, gap, 32, bh, [](lv_event_t *e) { closeWs(); });
++    ws.newButton = wsButton(panel, _("New"), w - 2 * gap - 32 - 50, gap, 50, bh, [](lv_event_t *e) {
++        wsNewGame(wg, ws.twoPlayers);
++        wsShowStatus();
++        lv_group_focus_obj(ws.sea[1]);
++    });
++    ws.autoButton = wsButton(panel, _("Auto"), w - 3 * gap - 32 - 50 - 50, gap, 50, bh, [](lv_event_t *e) {
++        wsAuto();
++        lv_group_focus_obj(ws.sea[1]);
++    });
++
++    for (int side = 0; side < 2; side++) {
++        int32_t x = left + side * (size + seaGap);
++        ws.seaTitle[side] = lv_label_create(panel);
++        lv_obj_set_width(ws.seaTitle[side], size);
++        lv_label_set_long_mode(ws.seaTitle[side], LV_LABEL_LONG_DOT);
++        lv_obj_set_style_text_font(ws.seaTitle[side], &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_pos(ws.seaTitle[side], x, seaY - titleH);
++        lv_obj_t *sea = ws.sea[side] = lv_obj_create(panel);
++        lv_obj_remove_style_all(sea);
++        lv_obj_set_pos(sea, x, seaY);
++        lv_obj_set_size(sea, size, size);
++        lv_obj_remove_flag(sea, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_add_flag(sea, LV_OBJ_FLAG_CLICKABLE);
++        lv_obj_add_event_cb(sea, wsDrawSea, LV_EVENT_DRAW_MAIN_END, (void *)(intptr_t)side);
++        lv_obj_add_event_cb(sea, wsSeaPressed, LV_EVENT_PRESSED, (void *)(intptr_t)side);
++    }
++    // the right sea takes the keys
++    lv_obj_add_event_cb(ws.sea[1], wsKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(ws.sea[1], LV_OBJ_FLAG_LETTER_KEYS);
++    lv_group_add_obj(lv_group_get_default(), ws.sea[1]);
++
++    ws.status = lv_label_create(panel);
++    lv_obj_set_width(ws.status, w - 2 * gap - 4);
++    lv_label_set_long_mode(ws.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(ws.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(ws.status, gap + 2, seaY + size + 3);
++
++    ws.chain = {ws.sea[1], ws.autoButton, ws.newButton, ws.close};
++    ws.timer = lv_timer_create(wsTick, 100, NULL);
++    lv_timer_pause(ws.timer);
++}
++
++static void openWs(uint8_t twoPlayers)
++{
++    if (!ws.panel)
++        createWs();
++    ws.twoPlayers = twoPlayers;
++    WsGame &g = wg;
++    if (!g.started)
++        wsNewGame(g, twoPlayers);
++    else if (twoPlayers && g.phase == wsShot)
++        wsCoverFor(1 - g.turn, wsBattle);
++    else if (twoPlayers && (g.phase == wsPlace || g.phase == wsBattle))
++        wsCoverFor(g.turn, g.phase); // who has the T-Deck now may be the other: the fleets hidden first
++    else if (!twoPlayers && g.phase == wsBattle && g.turn == 1 && !ws.deviceAt)
++        ws.deviceAt = lv_tick_get(); // the device's shot
++    lv_obj_clear_flag(ws.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(ws.panel);
++    lv_timer_resume(ws.timer);
++    wsShowStatus();
++    lv_group_focus_obj(ws.sea[1]);
++}
++
++// the icon: a ship's hull with its bridge and funnel above the water, in a 36 x 36 design
++static bool wsIconShape(float x, float y)
++{
++    if (y >= 19 && y <= 26) {
++        float inset = (y - 19) * 0.7f;
++        return x >= 3 + inset && x <= 33 - inset;
++    }
++    if (y >= 13 && y < 19)
++        return x >= 11 && x <= 25;
++    if (y >= 7 && y < 13)
++        return x >= 15 && x <= 19.5f;
++    if (y >= 29 && y <= 31)
++        return fmodf(x + 1, 7) < 4.5f; // the waves
++    return false;
++}
++
++static void createWarshipsTile(void)
++{
++    static lv_image_dsc_t icon;
++    wsTile = createAppTile(shapeIcon(icon, wsIconShape), _("Warships"), [](lv_event_t *e) {
++        choosePlayers(_("Warships"), ws.twoPlayers, [](uint8_t twoPlayers) { openWs(twoPlayers); }, wsTile);
++    });
++}
++
++#undef wg
++#undef ws
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -29242,6 +30013,7 @@
+     createSolitaireButton();
+     createHalmaButton();
+     createBlocksTile();
++    createWarshipsTile();
+     beginAppFolder(&cryptoFolder, shapeIcon(cryptoIcon, cryptoIconShape), _("Crypto"));
+     createModExpButton();
+     createModInvButton();
