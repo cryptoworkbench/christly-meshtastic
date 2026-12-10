@@ -1,0 +1,331 @@
+--- a/include/comms/WuiServer.h
++++ b/include/comms/WuiServer.h
+@@ -12,7 +12,8 @@
+  * (poll), as the SD card shares its bus with the screen and the radio. A browser logs in with the code
+  * given to start (as the password of the browser's login, any user name, or once with ?k=<code>).
+  * Uploads are checked: GET /api/crc gives the CRC-32 of the copy on the card. The page also updates the
+- * firmware builds on the card (upload, check, keep the previous build, delete the older ones)
++ * firmware builds on the card (upload, check, rename the previous build to (OLD), delete the oldest) and
++ * shows the chosen boot logo (GET /logo.png, made by the screen's side, see setLogo)
+  * It also brings up the WiFi it runs on: a hotspot of its own (ESP32); WiFi that was already on (the
+  * firmware's, the simulator's computer) is used as it is and left alone
+  */
+@@ -30,6 +31,10 @@
+ // our address ("" while there is none), and how many are on the hotspot
+ std::string ip(void);
+ int stations(void);
++// how many devices (addresses) used the page in the last half minute; the page pings while it's open
++int browsers(void);
++// the boot logo for the page, as a PNG file ("" when there is none); called on the UI task
++void setLogo(std::string (*png)(void));
+ 
+ // with code "" everyone gets in, without logging in
+ bool start(IStorage *(*storage)(void), const std::string &code);
+--- a/source/comms/WuiServer.cpp
++++ b/source/comms/WuiServer.cpp
+@@ -46,13 +46,14 @@
+ const char *partSuffix = ".wuipart";   // an upload goes into <name>.wuipart until it's all there
+ 
+ // the page: the folders of the SD card, uploads (also dropped files) one after the other with progress, each
+-// checked with the CRC-32 of the copy on the card; the firmware update (upload, check, keep the previous
+-// build, delete the older ones); and a log of what it did
++// checked with the CRC-32 of the copy on the card; the firmware update (upload, check, rename the previous
++// build to (OLD), delete the oldest); the chosen boot logo in the header; and a log of what it did. While
++// it's open it pings, so the T-Deck can count the devices that use it
+ const char page[] = R"WUI(<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>WSHTF WUI</title><style>
+ body{font:15px system-ui,sans-serif;margin:0;background:#1b1e23;color:#e6e6e6}
+ header{background:#23272e;padding:10px 14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;position:sticky;top:0;z-index:1}
+-h1{font-size:17px;margin:0 10px 0 0;color:#67ea94}
++h1{font-size:17px;margin:0 10px 0 0;color:#67ea94}#logo{height:40px;width:auto;display:block;border-radius:6px}
+ #free{color:#999;font-size:13px;margin-left:auto}
+ button,label.b{background:#216ad8;color:#fff;border:0;border-radius:6px;padding:7px 12px;font:inherit;cursor:pointer}
+ button:disabled{opacity:.45;cursor:default}
+@@ -70,10 +71,10 @@
+ #log{background:#0e1013;font:12px/1.45 ui-monospace,Menlo,Consolas,monospace;height:10em;overflow-y:auto;margin:0 14px 6px;padding:6px 10px;border:1px solid #2c3139;border-radius:6px;white-space:pre-wrap;word-break:break-all}
+ #log .ok{color:#67ea94}#log .bad{color:#ff6b5e}#log .t{color:#666}
+ </style></head><body>
+-<header><h1>WSHTF &middot; SD card</h1><label class="b">Upload<input id="f" type="file" multiple hidden></label>
++<header><img id="logo" src="/logo.png" alt="" onerror="this.remove()"><h1>WSHTF &middot; SD card</h1><label class="b">Upload<input id="f" type="file" multiple hidden></label>
+ <button id="mk">New folder</button><button id="rf">Refresh</button><span id="free"></span></header>
+ <details id="fwBox"><summary>Firmware update</summary>
+-<p class="note">Update = <b>Upload</b> the .bin as <code>v&lt;N&gt; of WSHTF.bin</code> &rarr; <b>Check</b> it (CRC-32 of the copy on the card against the file) &rarr; <b>Keep</b> the previous build &rarr; <b>Delete</b> the older builds. Only files named <code>v&lt;N&gt; of WSHTF.bin</code> count as builds; others (<code>MESHTASTIC*.bin</code> too) are never touched. Every step is written in the log below; a bad copy stops it before anything else changes.</p>
++<p class="note">Update = <b>Upload</b> the .bin as <code>v&lt;N&gt; of WSHTF.bin</code> &rarr; <b>Check</b> it (CRC-32 of the copy on the card against the file) &rarr; <b>Rename</b> the previous build to <code>(OLD) v&lt;its number&gt; of WSHTF.bin</code> &rarr; <b>Delete</b> the oldest builds, so the new build and one <code>(OLD)</code> build are left. Only files named <code>v&lt;N&gt; of WSHTF.bin</code> or <code>(OLD) v&lt;N&gt; of WSHTF.bin</code> count as builds; others (<code>MESHTASTIC*.bin</code> too) are never touched. Every step is written in the log below; a bad copy stops it before anything else changes.</p>
+ <div class="fw"><input id="fwFile" type="file" accept=".bin"><label>Version v<input id="fwV" type="number" min="1"></label><button id="fwBtn" disabled>Update</button></div>
+ <ol id="fwPlan"></ol></details>
+ <div class="lh">Log</div><div id="log"></div>
+@@ -133,16 +134,21 @@
+ addEventListener('dragleave',e=>{if(--dc<=0){dc=0;$('drop').style.display='none'}});
+ addEventListener('dragover',e=>e.preventDefault());
+ addEventListener('drop',e=>{e.preventDefault();dc=0;$('drop').style.display='none';add(e.dataTransfer.files)});
+-// the firmware builds at the top of the card: v<N> of WSHTF.bin (only these; files with other names are
+-// left alone)
+-const BUILD=/^v(\d+) of WSHTF\.bin$/,fwName=v=>'v'+v+' of WSHTF.bin';
+-function builds(){const r=[];for(const[n,d]of root){const m=!d&&BUILD.exec(n);if(m)r.push({name:n,v:+m[1]})}return r}
++// the firmware builds at the top of the card: v<N> of WSHTF.bin and (OLD) v<N> of WSHTF.bin (only these;
++// files with other names are left alone)
++const BUILD=/^(\(OLD\) )?v(\d+) of WSHTF\.bin$/,fwName=v=>'v'+v+' of WSHTF.bin',oldName=v=>'(OLD) '+fwName(v);
++function builds(){const r=[];for(const[n,d]of root){const m=!d&&BUILD.exec(n);if(m)r.push({name:n,v:+m[2],old:!!m[1]})}return r}
+ async function loadRoot(){root=(await(await req('GET','/api/list?path=/')).json()).entries}
+-function steps(n,f){const t=fwName(n),all=builds(),bs=all.filter(b=>b.v!==n).sort((a,b)=>b.v-a.v),s=[];
++// upload, check; the newest other build without (OLD) becomes (OLD) v<its number> (without one, the newest
++// (OLD) build stays as it is); every other build is deleted
++function steps(n,f){const t=fwName(n),all=builds(),bs=all.filter(b=>b.name!==t).sort((a,b)=>b.v-a.v||a.old-b.old),s=[];
+ s.push({k:'up',t:'Upload '+f.name+' ('+sz(f.size)+') as '+t+(all.some(b=>b.name==t)?' (the one there is replaced)':'')});
+ s.push({k:'ck',t:'Check '+t+': CRC-32 of the copy on the card against the file'});
+-const p=bs[0];if(p){s.push({k:'keep',t:'Keep the old build '+p.name});
+-for(const o of bs.slice(1))s.push({k:'rm',t:'Delete the older build '+o.name,name:o.name})}
++const p=bs.find(b=>!b.old),keep=p?oldName(p.v):(bs.find(b=>b.old)||{}).name;
++if(p)s.push({k:'mv',t:'Rename the previous build '+p.name+' to '+keep,from:p.name,to:keep});
++else if(keep)s.push({k:'keep',t:'Keep the previous build '+keep});
++for(const o of bs)if(o!==p&&o.name!==keep)s.push({k:'rm',t:'Delete the old build '+o.name,name:o.name});
++if(p&&bs.some(o=>o.name===keep))s.find(x=>x.k=='mv').over=1; // the (OLD) one of that number goes first
+ return s}
+ function plan(){const n=+$('fwV').value,f=$('fwFile').files[0],ol=$('fwPlan');
+ if(!$('fwV').dataset.t)$('fwV').value=builds().reduce((m,b)=>Math.max(m,b.v),0)+1;
+@@ -153,13 +159,16 @@
+ $('fwBtn').onclick=async()=>{const n=+$('fwV').value,f=$('fwFile').files[0];if(busy||!f||!(n>0))return;
+ busy=true;$('fwBtn').disabled=true;const t='/'+fwName(n);
+ try{await loadRoot();const ss=steps(n,f);
+-log('Firmware update to '+fwName(n)+': '+ss.length+' steps: upload, check, keep the old build, delete the older ones');
+-await note('Firmware update to '+fwName(n)+': upload, check, keep old, delete oldest');
++log('Firmware update to '+fwName(n)+': '+ss.length+' steps: upload, check, rename previous to (OLD), delete oldest');
++await note('Firmware update to '+fwName(n)+': upload, check, rename previous to (OLD), delete oldest');
+ for(const[i,s]of ss.entries()){const st='Step '+(i+1)+'/'+ss.length+': ';
+ if(s.k=='up'){log(st+'upload '+f.name+' as '+t);await upload(f,t)}
+ else if(s.k=='ck'){log(st+'check '+t);if(!await check(f,t)){log('Delete '+t+': a bad copy must not be installed','bad');
+ await req('POST','/api/delete?path='+U(t)).then(()=>log('Deleted '+t)).catch(e=>log('Delete '+t+': '+e.message,'bad'));
+ throw new Error('Update stopped: the old builds are left as they were. Try again.')}}
++else if(s.k=='mv'){log(st+'rename /'+s.from+' to /'+s.to);
++if(s.over){await req('POST','/api/delete?path='+U('/'+s.to));log('Deleted /'+s.to+', it is replaced')}
++await req('POST','/api/rename?from='+U('/'+s.from)+'&to='+U('/'+s.to));log('Renamed /'+s.from+' to /'+s.to)}
+ else if(s.k=='rm'){log(st+'delete /'+s.name);await req('POST','/api/delete?path='+U('/'+s.name));log('Deleted /'+s.name)}
+ else log(st+s.t.charAt(0).toLowerCase()+s.t.slice(1))}
+ log('Update done: '+fwName(n)+' is on the card and checked. Close the WUI and install it with the Launcher.','ok');
+@@ -168,6 +177,8 @@
+ catch(e){log(e.message||String(e),'bad');note('Firmware update to '+fwName(n)+' stopped: '+(e.message||e))}
+ busy=false;load(cwd);if(cwd!='/')load('/');info();plan();next()};
+ log('Connected to the T-Deck');load('/');info();
++// so the T-Deck counts this device while the page is open
++setInterval(()=>fetch('/api/ping').catch(()=>{}),10000);
+ </script></body></html>
+ )WUI";
+ 
+@@ -198,6 +209,28 @@
+ std::deque<std::string> logLines;
+ bool logProgress = false; // the last line is a progress line, updated in place
+ uint32_t logVer = 0;
++std::string (*logoPng)(void) = nullptr;
++// the addresses that used the page lately, and when they last did
++constexpr int maxSeen = 16;
++constexpr uint32_t seenMs = 30000;
++struct Seen {
++    uint32_t addr = 0, at = 0;
++} seen[maxSeen];
++
++void sawAddress(uint32_t addr)
++{
++    Seen *slot = &seen[0];
++    for (Seen &s : seen) {
++        if (s.at && s.addr == addr) {
++            slot = &s;
++            break;
++        }
++        if (!s.at || (slot->at && lv_tick_elaps(s.at) > lv_tick_elaps(slot->at)))
++            slot = &s; // a free slot, or else the one seen longest ago
++    }
++    slot->addr = addr;
++    slot->at = lv_tick_get() | 1; // 0 is a free slot
++}
+ 
+ // a line for the log; a progress line (of an upload, a download, a check) stays the last line and is
+ // updated in place, until the next line, which is what came of it, takes its place
+@@ -541,6 +574,8 @@
+ 
+     if (url == "/favicon.ico")
+         return respond(c, 204, "");
++    if (url == "/api/ping")
++        return respond(c, 204, "");
+     if (!authorized(query, auth, cookie))
+         return respond(c, 401, "Log in with the password the T-Deck shows (any user name).", "text/plain; charset=utf-8",
+                        "WWW-Authenticate: Basic realm=\"WSHTF WUI\", charset=\"UTF-8\"\r\n");
+@@ -550,6 +585,11 @@
+         return respond(c, 200, std::string(page, sizeof(page) - 1), "text/html; charset=utf-8",
+                        "Set-Cookie: wui=" + code + "; Path=/; HttpOnly\r\n");
+ 
++    if (url == "/logo.png" && method == "GET") {
++        std::string png = logoPng ? logoPng() : "";
++        return png.empty() ? respond(c, 404, "No logo") : respond(c, 200, png, "image/png");
++    }
++
+     IStorage *sd = storageFn ? storageFn() : nullptr;
+     if (!sd)
+         return respond(c, 503, "No SD card");
+@@ -796,9 +836,13 @@
+     for (Conn &c : conns) {
+         if (c.fd >= 0)
+             continue;
+-        int fd = accept(listenFd, nullptr, nullptr);
++        struct sockaddr_in addr = {};
++        socklen_t len = sizeof(addr);
++        int fd = accept(listenFd, (struct sockaddr *)&addr, &len);
+         if (fd < 0)
+             break;
++        if (addr.sin_family == AF_INET)
++            sawAddress(addr.sin_addr.s_addr);
+         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+         c = Conn();
+         c.fd = fd;
+@@ -932,9 +976,24 @@
+ }
+ #endif
+ 
++int browsers(void)
++{
++    int n = 0;
++    for (const Seen &s : seen)
++        n += s.at && lv_tick_elaps(s.at) <= seenMs;
++    return n;
++}
++
++void setLogo(std::string (*png)(void))
++{
++    logoPng = png;
++}
++
+ bool start(IStorage *(*storage)(void), const std::string &password)
+ {
+     stop();
++    for (Seen &s : seen)
++        s = Seen();
+     storageFn = storage;
+     code = password;
+     logLines.clear();
+@@ -1059,6 +1118,11 @@
+ {
+     return 0;
+ }
++int browsers(void)
++{
++    return 0;
++}
++void setLogo(std::string (*)(void)) {}
+ bool start(IStorage *(*)(void), const std::string &)
+ {
+     return false;
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -1195,11 +1195,13 @@
+ }
+ 
+ /**
+- * @brief a built-in logo's boot screen image as a PNG file (RGBA, deflate without compression)
++ * @brief a logo image (RGB565A8, as all of them are) as a PNG file (RGBA, deflate without compression);
++ *        bg: on that background, without transparency
+  */
+-static std::vector<uint8_t> builtinLogoPng(LogoKind kind)
++static std::vector<uint8_t> logoPng(const lv_image_dsc_t *img, const lv_color_t *bg = nullptr)
+ {
+-    const lv_image_dsc_t *img = builtinLogo(kind, 0);
++    if (!img || !img->data || img->header.cf != LV_COLOR_FORMAT_RGB565A8 || !img->header.w || !img->header.h)
++        return {};
+     const uint32_t w = img->header.w, h = img->header.h, pitch = img->header.stride / 2;
+     const uint16_t *rgb = (const uint16_t *)img->data;
+     const uint8_t *alpha = img->data + img->header.stride * h;
+@@ -1209,9 +1211,15 @@
+         raw.push_back(0); // no filter
+         for (uint32_t x = 0; x < w; x++) {
+             uint16_t c = rgb[y * pitch + x];
+-            uint8_t r = c >> 11, g = (c >> 5) & 0x3f, b = c & 0x1f;
+-            raw.insert(raw.end(), {(uint8_t)(r << 3 | r >> 2), (uint8_t)(g << 2 | g >> 4), (uint8_t)(b << 3 | b >> 2),
+-                                   alpha[y * pitch + x]});
++            uint8_t r = c >> 11, g = (c >> 5) & 0x3f, b = c & 0x1f, a = alpha[y * pitch + x];
++            uint8_t px[4] = {(uint8_t)(r << 3 | r >> 2), (uint8_t)(g << 2 | g >> 4), (uint8_t)(b << 3 | b >> 2), a};
++            if (bg) {
++                const uint8_t back[3] = {bg->red, bg->green, bg->blue};
++                for (int i = 0; i < 3; i++)
++                    px[i] = (px[i] * a + back[i] * (255 - a) + 127) / 255;
++                px[3] = 255;
++            }
++            raw.insert(raw.end(), px, px + 4);
+         }
+     }
+ 
+@@ -1247,6 +1255,22 @@
+     return png;
+ }
+ 
++// a built-in logo's boot screen image as a PNG file
++static std::vector<uint8_t> builtinLogoPng(LogoKind kind)
++{
++    return logoPng(builtinLogo(kind, 0));
++}
++
++// the chosen boot logo as a PNG file, for the WUI's page: on the boot screen's background, as it's shown there
++static std::string bootLogoPng(void)
++{
++    lv_color_t bg = lv_color_hex(0x67ea94);
++    if (objects.boot_screen)
++        bg = lv_obj_get_style_bg_color(objects.boot_screen, LV_PART_MAIN);
++    std::vector<uint8_t> png = logoPng(logoImage(0), &bg);
++    return std::string(png.begin(), png.end());
++}
++
+ // a decoded logo: 4 bytes a pixel, R G B A
+ struct LogoPixels {
+     const uint8_t *data = nullptr;
+@@ -25676,7 +25700,7 @@
+ enum WuiStage { eWuiAsk, eWuiBluetoothOff, eWuiOn };
+ 
+ static struct {
+-    lv_obj_t *button, *panel, *secureBtn, *openBtn, *net, *codeTitle, *code, *help, *url, *act, *keys, *qr;
++    lv_obj_t *button, *panel, *secureBtn, *openBtn, *net, *codeTitle, *code, *help, *url, *devices, *act, *keys, *qr;
+     lv_obj_t *logBox, *log; // the file operations, scrolling up like a terminal
+     uint32_t logVer;
+     lv_timer_t *timer;
+@@ -25777,6 +25801,24 @@
+     wuiSetText(wuiApp.net, net);
+     wuiSetText(wuiApp.help, help);
+     wuiSetText(wuiApp.url, url);
++    // how many are connected: on our hotspot the devices on it, on shared WiFi those that use the page
++    std::string devices;
++    if (on && wui::running()) {
++        int n = wuiApp.shared ? wui::browsers() : wui::stations();
++        lv_snprintf(text, sizeof(text), _("Connected: %d"), n);
++        devices = text;
++    }
++    wuiSetText(wuiApp.devices, devices);
++    // the address in a smaller font when it doesn't fit next to the count (a long address and port)
++    lv_point_t urlSize, devSize;
++    lv_text_get_size(&urlSize, url.c_str(), &ui_font_montserrat_16, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++    lv_text_get_size(&devSize, devices.c_str(), lv_obj_get_style_text_font(wuiApp.devices, LV_PART_MAIN), 0, 0,
++                     LV_COORD_MAX, LV_TEXT_FLAG_NONE);
++    const lv_font_t *urlFont = devices.empty() || urlSize.x + devSize.x + 12 <= lv_obj_get_width(wuiApp.url)
++                                   ? &ui_font_montserrat_16
++                                   : &ui_font_montserrat_14;
++    if (lv_obj_get_style_text_font(wuiApp.url, LV_PART_MAIN) != urlFont)
++        lv_obj_set_style_text_font(wuiApp.url, urlFont, LV_PART_MAIN | LV_STATE_DEFAULT);
+     wuiSetText(wuiApp.keys, keys);
+     wuiSetText(wuiApp.codeTitle, !on               ? ""
+                                  : wuiApp.open     ? _("No passwords at all")
+@@ -25809,6 +25851,7 @@
+         wuiApp.error = _("The WiFi hotspot can't start");
+     else if (!wui::start(sdCard, password))
+         wuiApp.error = _("The web server can't start");
++    wui::setLogo(bootLogoPng);
+     wuiSetText(wuiApp.act, "");
+     wuiRefresh();
+ }
+@@ -25985,6 +26028,12 @@
+     wuiApp.url = ecLabel(panel, "", gap + 2, 166, w - 2 * gap - 4);
+     lv_obj_set_style_text_font(wuiApp.url, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_text_color(wuiApp.url, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
++    // the number of connected devices, right of the address
++    wuiApp.devices = lv_label_create(panel);
++    lv_label_set_text(wuiApp.devices, "");
++    lv_obj_set_align(wuiApp.devices, LV_ALIGN_TOP_RIGHT);
++    lv_obj_set_pos(wuiApp.devices, -(gap + 2), 169);
++    lv_obj_set_style_text_color(wuiApp.devices, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_DEFAULT);
+     wuiApp.act = ecLabel(panel, "", gap + 2, 192, w - 2 * gap - 4);
+     // the log: three lines in view, it scrolls (also with a finger) to the older ones
+     constexpr int32_t logY = 186;
