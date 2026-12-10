@@ -1,0 +1,27 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -323,6 +323,13 @@
+     TFTView_320x240::usbCopyEncoder(indev, data);
+     TFTView_320x240::wuiEncoder(indev, data);
+     TFTView_320x240::btFilesEncoder(indev, data);
++    // the key held down, kept on every read (also when the focus isn't on a board), so a key counts once when
++    // it goes down: the driver reports the press on every read while it's held (every 33 ms), and each of
++    // those as an Enter would pick a piece and let go of it again
++    static std::map<lv_indev_t *, uint32_t> down;
++    uint32_t pressed = data->state == LV_INDEV_STATE_PRESSED ? data->key : 0;
++    bool newPress = pressed && pressed != down[indev];
++    down[indev] = pressed;
+     lv_group_t *group = lv_indev_get_group(indev);
+     lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
+     if (focused && lv_obj_has_flag(focused, LV_OBJ_FLAG_ARROW_KEYS) && shownObj(focused)) {
+@@ -333,8 +340,8 @@
+             key = data->enc_diff < 0 ? LV_KEY_UP : LV_KEY_DOWN;
+             lv_obj_send_event(focused, LV_EVENT_KEY, &key);
+         }
+-        if (data->state == LV_INDEV_STATE_PRESSED && data->key) {
+-            key = data->key == LV_KEY_DOWN ? LV_KEY_LEFT : data->key == LV_KEY_UP ? LV_KEY_RIGHT : data->key;
++        if (newPress) {
++            key = pressed == LV_KEY_DOWN ? LV_KEY_LEFT : pressed == LV_KEY_UP ? LV_KEY_RIGHT : pressed;
+             lv_obj_send_event(focused, LV_EVENT_KEY, &key);
+         }
+         if (data->enc_diff || data->state == LV_INDEV_STATE_PRESSED)
