@@ -1,0 +1,1170 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -181,6 +181,9 @@
+ constexpr lv_obj_flag_t LV_OBJ_FLAG_LETTER_KEYS = LV_OBJ_FLAG_USER_1;
+ // objects that take typing themselves, like a text field (Notes): the T-Deck's keyboard light is on for them
+ constexpr lv_obj_flag_t LV_OBJ_FLAG_TYPING = LV_OBJ_FLAG_USER_2;
++// objects that take the trackball as the arrow keys and its press as Enter (a game's board with a cursor),
++// rather than moving the focus with it
++constexpr lv_obj_flag_t LV_OBJ_FLAG_ARROW_KEYS = LV_OBJ_FLAG_USER_3;
+ 
+ /**
+  * @brief keyboards: W and S (and Vim's K and J) move the focus to the previous and next item, as rolling
+@@ -207,6 +210,56 @@
+            lv_obj_get_index(cell) == (int32_t)lv_obj_get_child_count(grid) - 1;
+ }
+ 
++// the child of the home panel an object is in (the apps, a folder's panel, an app's panel), or none
++static lv_obj_t *homeLayer(lv_obj_t *obj)
++{
++    lv_obj_t *home = objects.home_panel;
++    while (obj && lv_obj_get_parent(obj) != home)
++        obj = lv_obj_get_parent(obj);
++    return obj;
++}
++
++static bool shownObj(lv_obj_t *obj)
++{
++    for (; obj; obj = lv_obj_get_parent(obj))
++        if (lv_obj_has_flag(obj, LV_OBJ_FLAG_HIDDEN))
++            return false;
++    return true;
++}
++
++/**
++ * @brief moves the focus to the next (dir 1) or previous (dir -1) object of the group within the panel that
++ *        has it, when that panel lies over the whole home panel (a folder, an app, a question): the tiles of
++ *        the apps under it aren't hidden, only covered, and LVGL's own next and previous would go on to them
++ *        (and Enter would open what's there). False when the focus isn't in such a panel
++ */
++static bool focusInPanel(lv_group_t *group, int dir)
++{
++    lv_obj_t *cur = group ? lv_group_get_focused(group) : nullptr;
++    lv_obj_t *layer = homeLayer(cur);
++    if (!layer)
++        return false;
++    lv_obj_t *home = objects.home_panel;
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    if (lv_obj_get_width(layer) < lv_obj_get_width(home) - 2 * border ||
++        lv_obj_get_height(layer) < lv_obj_get_height(home) - 2 * border)
++        return false; // the apps themselves
++    int n = lv_group_get_obj_count(group), at = -1;
++    for (int i = 0; i < n && at < 0; i++)
++        if (lv_group_get_obj_by_index(group, i) == cur)
++            at = i;
++    if (at < 0)
++        return false;
++    for (int step = 1; step < n; step++) {
++        lv_obj_t *obj = lv_group_get_obj_by_index(group, ((at + dir * step) % n + n) % n);
++        if (homeLayer(obj) == layer && shownObj(obj) && !lv_obj_has_state(obj, LV_STATE_DISABLED)) {
++            lv_group_focus_obj(obj);
++            break;
++        }
++    }
++    return true; // also when it's the only one: the focus stays
++}
++
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+     if (TFTView_320x240::mapKey(indev, key) || TFTView_320x240::lovedOnesKey(indev, key) ||
+@@ -228,6 +281,8 @@
+         return up ? LV_KEY_LEFT : LV_KEY_RIGHT;
+     if (!up && lastAppTile(obj))
+         return 0;
++    if (focusInPanel(group, up ? -1 : 1))
++        return 0;
+     return up ? LV_KEY_PREV : LV_KEY_NEXT;
+ }
+ 
+@@ -268,6 +323,28 @@
+     TFTView_320x240::usbCopyEncoder(indev, data);
+     TFTView_320x240::wuiEncoder(indev, data);
+     TFTView_320x240::btFilesEncoder(indev, data);
++    lv_group_t *group = lv_indev_get_group(indev);
++    lv_obj_t *focused = group ? lv_group_get_focused(group) : nullptr;
++    if (focused && lv_obj_has_flag(focused, LV_OBJ_FLAG_ARROW_KEYS) && shownObj(focused)) {
++        // a board: rolled up and down are the arrows up and down, left and right (the driver sends them as
++        // down and up) left and right, the press is Enter
++        uint32_t key;
++        for (int k = 0; k < std::abs(data->enc_diff); k++) {
++            key = data->enc_diff < 0 ? LV_KEY_UP : LV_KEY_DOWN;
++            lv_obj_send_event(focused, LV_EVENT_KEY, &key);
++        }
++        if (data->state == LV_INDEV_STATE_PRESSED && data->key) {
++            key = data->key == LV_KEY_DOWN ? LV_KEY_LEFT : data->key == LV_KEY_UP ? LV_KEY_RIGHT : data->key;
++            lv_obj_send_event(focused, LV_EVENT_KEY, &key);
++        }
++        if (data->enc_diff || data->state == LV_INDEV_STATE_PRESSED)
++            lv_display_trigger_activity(lv_display_get_default());
++        data->enc_diff = 0;
++        data->state = LV_INDEV_STATE_RELEASED;
++        data->key = 0;
++    } else if (data->enc_diff && group && !lv_group_get_editing(group) && focusInPanel(group, data->enc_diff > 0 ? 1 : -1)) {
++        data->enc_diff = 0; // moved within the panel on top
++    }
+ }
+ 
+ // puts keypadRead in front of every keyboard (also one plugged in later), encoderRead in front of every encoder
+@@ -30234,6 +30311,1054 @@
+ #undef wg
+ #undef ws
+ 
++// "Checkers": international draughts on the board of ten by ten, twenty pieces each on the dark squares of
++// the first four rows; white starts. A man steps one square diagonally forward, and captures forwards and
++// backwards by jumping an adjacent piece onto the empty square behind it; a king flies: it moves and captures
++// over any distance along a diagonal. Capturing is compulsory, and of the captures the one that takes the
++// most pieces must be played; the captured pieces leave the board at the end of the move, and none can be
++// jumped twice. A man becomes a king when its move ends on the far row. Who can't move loses. Draws: the
++// same position for the third time, 25 moves each with only kings and no capture, and a lone king against
++// three pieces (16 moves each) or fewer (5 moves each). 1P against the device (Easy, Normal or Hard), 2P on
++// this device; each game is saved, so it goes on when the app is opened again
++
++constexpr int drN = 10, drMaxCaps = 20, drMaxMoves = 128, drMaxPly = 32, drWin = 30000;
++static const char *const drFiles[2] = {"/prefs/uidraughts.dat", "/prefs/uidraughts2p.dat"};
++static const char *const drLevelNames[3] = {"Easy", "Normal", "Hard"};
++static const int8_t drDr[4] = {-1, -1, 1, 1}, drDc[4] = {-1, 1, -1, 1};
++
++struct DrPos {
++    int8_t sq[drN * drN]; // row * 10 + column, row 0 at the top (black's side): 1 / 2 a white man / king, -1 / -2 black
++    int8_t side;          // to move: 1 white, -1 black
++};
++
++struct DrMove {
++    uint8_t from, to, ncap, crown;
++    uint8_t cap[drMaxCaps];  // the squares of the captured pieces, in the order they are jumped
++    uint8_t path[drMaxCaps]; // the squares landed on; a step has only path[0] == to
++};
++
++static int drLen(const DrMove &m)
++{
++    return m.ncap ? m.ncap : 1;
++}
++
++struct DrGame {
++    DrPos pos;
++    uint8_t started, level;
++    int8_t winner;               // 0 playing, 1 white won, -1 black won, 2 a draw
++    uint8_t drawWhy;             // 1 repetition, 2 25 moves of kings, 3 a lone king
++    uint16_t plies;              // the moves played, of both sides
++    uint8_t kingPlies;           // the moves in a row of kings without a capture
++    uint8_t endPlies, endLimit;  // the moves under the rule of a lone king, and its limit
++    uint8_t nkeys;
++    uint32_t keys[64];           // the positions since the last capture or move of a man
++    DrMove last;                 // the last move, marked on the board
++    uint8_t hasLast;
++};
++
++struct DrSearch {
++    uint32_t start, budget, nodes;
++    volatile bool *cancel;
++    bool aborted;
++};
++
++// made when the game is first opened, in PSRAM (psramState): nothing of it at boot
++struct DraughtsState {
++    DrGame game[2]; // 1P, 2P
++    uint8_t twoPlayers, loaded;
++    DrMove legal[drMaxMoves];
++    int nlegal;
++    int selected;                // the square of the piece being moved, -1 none
++    uint8_t prefix[drMaxCaps];   // the squares landed on so far in a capture being entered
++    int nprefix;
++    int cursor;
++    volatile bool thinking, done, cancel;
++    volatile uint32_t thinkId;
++    uint32_t thinkStart;
++    DrPos thinkPos;
++    uint8_t thinkLevel;
++    DrMove reply;
++    DrSearch search;
++    DrMove (*buf)[drMaxMoves];   // the moves of each ply of the search, made on the first search, in PSRAM
++    lv_timer_t *timer;
++    lv_obj_t *panel, *board, *status, *close, *newButton;
++    std::vector<lv_obj_t *> chain;
++    int32_t cell;
++};
++static lv_obj_t *drTile; // the app tile
++static DraughtsState *drStatePtr;
++#define dr (psramState(drStatePtr))
++#define dg (dr.game[dr.twoPlayers])
++
++static bool drOn(int r, int c)
++{
++    return r >= 0 && r < drN && c >= 0 && c < drN;
++}
++
++static void drPush(DrMove *out, int &n, int cap, int &best, const DrMove &m)
++{
++    if (m.ncap > best) {
++        best = m.ncap;
++        n = 0;
++    }
++    if (m.ncap == best && n < cap)
++        out[n++] = m;
++}
++
++// the captures on from the square "at" (the moving piece's square is empty on p); taken: jumped already
++static void drCaptures(const DrPos &p, int at, bool king, int8_t me, uint8_t *taken, DrMove &cur, DrMove *out, int &n,
++                       int cap, int &best)
++{
++    bool further = false;
++    int r = at / drN, c = at % drN;
++    for (int d = 0; d < 4 && cur.ncap < drMaxCaps; d++) {
++        int rr = r + drDr[d], cc = c + drDc[d];
++        if (king)
++            while (drOn(rr, cc) && p.sq[rr * drN + cc] == 0) {
++                rr += drDr[d];
++                cc += drDc[d];
++            }
++        if (!drOn(rr, cc))
++            continue;
++        int over = rr * drN + cc;
++        if (taken[over] || p.sq[over] == 0 || (p.sq[over] > 0) == (me > 0))
++            continue;
++        int lr = rr + drDr[d], lc = cc + drDc[d];
++        while (drOn(lr, lc) && p.sq[lr * drN + lc] == 0) {
++            int land = lr * drN + lc;
++            taken[over] = 1;
++            cur.cap[cur.ncap] = over;
++            cur.path[cur.ncap] = land;
++            cur.ncap++;
++            further = true;
++            drCaptures(p, land, king, me, taken, cur, out, n, cap, best);
++            cur.ncap--;
++            taken[over] = 0;
++            if (!king)
++                break;
++            lr += drDr[d];
++            lc += drDc[d];
++        }
++    }
++    if (!further && cur.ncap) {
++        cur.to = at;
++        cur.crown = !king && at / drN == (me > 0 ? 0 : drN - 1);
++        drPush(out, n, cap, best, cur);
++    }
++}
++
++// the legal moves of the side to move: the captures that take the most pieces, or else the steps
++static int drGen(const DrPos &p, DrMove *out, int cap)
++{
++    int n = 0, best = 0;
++    uint8_t taken[drN * drN] = {};
++    DrPos q = p;
++    DrMove cur;
++    for (int s = 0; s < drN * drN; s++) {
++        int8_t v = p.sq[s];
++        if (!v || (v > 0) != (p.side > 0))
++            continue;
++        q.sq[s] = 0;
++        cur.from = s;
++        cur.ncap = 0;
++        drCaptures(q, s, abs(v) == 2, v, taken, cur, out, n, cap, best);
++        q.sq[s] = v;
++    }
++    if (best)
++        return n;
++    for (int s = 0; s < drN * drN; s++) {
++        int8_t v = p.sq[s];
++        if (!v || (v > 0) != (p.side > 0))
++            continue;
++        int r = s / drN, c = s % drN;
++        for (int d = 0; d < 4; d++) {
++            if (abs(v) == 1 && drDr[d] != (v > 0 ? -1 : 1))
++                continue; // a man only steps forward
++            int rr = r + drDr[d], cc = c + drDc[d];
++            while (drOn(rr, cc) && p.sq[rr * drN + cc] == 0 && n < cap) {
++                DrMove &m = out[n++];
++                m.from = s;
++                m.to = rr * drN + cc;
++                m.ncap = 0;
++                m.path[0] = m.to;
++                m.crown = abs(v) == 1 && rr == (v > 0 ? 0 : drN - 1);
++                if (abs(v) == 1)
++                    break;
++                rr += drDr[d];
++                cc += drDc[d];
++            }
++        }
++    }
++    return n;
++}
++
++static void drMake(DrPos &p, const DrMove &m)
++{
++    int8_t piece = p.sq[m.from];
++    p.sq[m.from] = 0;
++    for (int i = 0; i < m.ncap; i++)
++        p.sq[m.cap[i]] = 0;
++    if (m.crown)
++        piece = piece > 0 ? 2 : -2;
++    p.sq[m.to] = piece;
++    p.side = -p.side;
++}
++
++static void drStart(DrPos &p)
++{
++    memset(&p, 0, sizeof(p));
++    for (int r = 0; r < drN; r++)
++        for (int c = 0; c < drN; c++)
++            if ((r + c) % 2)
++                p.sq[r * drN + c] = r < 4 ? -1 : r >= drN - 4 ? 1 : 0;
++    p.side = 1;
++}
++
++// the position's worth for the side to move: the pieces, men further up, the middle and the back row
++static int drEval(const DrPos &p)
++{
++    int score = 0;
++    for (int s = 0; s < drN * drN; s++) {
++        int8_t v = p.sq[s];
++        if (!v)
++            continue;
++        int r = s / drN, c = s % drN, val;
++        if (abs(v) == 2) {
++            val = 320;
++        } else {
++            int up = v > 0 ? drN - 1 - r : r; // rows from its own back row
++            val = 100 + up * up / 2 + (c >= 2 && c <= 7 ? 4 : 0) + (up == 0 ? 6 : 0);
++        }
++        score += v > 0 ? val : -val;
++    }
++    return score * p.side;
++}
++
++static int drNegamax(const DrPos &p, int depth, int alpha, int beta, int ply)
++{
++    DrSearch &s = dr.search;
++    if ((++s.nodes & 255) == 0 && (millis() - s.start > s.budget || *s.cancel))
++        s.aborted = true;
++    if (s.aborted)
++        return 0;
++    DrMove *ms = dr.buf[ply];
++    int n = drGen(p, ms, drMaxMoves);
++    if (!n)
++        return -drWin + ply; // no move: lost
++    if (ply >= drMaxPly - 1 || (depth <= 0 && !ms[0].ncap))
++        return drEval(p);
++    // a forced move doesn't use up the depth; captures go on past it until it's quiet
++    int next = n == 1 ? depth : depth - 1;
++    for (int i = 1; i < n; i++) // crowning first
++        if (ms[i].crown && !ms[0].crown)
++            std::swap(ms[0], ms[i]);
++    int best = -drWin - 1;
++    for (int i = 0; i < n; i++) {
++        DrPos q = p;
++        drMake(q, ms[i]);
++        int score = -drNegamax(q, next, -beta, -alpha, ply + 1);
++        if (s.aborted)
++            return 0;
++        if (score > best)
++            best = score;
++        if (score > alpha)
++            alpha = score;
++        if (alpha >= beta)
++            break;
++    }
++    return best;
++}
++
++/**
++ * @brief the device's move: Easy looks two moves ahead and picks among the near-best ones at random, Normal
++ *        and Hard search deeper as long as their time allows; false when cancelled
++ */
++static bool drThink(const DrPos &p, int level, DrMove &best, volatile bool *cancel)
++{
++    DrMove *moves = dr.buf[0]; // the search's moves from ply 1 on
++    int n = drGen(p, moves, drMaxMoves);
++    if (!n)
++        return false;
++    best = moves[0];
++    if (n == 1)
++        return true;
++    DrSearch &s = dr.search;
++    s.start = millis();
++    s.budget = level == 0 ? 500 : level == 1 ? 1500 : 4000;
++    s.nodes = 0;
++    s.cancel = cancel;
++    s.aborted = false;
++    int maxDepth = level == 0 ? 2 : level == 1 ? 6 : drMaxPly - 2;
++    int scores[drMaxMoves];
++    for (int depth = 1; depth <= maxDepth; depth++) {
++        int alpha = -drWin - 1, bestAt = 0;
++        for (int i = 0; i < n; i++) {
++            DrPos q = p;
++            drMake(q, moves[i]);
++            // Easy needs every move's true score; the others only the best
++            int score = -drNegamax(q, depth - 1, -drWin - 1, level == 0 ? drWin + 1 : -alpha, 1);
++            if (s.aborted)
++                break;
++            scores[i] = score;
++            if (score > alpha) {
++                alpha = score;
++                bestAt = i;
++            }
++        }
++        if (s.aborted) {
++            if (*cancel)
++                return false;
++            break; // keep the best move of the last full depth
++        }
++        best = moves[bestAt];
++        if (level == 0) { // any move within 40 of the best
++            int good[drMaxMoves], ng = 0;
++            for (int i = 0; i < n; i++)
++                if (scores[i] >= alpha - 40)
++                    good[ng++] = i;
++            best = moves[good[rand() % ng]];
++        }
++        if (alpha >= drWin - 100 || alpha <= -drWin + 100)
++            break; // the end is in sight
++        std::swap(moves[0], moves[bestAt]); // the best move first at the next depth
++    }
++    return true;
++}
++
++static bool drDeviceToMove(void)
++{
++    return !dr.twoPlayers && dg.started && !dg.winner && dg.pos.side < 0;
++}
++
++// "<started> <level> <winner> <drawWhy> <side> <plies> <kingPlies> <endPlies> <endLimit>\n<the 50 dark squares: . w W b B>\n"
++static void saveDr(int which)
++{
++    DrGame &g = dr.game[which];
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(drFiles[which], "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", drFiles[which]);
++        return;
++    }
++    char head[64];
++    snprintf(head, sizeof(head), "%d %d %d %d %d %d %d %d %d\n", g.started, g.level, g.winner, g.drawWhy, g.pos.side,
++             g.plies, g.kingPlies, g.endPlies, g.endLimit);
++    std::string s = head;
++    for (int i = 0; i < drN * drN; i++)
++        if ((i / drN + i % drN) % 2)
++            s += ".wWbB"[g.pos.sq[i] == 1 ? 1 : g.pos.sq[i] == 2 ? 2 : g.pos.sq[i] == -1 ? 3 : g.pos.sq[i] == -2 ? 4 : 0];
++    s += '\n';
++    file.write((const uint8_t *)s.data(), s.size());
++    file.close();
++}
++
++static void loadDr(int which)
++{
++    DrGame &g = dr.game[which];
++    memset(&g, 0, sizeof(g));
++    g.level = 1;
++    File file = fileSystem.open(drFiles[which], "r");
++    if (!file)
++        return;
++    String head = file.readStringUntil('\n');
++    String line = file.readStringUntil('\n');
++    file.close();
++    int started, level, winner, why, side, plies, kingPlies, endPlies, endLimit;
++    if (sscanf(head.c_str(), "%d %d %d %d %d %d %d %d %d", &started, &level, &winner, &why, &side, &plies, &kingPlies,
++               &endPlies, &endLimit) != 9 ||
++        (int)line.length() != drN * drN / 2 || level < 0 || level > 2 || winner < -1 || winner > 2 || (side != 1 && side != -1))
++        return;
++    int k = 0;
++    for (int i = 0; i < drN * drN; i++) {
++        if (!((i / drN + i % drN) % 2))
++            continue;
++        const char *at = strchr(".wWbB", line[k++]);
++        if (!at || !*at)
++            return;
++        static const int8_t vals[5] = {0, 1, 2, -1, -2};
++        g.pos.sq[i] = vals[at - ".wWbB"];
++    }
++    g.pos.side = side;
++    g.started = started != 0;
++    g.level = level;
++    g.winner = winner;
++    g.drawWhy = why;
++    g.plies = plies;
++    g.kingPlies = kingPlies;
++    g.endPlies = endPlies;
++    g.endLimit = endLimit;
++}
++
++static uint32_t drKey(const DrPos &p)
++{
++    uint32_t h = 2166136261u;
++    for (int i = 0; i < drN * drN; i++)
++        h = (h ^ (uint8_t)p.sq[i]) * 16777619u;
++    return (h ^ (uint8_t)p.side) * 16777619u;
++}
++
++static void drCount(const DrPos &p, int &white, int &black, int &whiteKings, int &blackKings)
++{
++    white = black = whiteKings = blackKings = 0;
++    for (int i = 0; i < drN * drN; i++) {
++        int8_t v = p.sq[i];
++        white += v > 0;
++        black += v < 0;
++        whiteKings += v == 2;
++        blackKings += v == -2;
++    }
++}
++
++static const char *drSideName(int side)
++{
++    if (!dr.twoPlayers)
++        return side > 0 ? _("You") : _("Device");
++    return side > 0 ? _("White") : _("Black");
++}
++
++static void drShowStatus(void)
++{
++    if (!dr.panel)
++        return;
++    DrGame &g = dg;
++    char buf[200];
++    int pos = 0;
++    pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s\n", dr.twoPlayers ? _("Checkers 2P") : _("Checkers 1P"));
++    if (!dr.twoPlayers)
++        pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s\n", _(drLevelNames[g.level]));
++    pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "\n");
++    if (g.winner == 2) {
++        static const char *const why[4] = {"", "Draw:\nthe same\nposition\n3 times", "Draw:\n25 moves\nof kings",
++                                           "Draw:\nlone king"};
++        pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s", _(why[std::min<int>(g.drawWhy, 3)]));
++    } else if (g.winner) {
++        if (dr.twoPlayers)
++            pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s", g.winner > 0 ? _("White wins!") : _("Black wins!"));
++        else
++            pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s", g.winner > 0 ? _("You win!") : _("The device wins"));
++    } else if (dr.thinking || drDeviceToMove()) {
++        pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s", _("Thinking..."));
++    } else {
++        if (dr.twoPlayers)
++            pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s", g.pos.side > 0 ? _("White\nto move") : _("Black\nto move"));
++        else
++            pos += lv_snprintf(buf + pos, sizeof(buf) - pos, "%s", _("Your move"));
++        if (dr.nlegal && dr.legal[0].ncap)
++            pos += lv_snprintf(buf + pos, sizeof(buf) - pos, dr.legal[0].ncap == 1 ? _("\nCapture 1") : _("\nCapture %d"),
++                               dr.legal[0].ncap);
++    }
++    int w, b, wk, bk;
++    drCount(g.pos, w, b, wk, bk);
++    lv_snprintf(buf + pos, sizeof(buf) - pos, "\n\n%s %d\n%s %d", _("White"), w, _("Black"), b);
++    lv_label_set_text(dr.status, buf);
++    lv_obj_invalidate(dr.board);
++}
++
++// the legal moves of the position, for the human, and a fresh selection
++static void drRefreshLegal(void)
++{
++    dr.nlegal = dg.winner ? 0 : drGen(dg.pos, dr.legal, drMaxMoves);
++    dr.selected = -1;
++    dr.nprefix = 0;
++}
++
++static void drNewGame(int which, int level)
++{
++    DrGame &g = dr.game[which];
++    memset(&g, 0, sizeof(g));
++    drStart(g.pos);
++    g.started = 1;
++    g.level = level;
++    g.keys[g.nkeys++] = drKey(g.pos);
++    saveDr(which);
++}
++
++// plays a move of the side to move, and sees whether the game is over
++static void drPlay(const DrMove &m)
++{
++    DrGame &g = dg;
++    int mover = g.pos.side;
++    bool man = abs(g.pos.sq[m.from]) == 1;
++    drMake(g.pos, m);
++    g.last = m;
++    g.hasLast = 1;
++    g.plies++;
++    if (m.ncap || man) {
++        g.kingPlies = 0;
++        g.nkeys = 0;
++    } else if (g.kingPlies < 255) {
++        g.kingPlies++;
++    }
++    uint32_t key = drKey(g.pos);
++    int seen = 1;
++    for (int i = 0; i < g.nkeys; i++)
++        seen += g.keys[i] == key;
++    if (g.nkeys == sizeof(g.keys) / sizeof(g.keys[0]))
++        memmove(g.keys, g.keys + 1, sizeof(g.keys) - sizeof(g.keys[0]));
++    else
++        g.nkeys++;
++    g.keys[g.nkeys - 1] = key;
++    // a lone king against three pieces with a king: 16 moves each, against fewer: 5
++    int w, b, wk, bk;
++    drCount(g.pos, w, b, wk, bk);
++    int limit = 0;
++    if (w == 1 && wk == 1 && b <= 3 && bk >= 1)
++        limit = b == 3 ? 32 : 10;
++    else if (b == 1 && bk == 1 && w <= 3 && wk >= 1)
++        limit = w == 3 ? 32 : 10;
++    if (limit != g.endLimit) {
++        g.endLimit = limit;
++        g.endPlies = 0;
++    }
++    if (limit)
++        g.endPlies++;
++    DrMove reply[1];
++    if (!drGen(g.pos, reply, 1))
++        g.winner = mover;
++    else if (seen >= 3)
++        g.winner = 2, g.drawWhy = 1;
++    else if (g.kingPlies >= 50)
++        g.winner = 2, g.drawWhy = 2;
++    else if (limit && g.endPlies >= limit)
++        g.winner = 2, g.drawWhy = 3;
++    saveDr(dr.twoPlayers);
++    drRefreshLegal();
++    drShowStatus();
++}
++
++#if defined(ARCH_ESP32)
++static void drTask(void *arg)
++{
++    uint32_t id = dr.thinkId;
++    DrMove m;
++    if (drThink(dr.thinkPos, dr.thinkLevel, m, &dr.cancel) && id == dr.thinkId) {
++        dr.reply = m;
++        dr.done = true;
++    }
++    dr.thinking = false;
++    vTaskDelete(NULL);
++}
++#endif
++
++// the device's turn: think in a task (or thread) of its own, drTick() makes the move
++static void drStartThinking(void)
++{
++    if (dr.thinking || !drDeviceToMove())
++        return;
++    if (!dr.buf) {
++        size_t size = sizeof(DrMove) * drMaxMoves * drMaxPly;
++        void *mem = nullptr;
++#ifdef ESP_PLATFORM
++        mem = heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
++#endif
++        if (!mem)
++            mem = malloc(size);
++        if (!mem)
++            return;
++        dr.buf = (DrMove(*)[drMaxMoves])mem;
++    }
++    dr.thinking = true;
++    dr.done = false;
++    dr.cancel = false;
++    dr.thinkId++;
++    dr.thinkStart = millis();
++    dr.thinkPos = dg.pos;
++    dr.thinkLevel = dg.level;
++#if defined(ARCH_ESP32)
++    // on the other core than the screen, at the lowest priority, so the mesh isn't held up
++    if (xTaskCreatePinnedToCore(drTask, "draughts", 16 * 1024, NULL, 0, NULL, 1) != pdPASS)
++        dr.thinking = false;
++#else
++    uint32_t id = dr.thinkId;
++    std::thread([id]() {
++        DrMove m;
++        if (drThink(dr.thinkPos, dr.thinkLevel, m, &dr.cancel) && id == dr.thinkId) {
++            dr.reply = m;
++            dr.done = true;
++        }
++        dr.thinking = false;
++    }).detach();
++#endif
++    drShowStatus();
++}
++
++// stops the thinking, and waits for it (at most a moment: it checks often)
++static void drStopThinking(void)
++{
++    dr.cancel = true;
++    dr.thinkId++;
++    for (int i = 0; dr.thinking && i < 200; i++)
++        delay(5);
++    dr.done = false;
++}
++
++static void drTick(lv_timer_t *timer)
++{
++    if (dr.done) {
++        if (millis() - dr.thinkStart < 600)
++            return; // not at once: the move can be seen coming
++        dr.done = false;
++        DrMove m = dr.reply;
++        for (int i = 0; i < dr.nlegal; i++) {
++            const DrMove &l = dr.legal[i];
++            if (l.from == m.from && l.to == m.to && l.ncap == m.ncap && !memcmp(l.cap, m.cap, m.ncap)) {
++                drPlay(l);
++                break;
++            }
++        }
++    } else if (!dr.thinking) {
++        drStartThinking();
++    }
++}
++
++static void closeDr(void)
++{
++    drStopThinking();
++    lv_timer_pause(dr.timer);
++    lv_obj_add_flag(dr.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_group_focus_obj(drTile);
++}
++
++// the moves of the selected piece that go along the squares entered so far
++static bool drMatches(const DrMove &m)
++{
++    if (m.from != dr.selected || drLen(m) < dr.nprefix)
++        return false;
++    for (int i = 0; i < dr.nprefix; i++)
++        if (m.path[i] != dr.prefix[i])
++            return false;
++    return true;
++}
++
++static bool drCanMove(int square)
++{
++    for (int i = 0; i < dr.nlegal; i++)
++        if (dr.legal[i].from == square)
++            return true;
++    return false;
++}
++
++/**
++ * @brief Enter (a tap) on a square: picks a piece that can move, or moves the picked one. A capture of more
++ *        than one piece goes square by square where the way there isn't clear from where it ends
++ */
++static void drActivate(int square)
++{
++    DrGame &g = dg;
++    if (g.winner || dr.thinking || drDeviceToMove() || square < 0 || square >= drN * drN)
++        return;
++    if (dr.selected >= 0 && square == (dr.nprefix ? dr.prefix[dr.nprefix - 1] : dr.selected)) {
++        // Enter again where the piece stands: when it has only one way left, it goes all of it
++        int only = -1, count = 0;
++        for (int i = 0; i < dr.nlegal; i++)
++            if (drMatches(dr.legal[i])) {
++                only = i;
++                count++;
++            }
++        if (count == 1) {
++            drPlay(dr.legal[only]);
++            return;
++        }
++    }
++    if (dr.selected >= 0 && !(square == dr.selected && dr.nprefix == 0)) {
++        // the next square of the way
++        int found = -1;
++        for (int i = 0; i < dr.nlegal; i++)
++            if (drMatches(dr.legal[i]) && drLen(dr.legal[i]) > dr.nprefix && dr.legal[i].path[dr.nprefix] == square) {
++                found = found < 0 ? i : found;
++            }
++        if (found >= 0) {
++            dr.prefix[dr.nprefix++] = square;
++            if (drLen(dr.legal[found]) == dr.nprefix) // the ways all take as many pieces: this one is complete
++                drPlay(dr.legal[found]);
++            else
++                lv_obj_invalidate(dr.board);
++            return;
++        }
++        // where it ends: played when only one way goes there, else the way so far as far as they agree
++        int first = -1;
++        bool same = true;
++        int common = drMaxCaps;
++        for (int i = 0; i < dr.nlegal; i++) {
++            const DrMove &m = dr.legal[i];
++            if (!drMatches(m) || m.to != square)
++                continue;
++            if (first < 0) {
++                first = i;
++                continue;
++            }
++            const DrMove &f = dr.legal[first];
++            int k = 0;
++            while (k < drLen(m) && m.path[k] == f.path[k])
++                k++;
++            common = std::min(common, k);
++            same = same && k == drLen(m);
++        }
++        if (first >= 0) {
++            if (same) {
++                drPlay(dr.legal[first]);
++            } else {
++                for (int k = dr.nprefix; k < common; k++)
++                    dr.prefix[dr.nprefix++] = dr.legal[first].path[k];
++                lv_obj_invalidate(dr.board);
++            }
++            return;
++        }
++    }
++    if (g.pos.sq[square] && (g.pos.sq[square] > 0) == (g.pos.side > 0) && square != dr.selected && drCanMove(square))
++        dr.selected = square;
++    else
++        dr.selected = -1;
++    dr.nprefix = 0;
++    lv_obj_invalidate(dr.board);
++}
++
++static void drSquareArea(int square, lv_area_t &a)
++{
++    lv_area_t b;
++    lv_obj_get_coords(dr.board, &b);
++    int32_t c = dr.cell;
++    a.x1 = b.x1 + (square % drN) * c;
++    a.y1 = b.y1 + (square / drN) * c;
++    a.x2 = a.x1 + c - 1;
++    a.y2 = a.y1 + c - 1;
++}
++
++static void drDisc(lv_layer_t *layer, lv_draw_rect_dsc_t &rect, const lv_area_t &sq, int32_t r)
++{
++    int32_t cx = (sq.x1 + sq.x2) / 2, cy = (sq.y1 + sq.y2) / 2;
++    lv_area_t a = {cx - r, cy - r, cx + r, cy + r};
++    rect.radius = LV_RADIUS_CIRCLE;
++    lv_draw_rect(layer, &rect, &a);
++}
++
++/**
++ * @brief draws the board: the squares, the last move tinted, the pieces (a king with a golden ring), the
++ *        piece being moved outlined white, the pieces that must capture ringed, where the piece can go next
++ *        (green dots), the pieces its capture so far takes (red dots), and the cursor
++ */
++static void drDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    DrGame &g = dg;
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.border_width = 0;
++    lv_area_t a;
++    std::array<uint8_t, drN * drN> lastMark{};
++    if (g.hasLast) {
++        lastMark[g.last.from] = 1;
++        for (int i = 0; i < drLen(g.last); i++)
++            lastMark[g.last.path[i]] = 1;
++    }
++    for (int s = 0; s < drN * drN; s++) {
++        drSquareArea(s, a);
++        bool dark = (s / drN + s % drN) % 2;
++        rect.radius = 0;
++        rect.bg_color = lv_color_hex(!dark ? 0xffe6cfa4 : lastMark[s] ? 0xffa8743c : 0xff7a5232);
++        lv_draw_rect(layer, &rect, &a);
++    }
++    bool human = !g.winner && !dr.thinking && !drDeviceToMove();
++    int32_t r = std::max<int32_t>(3, dr.cell * 2 / 5);
++    bool mustCapture = human && dr.nlegal && dr.legal[0].ncap;
++    for (int s = 0; s < drN * drN; s++) {
++        int8_t v = g.pos.sq[s];
++        if (!v)
++            continue;
++        drSquareArea(s, a);
++        if (mustCapture && dr.selected < 0 && drCanMove(s)) {
++            rect.bg_opa = LV_OPA_TRANSP;
++            rect.border_width = 2;
++            rect.border_color = lv_color_hex(0xffff5050);
++            drDisc(layer, rect, a, r + 2);
++            rect.bg_opa = LV_OPA_COVER;
++        }
++        rect.bg_color = lv_color_hex(v > 0 ? 0xfff4efe2 : 0xff262626);
++        rect.border_width = s == dr.selected ? 2 : 1;
++        rect.border_color = lv_color_hex(s == dr.selected ? 0xff67ea94 : v > 0 ? 0xff707070 : 0xffa0a0a0);
++        drDisc(layer, rect, a, r);
++        if (abs(v) == 2) { // a king: a golden ring
++            rect.bg_opa = LV_OPA_TRANSP;
++            rect.border_width = std::max<int32_t>(1, r / 4);
++            rect.border_color = lv_color_hex(0xffe0b030);
++            drDisc(layer, rect, a, r / 2 + 1);
++            rect.bg_opa = LV_OPA_COVER;
++        }
++    }
++    rect.border_width = 0;
++    if (human && dr.selected >= 0) {
++        std::array<uint8_t, drN * drN> next{}, takenMark{};
++        for (int i = 0; i < dr.nlegal; i++) {
++            const DrMove &m = dr.legal[i];
++            if (!drMatches(m))
++                continue;
++            if (drLen(m) > dr.nprefix)
++                next[m.path[dr.nprefix]] = 1;
++            for (int k = 0; k < dr.nprefix && k < m.ncap; k++)
++                takenMark[m.cap[k]] = 1;
++        }
++        for (int k = 0; k < dr.nprefix; k++)
++            takenMark[dr.prefix[k]] = 2;
++        for (int s = 0; s < drN * drN; s++) {
++            if (!next[s] && !takenMark[s])
++                continue;
++            drSquareArea(s, a);
++            rect.bg_color = lv_color_hex(next[s] ? 0xff67ea94 : takenMark[s] == 1 ? 0xffff4040 : 0xffffffff);
++            drDisc(layer, rect, a, std::max<int32_t>(2, r / 3));
++        }
++    }
++    if (human && dr.cursor >= 0) {
++        drSquareArea(dr.cursor, a);
++        rect.radius = 0;
++        rect.bg_opa = LV_OPA_TRANSP;
++        rect.border_width = 2;
++        rect.border_color = lv_color_hex(0xff67ea94);
++        lv_draw_rect(layer, &rect, &a);
++        rect.bg_opa = LV_OPA_COVER;
++    }
++}
++
++static void moveDrFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(dr.chain.begin(), dr.chain.end(), obj);
++    if (it == dr.chain.end())
++        return;
++    int32_t i = (it - dr.chain.begin()) + step;
++    if (i >= 0 && i < (int32_t)dr.chain.size())
++        lv_group_focus_obj(dr.chain[i]);
++}
++
++/**
++ * @brief keys: the arrows (trackball, W A S D, H J K L) move the cursor, Q and E diagonally forward for the
++ *        side to move (to the left and right), Enter (the trackball press) or Space picks a piece and puts it
++ *        on a square (the green dots), or again on the piece plays its only move; Esc goes a step back or
++ *        closes; right off the board goes to the buttons, on the buttons the arrows go along them
++ */
++static void drKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t k = gameKey(key);
++    if (obj != dr.board && k && strchr("wasdqe", (int)k)) {
++        obj = dr.board;
++        lv_group_focus_obj(dr.board);
++    }
++    if (obj == dr.board) {
++        uint32_t arrow = gameArrow(key);
++        if (arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN) {
++            int r = dr.cursor / drN, c = dr.cursor % drN;
++            r += arrow == LV_KEY_DOWN ? 1 : arrow == LV_KEY_UP ? -1 : 0;
++            c += arrow == LV_KEY_RIGHT ? 1 : arrow == LV_KEY_LEFT ? -1 : 0;
++            if (drOn(r, c))
++                dr.cursor = r * drN + c;
++            else if (c == drN)
++                lv_group_focus_obj(dr.close); // right off the board: the buttons
++            lv_obj_invalidate(dr.board);
++        } else if (k == 'q' || k == 'e') {
++            // diagonally forward for the side to move: white goes up, black down; Q to the left, E to the right
++            int r = dr.cursor / drN + (dg.pos.side > 0 ? -1 : 1), c = dr.cursor % drN + (k == 'q' ? -1 : 1);
++            if (drOn(r, c)) {
++                dr.cursor = r * drN + c;
++                lv_obj_invalidate(dr.board);
++            }
++        } else if (key == LV_KEY_ENTER || k == ' ') {
++            drActivate(dr.cursor);
++        } else if (key == LV_KEY_ESC) {
++            if (dr.nprefix) {
++                dr.nprefix = 0;
++                lv_obj_invalidate(dr.board);
++            } else if (dr.selected >= 0) {
++                dr.selected = -1;
++                lv_obj_invalidate(dr.board);
++            } else {
++                closeDr();
++            }
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(dr.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveDrFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *drButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h, lv_event_cb_t cb)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(btn, drKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++static void drAskNew(uint8_t twoPlayers, lv_obj_t *back);
++
++// the panel: the board on the left; close, the status and New on the right
++static void createDr(void)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    int32_t w = lv_obj_get_width(home) - 2 * border;
++    int32_t h = lv_obj_get_height(home) - 2 * border;
++
++    lv_obj_t *panel = dr.panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++
++    constexpr int32_t gap = 4, side = 76, b = 28;
++    dr.cell = std::max<int32_t>(6, std::min((w - 3 * gap - side) / drN, (h - 2 * gap) / drN));
++    int32_t size = dr.cell * drN;
++    lv_obj_t *board = dr.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_size(board, size, size);
++    lv_obj_set_pos(board, gap + (w - 3 * gap - side - size) / 2, (h - size) / 2);
++    lv_obj_remove_flag(board, LV_OBJ_FLAG_SCROLLABLE);
++    lv_obj_add_flag(board, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_obj_add_event_cb(board, drDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(
++        board,
++        [](lv_event_t *e) {
++            lv_indev_t *indev = lv_indev_active();
++            if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++                return;
++            lv_point_t pt;
++            lv_indev_get_point(indev, &pt);
++            lv_area_t a;
++            lv_obj_get_coords(dr.board, &a);
++            int c = (pt.x - a.x1) / dr.cell, r = (pt.y - a.y1) / dr.cell;
++            if (!drOn(r, c))
++                return;
++            dr.cursor = r * drN + c;
++            drActivate(dr.cursor);
++        },
++        LV_EVENT_CLICKED, NULL);
++    lv_obj_add_event_cb(board, drKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    int32_t x = w - gap - side;
++    dr.close = drButton(panel, "X", x, gap, side, b, [](lv_event_t *e) { closeDr(); });
++    dr.status = lv_label_create(panel);
++    lv_obj_set_width(dr.status, side);
++    lv_label_set_long_mode(dr.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(dr.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(dr.status, x, gap + b + 6);
++    dr.newButton = drButton(panel, _("New"), x, h - gap - b, side, b, [](lv_event_t *e) { drAskNew(dr.twoPlayers, dr.board); });
++    dr.chain = {board, dr.close, dr.newButton};
++    dr.timer = lv_timer_create(drTick, 100, NULL);
++    lv_timer_pause(dr.timer);
++}
++
++// shows the board with the game of 1P or 2P
++static void openDr(uint8_t twoPlayers)
++{
++    if (!dr.panel)
++        createDr();
++    drStopThinking();
++    dr.twoPlayers = twoPlayers;
++    drRefreshLegal();
++    if (dr.cursor <= 0 || dr.cursor >= drN * drN)
++        dr.cursor = 6 * drN + 1; // the front of white's pieces
++    lv_obj_clear_flag(dr.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(dr.panel);
++    lv_timer_resume(dr.timer);
++    drShowStatus();
++    lv_group_focus_obj(dr.board);
++}
++
++/**
++ * @brief a new game or the one going on: 1P asks the level (with "Continue the game" first while one is
++ *        going on), 2P asks only while one is going on; then the board
++ */
++static void drAskNew(uint8_t twoPlayers, lv_obj_t *back)
++{
++    DrGame &g = dr.game[twoPlayers];
++    bool going = g.started && !g.winner;
++    std::vector<std::string> answers;
++    if (going)
++        answers.push_back(_("Continue the game"));
++    if (!twoPlayers) {
++        answers.push_back(_("Easy"));
++        answers.push_back(_("Normal"));
++        answers.push_back(_("Hard"));
++        showChoice(_("Checkers"), going ? _("Go on, or a new game at which level?") : _("Which level?"), answers,
++                   going ? 0 : g.level, [going](int answer) {
++                       if (answer < 0)
++                           return;
++                       if (!(going && answer == 0))
++                           drNewGame(0, answer - going);
++                       openDr(0);
++                   },
++                   back);
++        return;
++    }
++    if (!going) {
++        drNewGame(1, 1);
++        openDr(1);
++        return;
++    }
++    answers.push_back(_("New game"));
++    showChoice(_("Checkers"), _("A game is going on."), answers, 0, [](int answer) {
++        if (answer < 0)
++            return;
++        if (answer == 1)
++            drNewGame(1, 1);
++        openDr(1);
++    }, back);
++}
++
++// the icon: the board of ten by ten seen from above, the light squares filled, in a frame
++static bool drIconShape(float x, float y)
++{
++    constexpr float outer = 2, frame = 1.5f, gap = 1, inner = outer + frame + gap, size = 36 - 2 * inner;
++    if (x < outer || y < outer || x > 36 - outer || y > 36 - outer)
++        return false;
++    if (x < outer + frame || y < outer + frame || x > 36 - outer - frame || y > 36 - outer - frame)
++        return true; // the frame
++    if (x < inner || y < inner || x >= 36 - inner || y >= 36 - inner)
++        return false;
++    int c = (int)((x - inner) / size * drN), r = (int)((y - inner) / size * drN);
++    return (r + c) % 2 == 0;
++}
++
++static void createDraughtsTile(void)
++{
++    static lv_image_dsc_t icon;
++    drTile = createAppTile(shapeIcon(icon, drIconShape), _("Checkers"), [](lv_event_t *e) {
++        if (!dr.loaded) {
++            loadDr(0);
++            loadDr(1);
++            dr.loaded = 1;
++            dr.cursor = 6 * drN + 1;
++        }
++        choosePlayers(_("Checkers"), dr.twoPlayers, [](uint8_t twoPlayers) { drAskNew(twoPlayers, drTile); }, drTile);
++    });
++}
++
++#undef dg
++#undef dr
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -30268,6 +31393,7 @@
+     createUsbSdTile();
+     createUsbCopyButton();
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
++    createDraughtsTile();
+     createChessButton();
+     createTicTacToeButton();
+     createMinesweeperButton();
