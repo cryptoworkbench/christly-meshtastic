@@ -1,0 +1,31 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -30947,6 +30947,18 @@
+     DrGame &g = dg;
+     if (g.winner || dr.thinking || drDeviceToMove() || square < 0 || square >= drN * drN)
+         return;
++    if (dr.selected < 0 && dr.nlegal && dr.legal[0].ncap) {
++        // a capture is due and only one piece can make it: Enter anywhere goes to that piece and picks it
++        bool one = true;
++        for (int i = 1; i < dr.nlegal && one; i++)
++            one = dr.legal[i].from == dr.legal[0].from;
++        if (one && square != dr.legal[0].from) {
++            dr.cursor = dr.selected = dr.legal[0].from;
++            dr.nprefix = 0;
++            lv_obj_invalidate(dr.board);
++            return;
++        }
++    }
+     if (dr.selected >= 0 && square == (dr.nprefix ? dr.prefix[dr.nprefix - 1] : dr.selected)) {
+         // Enter again where the piece stands: when it has only one way left, it goes all of it
+         int only = -1, count = 0;
+@@ -31131,7 +31143,8 @@
+ /**
+  * @brief keys: the arrows (trackball, W A S D, H J K L) move the cursor, Q and E diagonally forward for the
+  *        side to move (to the left and right), Enter (the trackball press) or Space picks a piece and puts it
+- *        on a square (the green dots), or again on the piece plays its only move; Esc goes a step back or
++ *        on a square (the green dots), or again on the piece plays its only move; when a capture is due
++ *        and only one piece can make it, Enter anywhere goes to that piece; Esc goes a step back or
+  *        closes; right off the board goes to the buttons, on the buttons the arrows go along them
+  */
+ static void drKeyEvent(lv_event_t *e)
