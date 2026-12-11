@@ -1,0 +1,1099 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -31379,6 +31379,1088 @@
+ #undef dg
+ #undef dr
+ 
++// "Tangram": the seven pieces of the classic square (two large, one medium and two small triangles, the
++// square and the parallelogram) are laid on a black silhouette until they fill it. Each of the 30
++// silhouettes is a card in the app's gallery: a solved one shows the pieces in colour as they were laid,
++// a locked one only its silhouette. Free play has no silhouette: "Check shape" compares the shape laid with
++// all 30 and unlocks every one it matches. A shape matches when it covers 98% of the silhouette and of
++// itself (the pieces' outline moved onto the silhouette's). The figures are the classic ones of the LaTeX
++// package TangramTikz (C. Pierquet, LPPL), the Candle excepted; tools/tangram-figures.py makes the table.
++// Units: g, the small triangle's hypotenuse is 2 g; y goes down; a piece turns in steps of 45 degrees
++
++struct TanPose {
++    int8_t rot, flip; // rot * 45 degrees clockwise, after a mirror in x when flip
++    float x, y;       // the translation of the piece's base shape
++};
++
++struct TanFigure {
++    const char *name;
++    float w, h;     // the size of the figure
++    TanPose p[7];   // the pieces in the order of tanKind, the figure's top left at 0, 0
++};
++
++enum TanKind : uint8_t { eTanL, eTanM, eTanS, eTanQ, eTanP };
++static const TanKind tanKind[7] = {eTanL, eTanL, eTanM, eTanS, eTanS, eTanQ, eTanP};
++static const float tanBase[5][4][2] = {
++    {{0, 0}, {4, 0}, {2, 2}, {0, 0}},         // large triangle
++    {{0, 0}, {2, 0}, {0, 2}, {0, 0}},         // medium triangle
++    {{0, 0}, {2, 0}, {1, 1}, {0, 0}},         // small triangle
++    {{1, 0}, {2, 1}, {1, 2}, {0, 1}},         // square
++    {{0, 0}, {2, 0}, {3, 1}, {1, 1}},         // parallelogram
++};
++static const uint8_t tanCorners[5] = {3, 3, 3, 4, 4};
++// the same size and shape, the same colour
++static const uint32_t tanColors[5] = {0xe8423f, 0xf5c400, 0x2fb24c, 0x1f7ae0, 0x9b4fd1};
++static const char *const tanColorNames[5] = {"red", "yellow", "green", "blue", "purple"};
++// the pieces as the classic square, 4 by 4: where they lie at the start
++static const TanPose tanSquare[7] = {{0, 0, 0.0f, 0.0f}, {6, 0, 0.0f, 4.0f}, {2, 1, 4.0f, 4.0f}, {2, 0, 4.0f, 0.0f},
++                                     {4, 0, 3.0f, 3.0f}, {0, 0, 2.0f, 1.0f}, {0, 1, 3.0f, 3.0f}};
++
++constexpr int tanCount = 30;
++static const TanFigure tanFigures[tanCount] = {
++    {"Square", 5.6569f, 5.6569f, {{7, 0, 0.0000f, 2.8284f}, {1, 0, 2.8284f, 0.0000f}, {3, 1, 2.8284f, 5.6569f}, {3, 0, 5.6569f, 2.8284f}, {5, 0, 2.8284f, 4.2426f}, {1, 0, 3.5355f, 2.1213f}, {1, 1, 2.8284f, 4.2426f}}},
++    {"Mountain", 8.0000f, 4.0000f, {{4, 0, 4.0000f, 4.0000f}, {4, 0, 8.0000f, 4.0000f}, {4, 1, 4.0000f, 2.0000f}, {0, 0, 3.0000f, 3.0000f}, {2, 0, 4.0000f, 0.0000f}, {0, 0, 2.0000f, 1.0000f}, {0, 1, 6.0000f, 2.0000f}}},
++    {"House", 5.4142f, 4.8284f, {{4, 0, 4.7071f, 4.8284f}, {4, 0, 5.4142f, 2.8284f}, {0, 0, 0.7071f, 2.8284f}, {0, 0, 2.7071f, 2.8284f}, {2, 0, 4.7071f, 2.8284f}, {1, 0, 2.1213f, -0.7071f}, {3, 0, 2.8284f, 1.4142f}}},
++    {"Heart", 6.0000f, 5.0000f, {{0, 0, 0.0000f, 2.0000f}, {4, 0, 6.0000f, 2.0000f}, {0, 0, 4.0000f, 2.0000f}, {4, 0, 3.0000f, 1.0000f}, {2, 0, 4.0000f, 2.0000f}, {0, 0, 2.0000f, 3.0000f}, {0, 1, 3.0000f, 1.0000f}}},
++    {"Fir tree", 5.6569f, 5.6569f, {{7, 0, 0.0000f, 4.2426f}, {1, 0, 2.8284f, 1.4142f}, {1, 0, 2.8284f, 0.0000f}, {7, 0, 0.0000f, 2.8284f}, {3, 0, 2.8284f, 1.4142f}, {1, 0, 2.8284f, 3.5355f}, {1, 1, 5.6569f, 2.8284f}}},
++    {"Arrow", 6.5000f, 6.5000f, {{4, 0, 4.0000f, 6.5000f}, {6, 0, 0.0000f, 6.5000f}, {2, 1, 4.5000f, 3.0000f}, {0, 0, 1.5000f, 4.0000f}, {6, 0, 4.5000f, 3.0000f}, {0, 0, 4.5000f, 0.0000f}, {0, 1, 4.5000f, 3.0000f}}},
++    {"Candle", 4.0000f, 8.0000f, {{4, 0, 4.0000f, 7.0000f}, {2, 0, 3.0000f, 2.0000f}, {0, 0, 1.0000f, 2.0000f}, {6, 0, 1.0000f, 6.0000f}, {0, 0, 2.0000f, 7.0000f}, {0, 0, 1.0000f, 0.0000f}, {0, 0, 0.0000f, 7.0000f}}},
++    {"Fish", 5.4142f, 7.6569f, {{1, 0, 1.5858f, 0.0000f}, {3, 0, 4.4142f, 4.8284f}, {1, 1, 1.4142f, 3.8284f}, {4, 0, 3.4142f, 3.8284f}, {0, 0, 2.4142f, 2.8284f}, {0, 0, 3.4142f, 2.8284f}, {0, 0, 1.4142f, 3.8284f}}},
++    {"Sailboat", 5.8284f, 6.8284f, {{6, 0, 2.8284f, 5.4142f}, {7, 0, 0.0000f, 4.9192f}, {3, 1, 3.4142f, 6.8284f}, {4, 0, 4.8284f, 5.4142f}, {1, 0, 2.8284f, 0.0000f}, {0, 0, 3.8284f, 3.4142f}, {1, 1, 3.4142f, 6.8284f}}},
++    {"Rocket", 4.2426f, 7.0711f, {{7, 0, 0.7071f, 4.2426f}, {3, 0, 3.5355f, 1.4142f}, {1, 0, 2.1213f, 0.0000f}, {7, 0, 0.0000f, 5.6569f}, {3, 0, 1.4142f, 5.6569f}, {1, 0, 2.1213f, 3.5355f}, {1, 0, 2.8284f, 4.2426f}}},
++    {"Tower", 5.6569f, 7.6569f, {{7, 0, 0.0000f, 7.6569f}, {1, 0, 2.8284f, 4.8284f}, {3, 1, 3.2426f, 3.8284f}, {2, 0, 4.2426f, 2.8284f}, {4, 0, 4.5355f, 1.0000f}, {1, 0, 3.5355f, 0.2929f}, {1, 0, 2.8284f, 3.4142f}}},
++    {"Factory", 4.2929f, 6.4142f, {{4, 0, 4.0000f, 6.4142f}, {2, 0, 4.0000f, 2.4142f}, {0, 0, 2.0000f, 2.4142f}, {4, 0, 4.2929f, 1.0000f}, {3, 0, 1.4142f, 3.5858f}, {1, 0, 3.2929f, 0.2929f}, {3, 1, 0.0000f, 6.4142f}}},
++    {"Cat", 6.2426f, 7.8284f, {{7, 0, 0.5858f, 7.8284f}, {6, 0, 1.4142f, 7.0000f}, {5, 1, 0.0000f, 4.4142f}, {6, 0, 0.4142f, 2.0000f}, {2, 0, 2.4142f, 0.0000f}, {0, 0, 0.4142f, 1.0000f}, {3, 0, 6.2426f, 6.4142f}}},
++    {"Swan", 7.4142f, 4.8284f, {{4, 0, 5.4142f, 4.8284f}, {0, 0, 3.4142f, 2.8284f}, {1, 1, 2.8284f, 3.4142f}, {7, 0, 3.4142f, 2.8284f}, {7, 0, 0.0000f, 1.4142f}, {1, 0, 5.5355f, 0.7071f}, {2, 1, 2.4142f, 3.0000f}}},
++    {"Duck", 7.0000f, 5.2426f, {{4, 0, 6.0000f, 5.2426f}, {0, 0, 0.0000f, 3.2426f}, {1, 0, 5.5858f, 0.0000f}, {0, 0, 4.0000f, 3.2426f}, {5, 0, 7.0000f, 4.2426f}, {0, 0, 5.0000f, 3.2426f}, {1, 1, 7.0000f, 2.8284f}}},
++    {"Penguin", 6.2426f, 6.0000f, {{6, 0, 2.8284f, 4.0000f}, {2, 0, 4.8284f, 2.0000f}, {1, 0, 3.4142f, 4.5858f}, {1, 0, 4.8284f, 4.5858f}, {7, 0, 0.0000f, 1.4142f}, {1, 0, 2.1213f, -0.7071f}, {2, 0, 2.8284f, 2.0000f}}},
++    {"Plane", 8.6569f, 5.6569f, {{1, 0, 2.8284f, 0.0000f}, {3, 0, 5.6569f, 2.8284f}, {4, 1, 0.0000f, 2.4749f}, {4, 0, 6.6569f, 3.8284f}, {5, 0, 1.4142f, 3.8891f}, {1, 0, 2.1213f, 1.7678f}, {0, 0, 5.6569f, 2.8284f}}},
++    {"Snail", 7.6569f, 4.0000f, {{6, 0, 2.8284f, 4.0000f}, {2, 0, 2.8284f, 0.0000f}, {1, 0, 5.6569f, 2.5858f}, {1, 0, 1.4142f, 2.5858f}, {7, 0, 0.0000f, 4.0000f}, {0, 0, 5.6569f, 1.5858f}, {3, 0, 5.6569f, 2.5858f}}},
++    {"Turtle", 7.0711f, 3.8284f, {{7, 0, 1.4142f, 2.8284f}, {3, 0, 4.2426f, 0.0000f}, {5, 1, 0.0000f, 1.4142f}, {6, 0, 0.4142f, 3.8284f}, {2, 0, 5.2426f, 1.8284f}, {1, 0, 6.3640f, -0.7071f}, {3, 1, 4.2426f, 2.8284f}}},
++    {"Crab", 7.0711f, 5.6569f, {{1, 0, 1.4142f, 1.4142f}, {5, 0, 5.6569f, 5.6569f}, {5, 1, 0.0000f, 1.4142f}, {3, 0, 2.8284f, 4.2426f}, {1, 0, 5.6569f, 0.0000f}, {1, 0, 3.5355f, 0.7071f}, {3, 0, 7.0711f, 1.4142f}}},
++    {"Goose", 8.8284f, 6.8284f, {{2, 0, 7.8284f, 1.8284f}, {0, 0, 2.8284f, 2.8284f}, {1, 0, 1.4142f, 0.0000f}, {6, 0, 7.8284f, 6.8284f}, {7, 0, 5.1213f, 6.5355f}, {0, 0, 4.8284f, 3.8284f}, {1, 1, 4.2426f, 2.8284f}}},
++    {"Rooster", 6.2426f, 5.6569f, {{3, 0, 5.6569f, 2.8284f}, {5, 0, 2.8284f, 4.2426f}, {1, 0, 1.4142f, 0.0000f}, {2, 0, 5.0912f, 3.3941f}, {4, 0, 6.2426f, 1.4142f}, {1, 0, 4.9497f, 0.7071f}, {2, 1, 1.0000f, 4.4142f}}},
++    {"Flamingo", 6.0000f, 9.0406f, {{3, 0, 4.0000f, 4.0000f}, {4, 0, 4.0000f, 4.0000f}, {0, 0, 4.0000f, 0.0000f}, {2, 0, 1.8787f, 6.1213f}, {1, 0, 1.3837f, 7.6263f}, {0, 0, 3.0000f, 2.0000f}, {2, 0, 4.0000f, 0.0000f}}},
++    {"Kangaroo", 7.2426f, 8.0711f, {{7, 0, 3.0000f, 4.2426f}, {3, 0, 5.8284f, 4.2426f}, {1, 0, 3.4142f, 6.6569f}, {6, 0, 5.8284f, 4.9497f}, {1, 0, 5.8284f, 0.0000f}, {0, 0, 3.4142f, 5.6569f}, {0, 1, 3.0000f, 7.0711f}}},
++    {"Giraffe", 6.0000f, 9.0000f, {{2, 0, 2.0000f, 5.0000f}, {2, 0, 4.0000f, 5.0000f}, {4, 1, 4.0000f, 2.0000f}, {6, 0, 2.0000f, 7.0000f}, {2, 0, 4.0000f, 1.0000f}, {0, 0, 2.0000f, 4.0000f}, {2, 1, 4.0000f, 5.0000f}}},
++    {"Horse", 7.2426f, 7.7782f, {{2, 0, 3.4142f, 2.8284f}, {3, 0, 6.2426f, 2.8284f}, {1, 0, 4.8284f, 0.0000f}, {4, 0, 7.2426f, 3.8284f}, {1, 0, 3.4142f, 6.3640f}, {1, 0, 4.1213f, 0.7071f}, {3, 1, 0.0000f, 7.6569f}}},
++    {"Cow", 7.5784f, 6.1642f, {{6, 0, 2.4142f, 6.0000f}, {2, 0, 6.5784f, 2.1642f}, {3, 1, 4.5784f, 4.1642f}, {6, 0, 2.4142f, 2.0000f}, {2, 0, 1.0000f, 0.0000f}, {1, 0, 1.7071f, 0.3737f}, {2, 1, 7.5784f, 5.1642f}}},
++    {"Runner", 6.8083f, 8.1012f, {{4, 0, 6.1213f, 5.4142f}, {0, 0, 2.7071f, 2.0000f}, {0, 1, 6.1213f, 5.4142f}, {1, 0, 5.3941f, 6.6870f}, {3, 0, 1.4142f, 6.1213f}, {0, 0, 3.7071f, 0.0000f}, {3, 0, 3.5355f, 5.4142f}}},
++    {"Dancer", 6.3640f, 8.9497f, {{7, 0, 0.7071f, 6.9497f}, {3, 0, 5.6569f, 2.0000f}, {1, 1, 4.9497f, 6.2426f}, {3, 0, 1.4142f, 6.9497f}, {2, 0, 4.2426f, 6.9497f}, {0, 0, 1.8284f, 0.0000f}, {3, 0, 6.3640f, 2.7071f}}},
++    {"Man", 5.2426f, 9.0742f, {{7, 0, 0.0000f, 4.8284f}, {6, 0, 2.8284f, 6.0000f}, {5, 1, 2.8284f, 6.0000f}, {7, 0, 1.1684f, 9.0742f}, {6, 0, 4.2426f, 9.0742f}, {0, 0, 1.8284f, 0.0000f}, {2, 0, 2.8284f, 5.4142f}}},
++};
++
++static const char *tanFile = "/prefs/uitangram.dat";
++constexpr float tanSnap = 0.35f;   // a corner this near another one (in g) is put on it
++constexpr float tanStep = 0.25f;   // a key moves a piece this far
++constexpr float tanMatch = 0.98f;  // the share of a silhouette a shape must cover
++
++struct TanPiece {
++    TanPose pose; // where it is shown
++    float rx, ry; // where the keys have moved it, before the snap
++};
++
++// made when the app is first opened, in PSRAM (psramState): nothing of it at boot
++struct TangramState {
++    uint8_t loaded;
++    uint32_t unlocked;            // bit i: figure i is solved
++    TanPose mine[tanCount][7];    // the way each was solved, its top left at 0, 0
++    int figure;                   // the silhouette on the board, -1 free play
++    TanPiece pc[7];
++    uint8_t order[7];             // the drawing order, the last on top
++    int sel;                      // the selected piece
++    int hint;                     // the figure's piece shown as a hint, -1 none
++    uint32_t hintUntil;
++    bool solved;                  // the board's figure was solved since it was opened
++    bool pressed, moved, wasSel;  // a touch on a piece
++    lv_point_t pressAt;
++    float grabX, grabY;           // the touch's place on the piece
++    float silX, silY;             // the silhouette's top left on the board
++    float bw, bh;                 // the board's size in g
++    int32_t g;                    // pixels per g
++    lv_obj_t *gallery, *grid, *count, *freeButton, *galleryClose;
++    std::vector<lv_obj_t *> cards;
++    lv_obj_t *panel, *board, *status, *close, *rotate, *flip, *next, *action;
++    std::vector<lv_obj_t *> chain;
++    lv_timer_t *timer;
++};
++static lv_obj_t *tanTile; // the app tile
++static TangramState *tanStatePtr;
++#define tn (psramState(tanStatePtr))
++
++// the corners of a piece at a pose, n of them
++static int tanCornersOf(int piece, const TanPose &p, float (*out)[2])
++{
++    TanKind k = tanKind[piece];
++    float a = p.rot * (float)M_PI / 4, c = cosf(a), s = sinf(a);
++    for (int i = 0; i < tanCorners[k]; i++) {
++        float x = tanBase[k][i][0], y = tanBase[k][i][1];
++        if (p.flip)
++            x = -x;
++        out[i][0] = c * x - s * y + p.x;
++        out[i][1] = s * x + c * y + p.y;
++    }
++    return tanCorners[k];
++}
++
++static void tanCentre(int piece, const TanPose &p, float &cx, float &cy)
++{
++    float v[4][2];
++    int n = tanCornersOf(piece, p, v);
++    cx = cy = 0;
++    for (int i = 0; i < n; i++) {
++        cx += v[i][0];
++        cy += v[i][1];
++    }
++    cx /= n;
++    cy /= n;
++}
++
++// inside the convex polygon (either winding)
++static bool tanInside(const float (*v)[2], int n, float x, float y)
++{
++    int sign = 0;
++    for (int i = 0; i < n; i++) {
++        const float *a = v[i], *b = v[(i + 1) % n];
++        float cross = (b[0] - a[0]) * (y - a[1]) - (b[1] - a[1]) * (x - a[0]);
++        int s = cross > 0 ? 1 : cross < 0 ? -1 : 0;
++        if (s && sign && s != sign)
++            return false;
++        if (s)
++            sign = s;
++    }
++    return true;
++}
++
++static void tanBounds(const TanPose *poses, float &x0, float &y0, float &x1, float &y1)
++{
++    x0 = y0 = 1e9f;
++    x1 = y1 = -1e9f;
++    for (int i = 0; i < 7; i++) {
++        float v[4][2];
++        int n = tanCornersOf(i, poses[i], v);
++        for (int k = 0; k < n; k++) {
++            x0 = std::min(x0, v[k][0]);
++            y0 = std::min(y0, v[k][1]);
++            x1 = std::max(x1, v[k][0]);
++            y1 = std::max(y1, v[k][1]);
++        }
++    }
++}
++
++/**
++ * @brief whether the shape of the poses matches the figure: both moved to the same top left, sampled every
++ *        1/8 g, the samples in both cover tanMatch of those in either, and the pieces hardly overlap
++ */
++static bool tanMatches(const TanPose *poses, const TanFigure &f)
++{
++    float px0, py0, px1, py1;
++    tanBounds(poses, px0, py0, px1, py1);
++    if (std::fabs((px1 - px0) - f.w) > 0.5f || std::fabs((py1 - py0) - f.h) > 0.5f)
++        return false;
++    float shape[7][4][2], sil[7][4][2];
++    int ns[7], nf[7];
++    for (int i = 0; i < 7; i++) {
++        TanPose p = poses[i];
++        p.x -= px0;
++        p.y -= py0;
++        ns[i] = tanCornersOf(i, p, shape[i]);
++        nf[i] = tanCornersOf(i, f.p[i], sil[i]);
++    }
++    float w = std::max(f.w, px1 - px0), h = std::max(f.h, py1 - py0);
++    int both = 0, either = 0, overlap = 0;
++    constexpr float step = 0.125f;
++    for (float y = step / 2 + 0.0123f; y < h; y += step) {
++        for (float x = step / 2 + 0.0071f; x < w; x += step) {
++            bool inSil = false;
++            for (int i = 0; i < 7 && !inSil; i++)
++                inSil = tanInside(sil[i], nf[i], x, y);
++            int inShape = 0;
++            for (int i = 0; i < 7; i++)
++                inShape += tanInside(shape[i], ns[i], x, y);
++            both += inSil && inShape;
++            either += inSil || inShape;
++            overlap += inShape > 1;
++        }
++    }
++    return either && both >= tanMatch * either && overlap <= (1 - tanMatch) * either;
++}
++
++static void saveTan(void)
++{
++    fileSystem.mkdir("/prefs");
++    File file = fileSystem.open(tanFile, "w");
++    if (!file) {
++        ILOG_ERROR("cannot write %s", tanFile);
++        return;
++    }
++    // a line per solved figure: its number and the seven poses (rot flip x y)
++    std::string s;
++    char buf[64];
++    for (int f = 0; f < tanCount; f++) {
++        if (!(tn.unlocked & (1u << f)))
++            continue;
++        snprintf(buf, sizeof(buf), "%d", f);
++        s += buf;
++        for (int i = 0; i < 7; i++) {
++            const TanPose &p = tn.mine[f][i];
++            snprintf(buf, sizeof(buf), " %d %d %.4f %.4f", p.rot, p.flip, p.x, p.y);
++            s += buf;
++        }
++        s += '\n';
++    }
++    file.write((const uint8_t *)s.data(), s.size());
++    file.close();
++}
++
++static void loadTan(void)
++{
++    tn.unlocked = 0;
++    File file = fileSystem.open(tanFile, "r");
++    if (!file)
++        return;
++    while (file.available()) {
++        String line = file.readStringUntil('\n');
++        const char *at = line.c_str();
++        int f, used;
++        if (sscanf(at, "%d%n", &f, &used) != 1 || f < 0 || f >= tanCount)
++            continue;
++        at += used;
++        TanPose poses[7];
++        bool ok = true;
++        for (int i = 0; i < 7 && ok; i++) {
++            int rot, flip;
++            float x, y;
++            ok = sscanf(at, " %d %d %f %f%n", &rot, &flip, &x, &y, &used) == 4 && rot >= 0 && rot < 8;
++            poses[i] = {(int8_t)rot, (int8_t)(flip != 0), x, y};
++            at += used;
++        }
++        if (!ok)
++            continue;
++        memcpy(tn.mine[f], poses, sizeof(poses));
++        tn.unlocked |= 1u << f;
++    }
++    file.close();
++}
++
++static int tanSolvedCount(void)
++{
++    int n = 0;
++    for (int f = 0; f < tanCount; f++)
++        n += (tn.unlocked >> f) & 1;
++    return n;
++}
++
++// the board's poses, moved so that their top left is at 0, 0
++static void tanCurrentPoses(TanPose *out)
++{
++    for (int i = 0; i < 7; i++)
++        out[i] = tn.pc[i].pose;
++    float x0, y0, x1, y1;
++    tanBounds(out, x0, y0, x1, y1);
++    for (int i = 0; i < 7; i++) {
++        out[i].x -= x0;
++        out[i].y -= y0;
++    }
++}
++
++/**
++ * @brief puts the moved piece on the nearest corner of another piece (or of the silhouette) within tanSnap,
++ *        from where the keys or the finger left it
++ */
++static void tanSnapPiece(int piece)
++{
++    TanPiece &p = tn.pc[piece];
++    p.pose.x = p.rx;
++    p.pose.y = p.ry;
++    float mine[4][2];
++    int n = tanCornersOf(piece, p.pose, mine);
++    float best = tanSnap, dx = 0, dy = 0;
++    auto consider = [&](const float (*v)[2], int m) {
++        for (int a = 0; a < n; a++)
++            for (int b = 0; b < m; b++) {
++                float ex = v[b][0] - mine[a][0], ey = v[b][1] - mine[a][1], d = std::sqrt(ex * ex + ey * ey);
++                if (d < best) {
++                    best = d;
++                    dx = ex;
++                    dy = ey;
++                }
++            }
++    };
++    float v[4][2];
++    for (int i = 0; i < 7; i++) {
++        if (i == piece)
++            continue;
++        int m = tanCornersOf(i, tn.pc[i].pose, v);
++        consider(v, m);
++    }
++    if (tn.figure >= 0) {
++        const TanFigure &f = tanFigures[tn.figure];
++        for (int i = 0; i < 7; i++) {
++            TanPose s = f.p[i];
++            s.x += tn.silX;
++            s.y += tn.silY;
++            int m = tanCornersOf(i, s, v);
++            consider(v, m);
++        }
++    }
++    p.pose.x += dx;
++    p.pose.y += dy;
++}
++
++// keeps the piece's centre on the board
++static void tanKeepOnBoard(int piece)
++{
++    TanPiece &p = tn.pc[piece];
++    float cx, cy;
++    tanCentre(piece, p.pose, cx, cy);
++    float mx = std::min(std::max(cx, 0.3f), tn.bw - 0.3f) - cx, my = std::min(std::max(cy, 0.3f), tn.bh - 0.3f) - cy;
++    p.pose.x += mx;
++    p.pose.y += my;
++    p.rx += mx;
++    p.ry += my;
++}
++
++static void tanToTop(int piece)
++{
++    int at = 0;
++    while (at < 7 && tn.order[at] != piece)
++        at++;
++    for (; at < 6; at++)
++        tn.order[at] = tn.order[at + 1];
++    tn.order[6] = piece;
++}
++
++static void tanSelect(int piece)
++{
++    for (int i = 0; i < 7; i++) {
++        tn.pc[i].rx = tn.pc[i].pose.x;
++        tn.pc[i].ry = tn.pc[i].pose.y;
++    }
++    tn.sel = piece;
++    tanToTop(piece);
++}
++
++static void tanShowStatus(void)
++{
++    char buf[160];
++    if (tn.figure >= 0)
++        snprintf(buf, sizeof(buf), "%s\n%s%d / %d", _(tanFigures[tn.figure].name),
++                 (tn.unlocked & (1u << tn.figure)) ? _("Solved  ") : "", tanSolvedCount(), tanCount);
++    else
++        snprintf(buf, sizeof(buf), "%s\n%d / %d", _("Free play"), tanSolvedCount(), tanCount);
++    lv_label_set_text(tn.status, buf);
++}
++
++static void openTanGallery(void);
++static void openTanBoard(int figure);
++
++// the figure is solved: kept as it was laid, and told
++static void tanSolved(int figure)
++{
++    bool before = tn.unlocked & (1u << figure);
++    tanCurrentPoses(tn.mine[figure]);
++    tn.unlocked |= 1u << figure;
++    saveTan();
++    tanShowStatus();
++    char buf[160];
++    snprintf(buf, sizeof(buf), "%s\n\n%d / %d %s", _(tanFigures[figure].name), tanSolvedCount(), tanCount,
++             _("unlocked"));
++    int next = -1;
++    for (int i = 1; i <= tanCount && next < 0; i++)
++        if (!(tn.unlocked & (1u << ((figure + i) % tanCount))))
++            next = (figure + i) % tanCount;
++    std::vector<std::string> answers;
++    if (next >= 0)
++        answers.push_back(_("Next silhouette"));
++    answers.push_back(_("To the cards"));
++    answers.push_back(_("Stay here"));
++    showChoice(before ? _("Solved again") : _("Achievement unlocked!"), buf, answers, 0,
++               [next](int answer) {
++                   int a = answer < 0 ? 2 : next >= 0 ? answer : answer + 1;
++                   if (a == 0)
++                       openTanBoard(next);
++                   else if (a == 1)
++                       openTanGallery();
++                   else
++                       lv_group_focus_obj(tn.board);
++               },
++               tn.board);
++}
++
++// after every move on a silhouette: solved?
++static void tanAfterMove(void)
++{
++    lv_obj_invalidate(tn.board);
++    if (tn.figure < 0 || tn.solved)
++        return;
++    TanPose poses[7];
++    tanCurrentPoses(poses);
++    if (tanMatches(poses, tanFigures[tn.figure])) {
++        tn.solved = true;
++        tanSolved(tn.figure);
++    }
++}
++
++// free play: the shape against all silhouettes
++static void tanCheckShape(void)
++{
++    TanPose poses[7];
++    tanCurrentPoses(poses);
++    std::string fresh, again;
++    int last = -1;
++    for (int f = 0; f < tanCount; f++) {
++        if (!tanMatches(poses, tanFigures[f]))
++            continue;
++        std::string &list = (tn.unlocked & (1u << f)) ? again : fresh;
++        if (!list.empty())
++            list += ", ";
++        list += _(tanFigures[f].name);
++        memcpy(tn.mine[f], poses, sizeof(poses));
++        tn.unlocked |= 1u << f;
++        last = f;
++    }
++    std::string text;
++    if (last < 0) {
++        text = _("No silhouette matches this shape.");
++    } else {
++        saveTan();
++        tanShowStatus();
++        if (!fresh.empty())
++            text = std::string(_("Unlocked: ")) + fresh;
++        if (!again.empty())
++            text += (text.empty() ? "" : "\n") + std::string(_("Solved before: ")) + again;
++        char buf[48];
++        snprintf(buf, sizeof(buf), "\n\n%d / %d %s", tanSolvedCount(), tanCount, _("unlocked"));
++        text += buf;
++    }
++    showChoice(fresh.empty() ? _("Check shape") : _("Achievement unlocked!"), text.c_str(), {_("OK")}, 0,
++               [](int) { lv_group_focus_obj(tn.board); }, tn.board);
++}
++
++/**
++ * @brief a hint: the first piece of the figure that no piece of its kind lies on yet, shown for 3 seconds
++ */
++static void tanHint(void)
++{
++    if (tn.figure < 0)
++        return;
++    const TanFigure &f = tanFigures[tn.figure];
++    tn.hint = -1;
++    for (int i = 0; i < 7 && tn.hint < 0; i++) {
++        TanPose s = f.p[i];
++        s.x += tn.silX;
++        s.y += tn.silY;
++        float want[4][2], have[4][2];
++        int n = tanCornersOf(i, s, want);
++        bool covered = false;
++        for (int j = 0; j < 7 && !covered; j++) {
++            if (tanKind[j] != tanKind[i])
++                continue;
++            tanCornersOf(j, tn.pc[j].pose, have);
++            covered = true;
++            for (int a = 0; a < n && covered; a++) {
++                bool found = false;
++                for (int b = 0; b < n && !found; b++)
++                    found = std::fabs(want[a][0] - have[b][0]) < 0.25f && std::fabs(want[a][1] - have[b][1]) < 0.25f;
++                covered = found;
++            }
++        }
++        if (!covered)
++            tn.hint = i;
++    }
++    if (tn.hint >= 0) {
++        tn.hintUntil = millis() + 3000;
++        lv_timer_resume(tn.timer);
++        char buf[96];
++        snprintf(buf, sizeof(buf), "%s\n%s: %s", _(f.name), _("Hint"), _(tanColorNames[tanKind[tn.hint]]));
++        lv_label_set_text(tn.status, buf);
++    }
++    lv_obj_invalidate(tn.board);
++}
++
++static void tanTick(lv_timer_t *timer)
++{
++    if (tn.hint >= 0 && (int32_t)(millis() - tn.hintUntil) >= 0) {
++        tn.hint = -1;
++        lv_timer_pause(tn.timer);
++        tanShowStatus();
++        lv_obj_invalidate(tn.board);
++    }
++}
++
++static void tanRotate(int dir)
++{
++    TanPiece &p = tn.pc[tn.sel];
++    float cx, cy, nx, ny;
++    tanCentre(tn.sel, p.pose, cx, cy);
++    p.pose.rot = (p.pose.rot + (dir > 0 ? 1 : 7)) % 8;
++    tanCentre(tn.sel, p.pose, nx, ny);
++    p.rx = p.pose.x + cx - nx;
++    p.ry = p.pose.y + cy - ny;
++    tanSnapPiece(tn.sel);
++    tanAfterMove();
++}
++
++static void tanFlip(void)
++{
++    TanPiece &p = tn.pc[tn.sel];
++    float cx, cy, nx, ny;
++    tanCentre(tn.sel, p.pose, cx, cy);
++    // mirrored in x where it lies: the mirror first, the turn the other way
++    p.pose.flip = !p.pose.flip;
++    p.pose.rot = (8 - p.pose.rot) % 8;
++    tanCentre(tn.sel, p.pose, nx, ny);
++    p.rx = p.pose.x + cx - nx;
++    p.ry = p.pose.y + cy - ny;
++    tanSnapPiece(tn.sel);
++    tanAfterMove();
++}
++
++static void tanNext(int dir)
++{
++    tanSelect((tn.sel + (dir > 0 ? 1 : 6)) % 7);
++    lv_obj_invalidate(tn.board);
++}
++
++// a polygon in g, drawn at the board's origin ox, oy with g pixels per g
++static void tanFill(lv_layer_t *layer, const float (*v)[2], int n, int32_t ox, int32_t oy, float g, lv_color_t color,
++                    lv_opa_t opa)
++{
++    lv_draw_triangle_dsc_t tri;
++    lv_draw_triangle_dsc_init(&tri);
++    tri.color = color;
++    tri.opa = opa;
++    for (int i = 1; i + 1 < n; i++) {
++        tri.p[0].x = ox + v[0][0] * g;
++        tri.p[0].y = oy + v[0][1] * g;
++        tri.p[1].x = ox + v[i][0] * g;
++        tri.p[1].y = oy + v[i][1] * g;
++        tri.p[2].x = ox + v[i + 1][0] * g;
++        tri.p[2].y = oy + v[i + 1][1] * g;
++        lv_draw_triangle(layer, &tri);
++    }
++}
++
++static void tanOutline(lv_layer_t *layer, const float (*v)[2], int n, int32_t ox, int32_t oy, float g, lv_color_t color,
++                       int32_t width)
++{
++    lv_draw_line_dsc_t line;
++    lv_draw_line_dsc_init(&line);
++    line.color = color;
++    line.width = width;
++    line.round_start = 1;
++    line.round_end = 1;
++    for (int i = 0; i < n; i++) {
++        line.p1.x = ox + v[i][0] * g;
++        line.p1.y = oy + v[i][1] * g;
++        line.p2.x = ox + v[(i + 1) % n][0] * g;
++        line.p2.y = oy + v[(i + 1) % n][1] * g;
++        lv_draw_line(layer, &line);
++    }
++}
++
++/**
++ * @brief the board: the silhouette in black, the pieces in their colours with a dark edge, the selected one
++ *        edged in cyan, and the hint's piece shown where it goes
++ */
++static void tanDrawBoard(lv_event_t *e)
++{
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(tn.board, &a);
++    float g = tn.g;
++    float v[4][2];
++    if (tn.figure >= 0) {
++        const TanFigure &f = tanFigures[tn.figure];
++        for (int i = 0; i < 7; i++) {
++            TanPose s = f.p[i];
++            s.x += tn.silX;
++            s.y += tn.silY;
++            int n = tanCornersOf(i, s, v);
++            tanFill(layer, v, n, a.x1, a.y1, g, lv_color_hex(0x161616), LV_OPA_COVER);
++            tanOutline(layer, v, n, a.x1, a.y1, g, lv_color_hex(0x161616), 1); // closes the seams between them
++        }
++    }
++    for (int k = 0; k < 7; k++) {
++        int i = tn.order[k];
++        int n = tanCornersOf(i, tn.pc[i].pose, v);
++        tanFill(layer, v, n, a.x1, a.y1, g, lv_color_hex(tanColors[tanKind[i]]), LV_OPA_COVER);
++        tanOutline(layer, v, n, a.x1, a.y1, g, lv_color_hex(0x303030), 1);
++    }
++    if (tn.sel >= 0) {
++        int n = tanCornersOf(tn.sel, tn.pc[tn.sel].pose, v);
++        tanOutline(layer, v, n, a.x1, a.y1, g, lv_color_hex(0x00d8ff), 2);
++    }
++    if (tn.figure >= 0 && tn.hint >= 0) {
++        TanPose s = tanFigures[tn.figure].p[tn.hint];
++        s.x += tn.silX;
++        s.y += tn.silY;
++        int n = tanCornersOf(tn.hint, s, v);
++        tanFill(layer, v, n, a.x1, a.y1, g, lv_color_hex(tanColors[tanKind[tn.hint]]), LV_OPA_70);
++        tanOutline(layer, v, n, a.x1, a.y1, g, lv_color_hex(0xffffff), 2);
++    }
++}
++
++// the topmost piece under a point of the board (in g), or -1
++static int tanPieceAt(float x, float y)
++{
++    float v[4][2];
++    for (int k = 6; k >= 0; k--) {
++        int i = tn.order[k];
++        int n = tanCornersOf(i, tn.pc[i].pose, v);
++        if (tanInside(v, n, x, y))
++            return i;
++    }
++    return -1;
++}
++
++static bool tanPointer(float &x, float &y)
++{
++    lv_indev_t *indev = lv_indev_active();
++    if (!indev || lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER)
++        return false;
++    lv_point_t pt;
++    lv_indev_get_point(indev, &pt);
++    lv_area_t a;
++    lv_obj_get_coords(tn.board, &a);
++    x = (pt.x - a.x1) / (float)tn.g;
++    y = (pt.y - a.y1) / (float)tn.g;
++    return true;
++}
++
++/**
++ * @brief touch: a piece is picked up where it's pressed and dragged, put down on the nearest corner; a tap
++ *        on the selected piece turns it
++ */
++static void tanTouchEvent(lv_event_t *e)
++{
++    lv_event_code_t code = lv_event_get_code(e);
++    float x, y;
++    if (!tanPointer(x, y))
++        return;
++    if (code == LV_EVENT_PRESSED) {
++        int piece = tanPieceAt(x, y);
++        tn.pressed = piece >= 0;
++        tn.moved = false;
++        if (!tn.pressed)
++            return;
++        tn.wasSel = piece == tn.sel;
++        tanSelect(piece);
++        tn.grabX = x - tn.pc[piece].pose.x;
++        tn.grabY = y - tn.pc[piece].pose.y;
++        lv_indev_get_point(lv_indev_active(), &tn.pressAt);
++        lv_obj_invalidate(tn.board);
++    } else if (code == LV_EVENT_PRESSING && tn.pressed) {
++        lv_point_t pt;
++        lv_indev_get_point(lv_indev_active(), &pt);
++        if (!tn.moved && std::abs(pt.x - tn.pressAt.x) + std::abs(pt.y - tn.pressAt.y) < 5)
++            return;
++        tn.moved = true;
++        TanPiece &p = tn.pc[tn.sel];
++        p.pose.x = p.rx = x - tn.grabX;
++        p.pose.y = p.ry = y - tn.grabY;
++        tanKeepOnBoard(tn.sel);
++        lv_obj_invalidate(tn.board);
++    } else if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && tn.pressed) {
++        tn.pressed = false;
++        if (tn.moved) {
++            tanSnapPiece(tn.sel);
++            tanKeepOnBoard(tn.sel);
++            tanAfterMove();
++        } else if (tn.wasSel) {
++            tanRotate(1);
++        }
++    }
++}
++
++static void closeTanBoard(void)
++{
++    lv_timer_pause(tn.timer);
++    tn.hint = -1;
++    openTanGallery();
++}
++
++static void moveTanFocus(lv_obj_t *obj, int32_t step)
++{
++    auto it = std::find(tn.chain.begin(), tn.chain.end(), obj);
++    if (it == tn.chain.end())
++        return;
++    int32_t i = (it - tn.chain.begin()) + step;
++    if (i >= 0 && i < (int32_t)tn.chain.size())
++        lv_group_focus_obj(tn.chain[i]);
++}
++
++/**
++ * @brief keys: the arrows (trackball, W A S D, H J K L) move the selected piece, Enter (the trackball press),
++ *        R or E turn it clockwise, Q the other way, F mirrors it, Space or N selects the next piece (1-7 one
++ *        of them), I shows a hint, C checks the shape in free play, Esc goes back to the cards
++ */
++static void tanKeyEvent(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    uint32_t raw = key < 0x80 ? tolower(key) : key;
++    if (obj == tn.board) {
++        uint32_t arrow = gameArrow(key);
++        if (arrow == LV_KEY_LEFT || arrow == LV_KEY_RIGHT || arrow == LV_KEY_UP || arrow == LV_KEY_DOWN) {
++            TanPiece &p = tn.pc[tn.sel];
++            p.rx += arrow == LV_KEY_RIGHT ? tanStep : arrow == LV_KEY_LEFT ? -tanStep : 0;
++            p.ry += arrow == LV_KEY_DOWN ? tanStep : arrow == LV_KEY_UP ? -tanStep : 0;
++            tanSnapPiece(tn.sel);
++            tanKeepOnBoard(tn.sel);
++            tanAfterMove();
++        } else if (key == LV_KEY_ENTER || raw == 'r' || raw == 'e') {
++            tanRotate(1);
++        } else if (raw == 'q') {
++            tanRotate(-1);
++        } else if (raw == 'f') {
++            tanFlip();
++        } else if (raw == ' ' || raw == 'n') {
++            tanNext(1);
++        } else if (raw >= '1' && raw <= '7') {
++            tanSelect(raw - '1');
++            lv_obj_invalidate(tn.board);
++        } else if (raw == 'i' && tn.figure >= 0) {
++            tanHint();
++        } else if (raw == 'c' && tn.figure < 0) {
++            tanCheckShape();
++        } else if (key == LV_KEY_ESC) {
++            closeTanBoard();
++        } else {
++            return;
++        }
++    } else if (key == LV_KEY_ESC) {
++        lv_group_focus_obj(tn.board);
++    } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT || key == LV_KEY_UP || key == LV_KEY_DOWN) {
++        moveTanFocus(obj, key == LV_KEY_RIGHT || key == LV_KEY_DOWN ? 1 : -1);
++    } else {
++        return;
++    }
++    lv_event_stop_processing(e);
++}
++
++static lv_obj_t *tanButton(lv_obj_t *parent, const char *text, int32_t x, int32_t y, int32_t w, int32_t h,
++                           lv_event_cb_t cb, lv_event_cb_t keys)
++{
++    lv_obj_t *btn = lv_btn_create(parent);
++    lv_obj_set_pos(btn, x, y);
++    lv_obj_set_size(btn, w, h);
++    lv_obj_set_style_bg_color(btn, lv_color_hex(0xff216ad8), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(btn, lv_color_hex(0xffffffff), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(btn, 7, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(btn, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(btn, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(btn, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_pad(btn, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_t *label = lv_label_create(btn);
++    lv_label_set_text(label, text);
++    lv_obj_set_style_text_font(label, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_center(label);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    if (keys)
++        lv_obj_add_event_cb(btn, keys, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_obj_add_flag(btn, LV_OBJ_FLAG_LETTER_KEYS);
++    return btn;
++}
++
++// a panel over the whole home panel, hidden; its size in w and h (it isn't laid out yet)
++static lv_obj_t *tanPanel(int32_t &w, int32_t &h)
++{
++    lv_obj_t *home = objects.home_panel;
++    lv_obj_update_layout(home);
++    int32_t border = lv_obj_get_style_border_width(home, LV_PART_MAIN);
++    w = lv_obj_get_width(home) - 2 * border;
++    h = lv_obj_get_height(home) - 2 * border;
++    lv_obj_t *panel = lv_obj_create(home);
++    lv_obj_set_pos(panel, -lv_obj_get_style_pad_left(home, LV_PART_MAIN), -lv_obj_get_style_pad_top(home, LV_PART_MAIN));
++    lv_obj_set_size(panel, w, h);
++    lv_obj_clear_flag(panel, LV_OBJ_FLAG_SCROLLABLE);
++    add_style_panel_style(panel);
++    lv_obj_set_style_border_width(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(panel, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_flag(panel, LV_OBJ_FLAG_HIDDEN);
++    return panel;
++}
++
++// the board's panel: the board on the left; close, the status, Turn, Mirror, Next and Hint or Check on the right
++static void createTanBoard(void)
++{
++    int32_t w, h;
++    lv_obj_t *panel = tn.panel = tanPanel(w, h);
++    constexpr int32_t gap = 4, side = 72, b = 26;
++    int32_t bwPx = w - 3 * gap - side, bhPx = h - 2 * gap;
++    // the widest figure (about 9 g) beside the square of 4 g, the tallest (about 9 g) with a margin
++    tn.g = std::max<int32_t>(8, std::min<int32_t>(bwPx * 10 / 145, bhPx * 10 / 97));
++    tn.bw = bwPx / (float)tn.g;
++    tn.bh = bhPx / (float)tn.g;
++    lv_obj_t *board = tn.board = lv_obj_create(panel);
++    lv_obj_remove_style_all(board);
++    lv_obj_set_size(board, bwPx, bhPx);
++    lv_obj_set_pos(board, gap, gap);
++    lv_obj_set_style_bg_color(board, lv_color_hex(0xdedad2), LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_bg_opa(board, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_radius(board, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_outline_color(board, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_set_style_outline_width(board, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++    lv_obj_remove_flag(board, (lv_obj_flag_t)(LV_OBJ_FLAG_SCROLLABLE | LV_OBJ_FLAG_GESTURE_BUBBLE | LV_OBJ_FLAG_SCROLL_CHAIN));
++    lv_obj_add_flag(board, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS | LV_OBJ_FLAG_ARROW_KEYS));
++    lv_obj_add_event_cb(board, tanDrawBoard, LV_EVENT_DRAW_MAIN_END, NULL);
++    lv_obj_add_event_cb(board, tanTouchEvent, LV_EVENT_PRESSED, NULL);
++    lv_obj_add_event_cb(board, tanTouchEvent, LV_EVENT_PRESSING, NULL);
++    lv_obj_add_event_cb(board, tanTouchEvent, LV_EVENT_RELEASED, NULL);
++    lv_obj_add_event_cb(board, tanTouchEvent, LV_EVENT_PRESS_LOST, NULL);
++    lv_obj_add_event_cb(board, tanKeyEvent, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++    lv_group_add_obj(lv_group_get_default(), board);
++
++    int32_t x = w - gap - side, y = gap;
++    tn.close = tanButton(panel, "X", x, y, side, b, [](lv_event_t *e) { closeTanBoard(); }, tanKeyEvent);
++    y += b + 4;
++    tn.status = lv_label_create(panel);
++    lv_obj_set_width(tn.status, side);
++    lv_label_set_long_mode(tn.status, LV_LABEL_LONG_WRAP);
++    lv_obj_set_style_text_font(tn.status, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(tn.status, x, y);
++    y = h - gap - 4 * b - 3 * 4;
++    tn.rotate = tanButton(panel, _("Turn"), x, y, side, b, [](lv_event_t *e) { tanRotate(1); }, tanKeyEvent);
++    y += b + 4;
++    tn.flip = tanButton(panel, _("Mirror"), x, y, side, b, [](lv_event_t *e) { tanFlip(); }, tanKeyEvent);
++    y += b + 4;
++    tn.next = tanButton(panel, _("Next"), x, y, side, b, [](lv_event_t *e) { tanNext(1); }, tanKeyEvent);
++    y += b + 4;
++    tn.action = tanButton(panel, _("Hint"), x, y, side, b,
++                          [](lv_event_t *e) {
++                              if (tn.figure >= 0)
++                                  tanHint();
++                              else
++                                  tanCheckShape();
++                          },
++                          tanKeyEvent);
++    tn.chain = {board, tn.close, tn.rotate, tn.flip, tn.next, tn.action};
++    tn.timer = lv_timer_create(tanTick, 200, NULL);
++    lv_timer_pause(tn.timer);
++}
++
++/**
++ * @brief the board with a silhouette (figure 0..29) or free play (-1); the pieces start as the square, on
++ *        the left beside the silhouette or in the middle in free play
++ */
++static void openTanBoard(int figure)
++{
++    if (!tn.panel)
++        createTanBoard();
++    tn.figure = figure;
++    tn.solved = false;
++    tn.hint = -1;
++    float sx, sy;
++    if (figure >= 0) {
++        const TanFigure &f = tanFigures[figure];
++        tn.silX = tn.bw - f.w - std::max(0.3f, (tn.bw - 4.6f - f.w) / 2);
++        tn.silY = (tn.bh - f.h) / 2;
++        sx = 0.3f;
++        sy = (tn.bh - 4) / 2;
++    } else {
++        sx = (tn.bw - 4) / 2;
++        sy = (tn.bh - 4) / 2;
++    }
++    for (int i = 0; i < 7; i++) {
++        TanPose p = tanSquare[i];
++        p.x += sx;
++        p.y += sy;
++        tn.pc[i] = {p, p.x, p.y};
++        tn.order[i] = i;
++    }
++    tn.sel = 0;
++    tanSelect(0);
++    lv_label_set_text(lv_obj_get_child(tn.action, 0), figure >= 0 ? _("Hint") : _("Check"));
++    tanShowStatus();
++    lv_obj_add_flag(tn.gallery, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_clear_flag(tn.panel, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(tn.panel);
++    lv_obj_invalidate(tn.board);
++    lv_group_focus_obj(tn.board);
++}
++
++/**
++ * @brief a card: the figure fitted into it, a silhouette while locked, the pieces in colour as they were
++ *        laid when solved; its name below
++ */
++static void tanDrawCard(lv_event_t *e)
++{
++    lv_obj_t *card = lv_event_get_target_obj(e);
++    int f = (int)(intptr_t)lv_event_get_user_data(e);
++    lv_layer_t *layer = lv_event_get_layer(e);
++    lv_area_t a;
++    lv_obj_get_coords(card, &a);
++    bool open = tn.unlocked & (1u << f);
++    const TanPose *poses = open ? tn.mine[f] : tanFigures[f].p;
++    float x0, y0, x1, y1;
++    tanBounds(poses, x0, y0, x1, y1);
++    int32_t boxW = lv_area_get_width(&a) - 8, boxH = lv_area_get_height(&a) - 20;
++    float g = std::min(boxW / (x1 - x0), boxH / (y1 - y0));
++    int32_t ox = a.x1 + 4 + (boxW - (x1 - x0) * g) / 2 - x0 * g, oy = a.y1 + 4 + (boxH - (y1 - y0) * g) / 2 - y0 * g;
++    float v[4][2];
++    for (int i = 0; i < 7; i++) {
++        int n = tanCornersOf(i, poses[i], v);
++        if (open) {
++            tanFill(layer, v, n, ox, oy, g, lv_color_hex(tanColors[tanKind[i]]), LV_OPA_COVER);
++            tanOutline(layer, v, n, ox, oy, g, lv_color_hex(0x303030), 1);
++        } else {
++            tanFill(layer, v, n, ox, oy, g, lv_color_hex(0x161616), LV_OPA_COVER);
++            tanOutline(layer, v, n, ox, oy, g, lv_color_hex(0x161616), 1);
++        }
++    }
++    (void)card;
++}
++
++static void tanGalleryKey(lv_event_t *e)
++{
++    lv_obj_t *obj = lv_event_get_target_obj(e);
++    uint32_t key = lv_event_get_key(e);
++    if (key == LV_KEY_ESC) {
++        lv_obj_add_flag(tn.gallery, LV_OBJ_FLAG_HIDDEN);
++        lv_group_focus_obj(tanTile);
++        lv_event_stop_processing(e);
++        return;
++    }
++    // the cards in four columns: up and down a row, left and right along them
++    auto it = std::find(tn.cards.begin(), tn.cards.end(), obj);
++    if (it == tn.cards.end()) {
++        if (key == LV_KEY_DOWN && !tn.cards.empty()) {
++            lv_group_focus_obj(tn.cards[0]);
++            lv_event_stop_processing(e);
++        } else if (key == LV_KEY_LEFT || key == LV_KEY_RIGHT) {
++            lv_group_focus_obj(obj == tn.freeButton ? tn.galleryClose : tn.freeButton);
++            lv_event_stop_processing(e);
++        }
++        return;
++    }
++    int i = it - tn.cards.begin(), to = i;
++    uint32_t arrow = gameArrow(key);
++    if (arrow == LV_KEY_LEFT)
++        to = i - 1;
++    else if (arrow == LV_KEY_RIGHT)
++        to = i + 1;
++    else if (arrow == LV_KEY_UP)
++        to = i - 4;
++    else if (arrow == LV_KEY_DOWN)
++        to = std::min(i + 4, tanCount - 1);
++    else
++        return;
++    if (to < 0)
++        lv_group_focus_obj(tn.freeButton);
++    else if (to < tanCount)
++        lv_group_focus_obj(tn.cards[to]);
++    lv_obj_scroll_to_view(lv_group_get_focused(lv_group_get_default()), LV_ANIM_ON);
++    lv_event_stop_processing(e);
++}
++
++// the gallery: the count, Free play and close at the top, the 30 cards below
++static void createTanGallery(void)
++{
++    int32_t w, h;
++    lv_obj_t *panel = tn.gallery = tanPanel(w, h);
++    constexpr int32_t gap = 4, b = 26;
++    tn.count = lv_label_create(panel);
++    lv_obj_set_style_text_font(tn.count, &ui_font_montserrat_14, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_pos(tn.count, gap + 4, gap + 5);
++    tn.galleryClose = tanButton(panel, "X", w - gap - 36, gap, 36, b,
++                                [](lv_event_t *e) {
++                                    lv_obj_add_flag(tn.gallery, LV_OBJ_FLAG_HIDDEN);
++                                    lv_group_focus_obj(tanTile);
++                                },
++                                tanGalleryKey);
++    tn.freeButton = tanButton(panel, _("Free play"), w - 2 * gap - 36 - 84, gap, 84, b,
++                              [](lv_event_t *e) { openTanBoard(-1); }, tanGalleryKey);
++    lv_obj_t *grid = tn.grid = lv_obj_create(panel);
++    lv_obj_remove_style_all(grid);
++    lv_obj_set_pos(grid, gap, gap + b + 4);
++    lv_obj_set_size(grid, w - 2 * gap, h - 2 * gap - b - 4);
++    lv_obj_set_flex_flow(grid, LV_FLEX_FLOW_ROW_WRAP);
++    lv_obj_set_style_pad_row(grid, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_column(grid, 4, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_pad_all(grid, 2, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_scroll_dir(grid, LV_DIR_VER);
++    lv_obj_set_scrollbar_mode(grid, LV_SCROLLBAR_MODE_AUTO);
++    int32_t cw = (w - 2 * gap - 4 - 3 * 4 - 6) / 4;
++    for (int f = 0; f < tanCount; f++) {
++        lv_obj_t *card = lv_obj_create(grid);
++        lv_obj_remove_style_all(card);
++        lv_obj_set_size(card, cw, cw + 10);
++        lv_obj_set_style_bg_color(card, lv_color_hex(0xdedad2), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_bg_opa(card, LV_OPA_COVER, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_radius(card, 5, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_outline_color(card, lv_color_hex(0xff67ea94), LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_width(card, 2, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_set_style_outline_pad(card, 1, LV_PART_MAIN | LV_STATE_FOCUS_KEY);
++        lv_obj_remove_flag(card, LV_OBJ_FLAG_SCROLLABLE);
++        lv_obj_add_flag(card, (lv_obj_flag_t)(LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_LETTER_KEYS));
++        lv_obj_add_event_cb(card, tanDrawCard, LV_EVENT_DRAW_MAIN_END, (void *)(intptr_t)f);
++        lv_obj_add_event_cb(
++            card, [](lv_event_t *e) { openTanBoard((int)(intptr_t)lv_event_get_user_data(e)); }, LV_EVENT_CLICKED,
++            (void *)(intptr_t)f);
++        lv_obj_add_event_cb(card, tanGalleryKey, (lv_event_code_t)(LV_EVENT_KEY | LV_EVENT_PREPROCESS), NULL);
++        lv_obj_t *name = lv_label_create(card);
++        lv_label_set_text(name, _(tanFigures[f].name));
++        lv_obj_set_style_text_font(name, &ui_font_montserrat_12, LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_set_style_text_color(name, lv_color_hex(0x202020), LV_PART_MAIN | LV_STATE_DEFAULT);
++        lv_obj_align(name, LV_ALIGN_BOTTOM_MID, 0, -1);
++        lv_group_add_obj(lv_group_get_default(), card);
++        tn.cards.push_back(card);
++    }
++}
++
++static void openTanGallery(void)
++{
++    if (!tn.gallery)
++        createTanGallery();
++    if (tn.panel)
++        lv_obj_add_flag(tn.panel, LV_OBJ_FLAG_HIDDEN);
++    char buf[48];
++    snprintf(buf, sizeof(buf), "%s  %d / %d", _("Tangram"), tanSolvedCount(), tanCount);
++    lv_label_set_text(tn.count, buf);
++    for (lv_obj_t *card : tn.cards)
++        lv_obj_invalidate(card);
++    lv_obj_clear_flag(tn.gallery, LV_OBJ_FLAG_HIDDEN);
++    lv_obj_move_foreground(tn.gallery);
++    int focus = tn.figure >= 0 ? tn.figure : 0;
++    lv_group_focus_obj(tn.cards[focus]);
++    lv_obj_scroll_to_view(tn.cards[focus], LV_ANIM_OFF);
++}
++
++// the icon: the classic square with the cuts between its seven pieces
++static bool tanIconShape(float x, float y)
++{
++    float u = (x - 4) / 7, v = (y - 4) / 7;
++    if (u < 0 || v < 0 || u > 4 || v > 4)
++        return false;
++    static const float cuts[5][4] = {{0, 0, 3, 3}, {4, 0, 0, 4}, {3, 1, 4, 2}, {4, 2, 2, 4}, {1, 3, 3, 3}};
++    for (const auto &c : cuts) {
++        float dx = c[2] - c[0], dy = c[3] - c[1], len2 = dx * dx + dy * dy;
++        float t = std::max(0.0f, std::min(1.0f, ((u - c[0]) * dx + (v - c[1]) * dy) / len2));
++        float ex = u - (c[0] + t * dx), ey = v - (c[1] + t * dy);
++        if (ex * ex + ey * ey < 0.14f * 0.14f)
++            return false;
++    }
++    return true;
++}
++
++static void createTangramTile(void)
++{
++    static lv_image_dsc_t icon;
++    tanTile = createAppTile(shapeIcon(icon, tanIconShape), _("Tangram"), [](lv_event_t *e) {
++        if (!tn.loaded) {
++            loadTan();
++            tn.loaded = 1;
++            tn.figure = -1;
++        }
++        openTanGallery();
++    });
++}
++
++#undef tn
++
+ static void createTimeoutSwitch(void);
+ 
+ /**
+@@ -31414,6 +32496,7 @@
+     createUsbCopyButton();
+     beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
+     createDraughtsTile();
++    createTangramTile();
+     createChessButton();
+     createTicTacToeButton();
+     createMinesweeperButton();
