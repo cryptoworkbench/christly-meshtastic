@@ -11,6 +11,7 @@
 #include <memory>
 
 #ifdef HAS_I2S
+#include <esp_heap_caps.h>
 #include <AudioFileSourcePROGMEM.h>
 #include <AudioGeneratorRTTTL.h>
 #include <AudioOutputI2S.h>
@@ -39,9 +40,24 @@ class AudioThread : public concurrency::OSThread
   public:
     AudioThread() : OSThread("Audio") { initOutput(); }
 
+    // The I2S driver takes its DMA buffers (8 x 512 bytes) from internal RAM and ESP8266Audio doesn't check
+    // that this worked: with no room left it went on into i2s_set_pin() on a null driver and the T-Deck
+    // rebooted (LoadProhibited) on every incoming message that plays the ringtone. So check first.
+    static bool i2sHasRoom()
+    {
+        const size_t need = 8 * 1024; // 4 KB of buffers + the driver's own allocations
+        const size_t block = heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+        if (block >= need)
+            return true;
+        LOG_WARN("No internal RAM for I2S audio (largest free block %u bytes), skipping the sound", (unsigned)block);
+        return false;
+    }
+
     void beginRttl(const void *data, uint32_t len)
     {
         pianoOff(); // a ringtone takes the speaker from the piano
+        if (!i2sHasRoom())
+            return;
         ampEnable(true);
         setCPUFast(true);
         rtttlFile = std::unique_ptr<AudioFileSourcePROGMEM>(new AudioFileSourcePROGMEM(data, len));
@@ -84,6 +100,8 @@ class AudioThread : public concurrency::OSThread
             i2sRtttl = nullptr;
         }
 
+        if (!i2sHasRoom())
+            return;
         ampEnable(true);
         if (audioOut->begin())
             playLeadIn();
