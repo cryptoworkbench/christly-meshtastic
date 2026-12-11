@@ -1,0 +1,303 @@
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -6834,11 +6834,11 @@
+ bool getGpsFix(int32_t *lat, int32_t *lon, int32_t *alt, uint32_t *time, uint32_t *sats) __attribute__((weak));
+ void setGpsUpdateInterval(uint32_t secs) __attribute__((weak)); // 0: back to the configured interval
+ 
+-static const char *gpsDir = "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER";
+-static const char *gpsTrackDir = "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER/tracks";
+-static const char *gpsCurrentFile =
+-    "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER/current.csv"; // the track being logged, until it's saved
+-static const char *gpsPointsFile = "/.WSHTF-firmware-data/.WSHTF-app-data/GPS LOGGER/points.csv";
++// in the SD card's root, so the saved tracks (GPX 1.1) are easy to find and import into other apps
++static const char *gpsDir = "/GPS LOGGER";
++static const char *gpsTrackDir = "/GPS LOGGER/tracks";
++static const char *gpsCurrentFile = "/GPS LOGGER/current.csv"; // the track being logged, until it's saved
++static const char *gpsPointsFile = "/GPS LOGGER/points.csv";
+ static const char *gpsPrefsFile = "/prefs/uigpslog.dat";
+ static TFTView_320x240 *gpsView; // for the static functions below
+ constexpr size_t gpsMaxPathPoints = 20000; // per track on the map
+@@ -6866,7 +6866,7 @@
+ };
+ 
+ struct GpsTrack {
+-    std::string name; // file name without .csv
++    std::string name; // file name without .gpx
+     uint32_t points;
+     uint32_t seconds;
+     uint32_t meters;
+@@ -7101,22 +7101,87 @@
+ 
+ static std::string trackPath(const std::string &name)
+ {
+-    return std::string(gpsTrackDir) + "/" + name + ".csv";
++    return std::string(gpsTrackDir) + "/" + name + ".gpx";
++}
++
++// A saved track is a GPX 1.1 file written by saveTrack, one element per line:
++//   <?xml version="1.0" encoding="UTF-8"?>
++//   <gpx version="1.1" creator="WSHTF" xmlns=... xmlns:w="urn:wshtf:gpx:1">
++//   <!-- WSHTF summary: <points> points, <seconds> s, <meters> m -->
++//   <metadata>...</metadata>
++//   <trk><name>...</name><trkseg>
++//   <trkpt lat="52.1234567" lon="4.1234567"><ele>12</ele><time>2026-12-11T13:05:00Z</time><extensions><w:i>5</w:i></extensions></trkpt>
++//   </trkseg><trkseg>                  (where logging continued after a pause)
++//   </trkseg></trk>
++//   </gpx>
++// so the files are read back line by line, without an XML parser: a line that doesn't look like this is skipped
++// (<w:i> is the logging interval in seconds, for the colors on the map; other apps ignore it)
++static const char *gpxSummaryFormat = "<!-- WSHTF summary: %u points, %u s, %u m -->";
++
++// "-52.1234567" (decimal degrees, at most 7 decimals used) to 1e-7 degrees, without floats
++static bool gpxDegrees(const char *s, int32_t limit, int32_t &out)
++{
++    bool negative = *s == '-';
++    if (*s == '-' || *s == '+')
++        s++;
++    if (*s < '0' || *s > '9')
++        return false;
++    int64_t whole = 0;
++    while (*s >= '0' && *s <= '9' && whole <= limit)
++        whole = whole * 10 + (*s++ - '0');
++    int64_t fraction = 0;
++    int digits = 0;
++    if (*s == '.')
++        for (s++; *s >= '0' && *s <= '9'; s++)
++            if (digits < 7) {
++                fraction = fraction * 10 + (*s - '0');
++                digits++;
++            }
++    for (; digits < 7; digits++)
++        fraction *= 10;
++    int64_t value = whole * 10000000 + fraction;
++    if (value > (int64_t)limit * 10000000)
++        return false;
++    out = (int32_t)(negative ? -value : value);
++    return true;
++}
++
++// the value of attribute name="..." (or '...') in a line, or nullptr
++static const char *gpxAttribute(const char *line, const char *name)
++{
++    size_t len = strlen(name);
++    for (const char *s = strstr(line, name); s; s = strstr(s + 1, name))
++        if (s > line && (s[-1] == ' ' || s[-1] == '\t') && s[len] == '=' && (s[len + 1] == '"' || s[len + 1] == '\''))
++            return s + len + 2;
++    return nullptr;
++}
++
++// a <trkpt> line: its position, and its logging interval (0 when it has none)
++static bool parseGpxPoint(const char *line, int32_t &lat, int32_t &lon, uint32_t &secs)
++{
++    if (!strstr(line, "<trkpt"))
++        return false;
++    const char *la = gpxAttribute(line, "lat"), *lo = gpxAttribute(line, "lon");
++    if (!la || !lo || !gpxDegrees(la, 90, lat) || !gpxDegrees(lo, 180, lon))
++        return false;
++    const char *i = strstr(line, "<w:i>");
++    secs = i ? strtoul(i + 5, nullptr, 10) : 0;
++    return true;
+ }
+ 
+ static bool loadTrackPath(GpsTrack &track, const char *path)
+ {
+     track.path.clear();
+     return gpsForEachLine(path, [&track](char *line) {
+-        uint32_t time, secs;
+-        int32_t lat, lon, alt;
+-        if (parseTrackLine(line, time, lat, lon, alt, secs))
++        int32_t lat, lon;
++        uint32_t secs;
++        if (parseGpxPoint(line, lat, lon, secs))
+             addPathPoint(track, lat, lon, secs);
+         return true;
+     });
+ }
+ 
+-// a saved track starts with "# points seconds meters"
++// the tracks folder's GPX files, each with the summary near its top (absent in GPX files from elsewhere)
+ static void listTracks(void)
+ {
+     std::vector<std::string> shown;
+@@ -7129,7 +7194,7 @@
+         return;
+     sd->list(gpsTrackDir, [](const char *entry, bool isDir) {
+         std::string name = entry;
+-        if (!isDir && name[0] != '.' && lowercaseExtension(name) == "csv") {
++        if (!isDir && name[0] != '.' && lowercaseExtension(name) == "gpx") {
+             GpsTrack track{};
+             track.name = name.substr(0, name.size() - 4);
+             gpsLog.tracks.push_back(track);
+@@ -7138,14 +7203,17 @@
+     // newest first (the names start with the date)
+     std::sort(gpsLog.tracks.begin(), gpsLog.tracks.end(), [](const GpsTrack &a, const GpsTrack &b) { return a.name > b.name; });
+     for (auto &t : gpsLog.tracks) {
+-        gpsForEachLine(trackPath(t.name).c_str(), [&t](char *line) {
++        int lines = 0;
++        gpsForEachLine(trackPath(t.name).c_str(), [&t, &lines](char *line) {
+             unsigned points, seconds, meters;
+-            if (sscanf(line, "# %u %u %u", &points, &seconds, &meters) == 3) {
++            const char *summary = strstr(line, "<!-- WSHTF summary:");
++            if (summary && sscanf(summary, gpxSummaryFormat, &points, &seconds, &meters) == 3) {
+                 t.points = points;
+                 t.seconds = seconds;
+                 t.meters = meters;
++                return false;
+             }
+-            return false;
++            return ++lines < 8 && !strstr(line, "<trk");
+         });
+         if (std::find(shown.begin(), shown.end(), t.name) != shown.end()) {
+             t.shown = true;
+@@ -7169,7 +7237,7 @@
+ 
+ static bool savePoints(void)
+ {
+-    sdAppDir(gpsDir);
++    sdMkdir(gpsDir);
+     SdFileT file = gpsOpen(gpsPointsFile, eGpsWrite);
+     if (!file)
+         return false;
+@@ -7333,7 +7401,7 @@
+ static void startLogging(bool resume)
+ {
+     if (!resume) {
+-        sdAppDir(gpsDir);
++        sdMkdir(gpsDir);
+         sdRemove(gpsCurrentFile);
+         gpsLog.points = 0;
+         gpsLog.meters = 0;
+@@ -7382,7 +7450,49 @@
+     return name;
+ }
+ 
+-// copies the logged track with its summary line to the tracks folder
++// text for XML: & < > " escaped
++static std::string gpxEscape(const std::string &text)
++{
++    std::string out;
++    for (char c : text)
++        out += c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : c == '"' ? "&quot;" : std::string(1, c);
++    return out;
++}
++
++// 1e-7 degrees as "-52.1234567"
++static void gpxDegreesText(char *buf, size_t size, int32_t deg)
++{
++    uint32_t a = deg < 0 ? 0u - (uint32_t)deg : (uint32_t)deg;
++    snprintf(buf, size, "%s%lu.%07lu", deg < 0 ? "-" : "", (unsigned long)(a / 10000000), (unsigned long)(a % 10000000));
++}
++
++// " <time>2026-12-11T13:05:00Z</time>" without the space, or "" without a valid clock
++static void gpxTimeText(char *buf, size_t size, uint32_t time)
++{
++    time_t t = time;
++    std::tm tm{};
++    if (!VALID_TIME(t) || !gmtime_r(&t, &tm) || !strftime(buf, size, "<time>%Y-%m-%dT%H:%M:%SZ</time>", &tm))
++        buf[0] = '\0';
++}
++
++// the marker in gpsCurrentFile where logging continued after a pause: a new <trkseg> in the GPX file
++static const char *gpsSegmentMark = "#segment";
++
++static void markGpsSegment(void)
++{
++    if (!gpsLog.points)
++        return;
++    SdFileT file = gpsOpen(gpsCurrentFile, eGpsAppend);
++    if (file) {
++        gpsWriteLine(file, gpsSegmentMark);
++        gpsWriteLine(file, "\n");
++        file.reset();
++    }
++}
++
++// writes the logged track as a GPX 1.1 file to the tracks folder: first as "<name>.gpx.part", which becomes
++// "<name>.gpx" when it's complete, and only then gpsCurrentFile is removed, so a power cut at any moment
++// leaves gpsCurrentFile to save again (and never a half-written track)
+ static bool saveTrack(void)
+ {
+     uint32_t first = 0, points = 0;
+@@ -7395,29 +7505,58 @@
+     });
+     if (!points)
+         return true; // nothing to keep
+-    sdAppDir(gpsDir);
++    sdMkdir(gpsDir);
+     sdMkdir(gpsTrackDir);
+     std::string name = newTrackName(first);
+-    SdFileT file = gpsOpen(trackPath(name).c_str(), eGpsWrite);
++    std::string path = trackPath(name), part = path + ".part";
++    sdRemove(part.c_str());
++    SdFileT file = gpsOpen(part.c_str(), eGpsWrite);
+     if (!file)
+         return false;
+-    char line[64];
+-    lv_snprintf(line, sizeof(line), "# %u %u %u\n", (unsigned)points, (unsigned)loggedSeconds(), (unsigned)gpsLog.meters);
+-    bool ok = gpsWriteLine(file, line);
+-    gpsForEachLine(gpsCurrentFile, [&](char *line) {
+-        if (line[0] && line[0] != '#') {
++    std::string title = gpxEscape(name);
++    char line[192], when[40];
++    gpxTimeText(when, sizeof(when), first);
++    bool ok = gpsWriteLine(file, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
++                                 "<gpx version=\"1.1\" creator=\"WSHTF\" xmlns=\"http://www.topografix.com/GPX/1/1\" "
++                                 "xmlns:w=\"urn:wshtf:gpx:1\">\n");
++    lv_snprintf(line, sizeof(line), gpxSummaryFormat, (unsigned)points, (unsigned)loggedSeconds(), (unsigned)gpsLog.meters);
++    ok &= gpsWriteLine(file, line);
++    ok &= gpsWriteLine(file, "\n<metadata><name>");
++    ok &= gpsWriteLine(file, title.c_str());
++    ok &= gpsWriteLine(file, "</name>");
++    ok &= gpsWriteLine(file, when);
++    ok &= gpsWriteLine(file, "</metadata>\n<trk><name>");
++    ok &= gpsWriteLine(file, title.c_str());
++    ok &= gpsWriteLine(file, "</name><trkseg>\n");
++    bool segmentUsed = false;
++    gpsForEachLine(gpsCurrentFile, [&](char *text) {
++        uint32_t time, secs;
++        int32_t lat, lon, alt;
++        if (parseTrackLine(text, time, lat, lon, alt, secs)) {
++            char la[16], lo[16];
++            gpxDegreesText(la, sizeof(la), lat);
++            gpxDegreesText(lo, sizeof(lo), lon);
++            gpxTimeText(when, sizeof(when), time);
++            snprintf(line, sizeof(line), "<trkpt lat=\"%s\" lon=\"%s\"><ele>%ld</ele>%s<extensions><w:i>%u</w:i></extensions></trkpt>\n",
++                        la, lo, (long)alt, when, (unsigned)secs);
+             ok &= gpsWriteLine(file, line);
+-            ok &= gpsWriteLine(file, "\n");
++            segmentUsed = true;
++        } else if (!strcmp(text, gpsSegmentMark) && segmentUsed) {
++            ok &= gpsWriteLine(file, "</trkseg><trkseg>\n");
++            segmentUsed = false;
+         }
+-        return true;
++        return ok;
+     });
++    ok &= gpsWriteLine(file, "</trkseg></trk>\n</gpx>\n");
+     file.reset();
+-    if (ok) {
+-        sdRemove(gpsCurrentFile);
+-        if (gpsLog.loaded)
+-            listTracks();
++    if (!ok || !sdCard()->rename(part.c_str(), path.c_str())) {
++        sdRemove(part.c_str());
++        return false;
+     }
+-    return ok;
++    sdRemove(gpsCurrentFile);
++    if (gpsLog.loaded)
++        listTracks();
++    return true;
+ }
+ 
+ // a logged track still in gpsCurrentFile after a restart: its points and length, to save, discard or continue
+@@ -7938,7 +8077,9 @@
+         if (gpsLog.logging) {
+             gpsLog.asking = false;
+             gpsLog.startMs = millis();
++            markGpsSegment();
+         } else if (gpsLog.pending) {
++            markGpsSegment();
+             startLogging(true);
+         }
+         updateGpsStatus();
