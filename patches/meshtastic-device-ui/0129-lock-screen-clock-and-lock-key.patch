@@ -1,0 +1,257 @@
+--- a/include/graphics/view/TFT/TFTView_320x240.h
++++ b/include/graphics/view/TFT/TFTView_320x240.h
+@@ -67,6 +67,8 @@
+     const meshtastic_LocalConfig &deviceConfig(void) const { return db.config; }
+     void showMapArea(int32_t latMin, int32_t lonMin, int32_t latMax, int32_t lonMax);
+     void enableGps(void);
++    // Alt+C (Ctrl+L in the simulator) locks the screen from anywhere; true when the key was it
++    static bool lockKey(lv_indev_t *indev, uint32_t key);
+     // keyboard keys that move, zoom or pick the map directly, whatever has the focus; true when the key was used
+     static bool mapKey(lv_indev_t *indev, uint32_t key);
+     // keyboard keys that zoom, move or toggle fullscreen in the loved ones viewer; true when the key was used
+@@ -347,6 +349,7 @@
+     static void ui_event_control_row_button(lv_event_t *e);
+     void createClockSetting(void);
+     static void ui_event_clock_button(lv_event_t *e);
++    static void ui_event_lock_clock_button(lv_event_t *e);
+     void createLogoSetting(void);
+     static void ui_event_logo_button(lv_event_t *e);
+     void createLogoPage(void);
+--- a/source/graphics/TFT/TFTView_320x240.cpp
++++ b/source/graphics/TFT/TFTView_320x240.cpp
+@@ -262,7 +262,8 @@
+ 
+ static uint32_t focusKey(lv_indev_t *indev, uint32_t key)
+ {
+-    if (TFTView_320x240::mapKey(indev, key) || TFTView_320x240::lovedOnesKey(indev, key) ||
++    if (TFTView_320x240::lockKey(indev, key) || TFTView_320x240::mapKey(indev, key) ||
++        TFTView_320x240::lovedOnesKey(indev, key) ||
+         TFTView_320x240::notesKey(indev, key) || TFTView_320x240::usbCopyKey(indev, key) ||
+         TFTView_320x240::wuiKey(indev, key) || TFTView_320x240::btFilesKey(indev, key))
+         return 0; // used up
+@@ -1059,7 +1060,8 @@
+ }
+ 
+ // "Clock in UI": a 24-hour clock at the left of every top bar; the left-aligned objects of the top
+-// bar (tab icon and name) move right to make room for it while it's shown
++// bar (tab icon and name) move right to make room for it while it's shown. "Lock screen clock": the same
++// clock at the top left of the lock screen
+ struct TopClockShift {
+     lv_obj_t *obj;
+     int32_t x;
+@@ -1070,36 +1072,41 @@
+ static const char *clockInUiFile = "/prefs/uiclock.dat";
+ static const int32_t topClockWidth = 50;
+ static lv_obj_t *clockInUiLabel = nullptr;
++static bool lockClockOn = true;
++static const char *lockClockFile = "/prefs/lockclock.dat";
++static lv_obj_t *lockClock = nullptr;
++static lv_obj_t *lockClockLabel = nullptr;
+ 
+-static void loadClockInUi(void)
++static bool loadClockFlag(const char *path, bool dflt)
+ {
+-    File file = fileSystem.open(clockInUiFile, "r");
+-    if (file) {
+-        char on = '0';
+-        file.read((uint8_t *)&on, 1);
+-        file.close();
+-        clockInUi = on == '1';
+-    }
++    File file = fileSystem.open(path, "r");
++    if (!file)
++        return dflt;
++    char on = dflt ? '1' : '0';
++    file.read((uint8_t *)&on, 1);
++    file.close();
++    return on == '1';
+ }
+ 
+-static void saveClockInUi(void)
++static void saveClockFlag(const char *path, bool on)
+ {
+     fileSystem.mkdir("/prefs");
+-    File file = fileSystem.open(clockInUiFile, "w");
++    File file = fileSystem.open(path, "w");
+     if (!file) {
+-        ILOG_ERROR("cannot write %s", clockInUiFile);
++        ILOG_ERROR("cannot write %s", path);
+         return;
+     }
+-    file.write((const uint8_t *)(clockInUi ? "1\n" : "0\n"), 2);
++    file.write((const uint8_t *)(on ? "1\n" : "0\n"), 2);
+     file.close();
+ }
+ 
+ /**
+- * @brief show the top bar clocks with the current time (hh:mm, or --:-- while the time isn't known)
++ * @brief show the top bar and lock screen clocks with the current time (hh:mm, or --:-- while the time
++ *        isn't known)
+  */
+ static void updateTopClocks(time_t now)
+ {
+-    if (!clockInUi)
++    if (!clockInUi && !lockClockOn)
+         return;
+     char buf[8] = "--:--";
+     if (VALID_TIME(now)) {
+@@ -1107,7 +1114,9 @@
+         localtime_r(&now, &t);
+         strftime(buf, sizeof(buf), "%H:%M", &t);
+     }
+-    if (strcmp(lv_label_get_text(topClocks.front()), buf) == 0)
++    if (lockClockOn && lockClock && strcmp(lv_label_get_text(lockClock), buf) != 0)
++        lv_label_set_text(lockClock, buf);
++    if (!clockInUi || strcmp(lv_label_get_text(topClocks.front()), buf) == 0)
+         return;
+     for (lv_obj_t *clock : topClocks)
+         lv_label_set_text(clock, buf);
+@@ -1123,29 +1132,49 @@
+     lv_label_set_text(clockInUiLabel, on ? _("Clock in UI: On") : _("Clock in UI: Off"));
+ }
+ 
+-/**
+- * @brief "Clock in UI: On/Off" entry below "Control Row" in the settings, and a (hidden) clock in
+- *        each top bar
+- */
+-void TFTView_320x240::createClockSetting(void)
++static void showLockClock(bool on)
++{
++    lockClockOn = on;
++    lv_obj_set_flag(lockClock, LV_OBJ_FLAG_HIDDEN, !on);
++    lv_label_set_text(lockClockLabel, on ? _("Lock screen clock: On") : _("Lock screen clock: Off"));
++}
++
++static lv_obj_t *createClockButton(lv_obj_t *after, lv_obj_t **label, lv_event_cb_t cb)
+ {
+-    lv_obj_t *controlRowButton = lv_obj_get_parent(controlRowLabel);
+-    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(controlRowButton));
++    lv_obj_t *btn = lv_button_create(lv_obj_get_parent(after));
+     lv_obj_set_size(btn, LV_PCT(95), 30);
+     add_style_settings_button_style(btn);
+     lv_obj_set_style_align(btn, LV_ALIGN_TOP_MID, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_shadow_width(btn, 0, LV_PART_MAIN | LV_STATE_DEFAULT);
+     lv_obj_set_style_bg_color(btn, lv_color_hex(0xff4db270), LV_PART_MAIN | LV_STATE_PRESSED);
+     lv_obj_set_style_text_color(btn, lv_color_hex(0xff015114), LV_PART_MAIN | LV_STATE_PRESSED);
+-    lv_obj_move_to_index(btn, lv_obj_get_index(controlRowButton) + 1);
++    lv_obj_move_to_index(btn, lv_obj_get_index(after) + 1);
+ 
+-    clockInUiLabel = lv_label_create(btn);
+-    lv_obj_set_size(clockInUiLabel, LV_PCT(100), LV_SIZE_CONTENT);
+-    lv_label_set_long_mode(clockInUiLabel, LV_LABEL_LONG_DOT);
+-    lv_obj_set_style_text_color(clockInUiLabel, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
+-    lv_obj_set_style_align(clockInUiLabel, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_set_style_text_align(clockInUiLabel, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
+-    lv_obj_add_event_cb(btn, ui_event_clock_button, LV_EVENT_CLICKED, NULL);
++    *label = lv_label_create(btn);
++    lv_obj_set_size(*label, LV_PCT(100), LV_SIZE_CONTENT);
++    lv_label_set_long_mode(*label, LV_LABEL_LONG_DOT);
++    lv_obj_set_style_text_color(*label, lv_color_hex(0xff606060), LV_PART_MAIN | LV_STATE_DISABLED);
++    lv_obj_set_style_align(*label, LV_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_align(*label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_add_event_cb(btn, cb, LV_EVENT_CLICKED, NULL);
++    return btn;
++}
++
++/**
++ * @brief "Clock in UI: On/Off" and "Lock screen clock: On/Off" entries below "Control Row" in the
++ *        settings, a (hidden) clock in each top bar and one on the lock screen
++ */
++void TFTView_320x240::createClockSetting(void)
++{
++    lv_obj_t *btn = createClockButton(lv_obj_get_parent(controlRowLabel), &clockInUiLabel, ui_event_clock_button);
++    createClockButton(btn, &lockClockLabel, ui_event_lock_clock_button);
++
++    lockClock = lv_label_create(objects.lock_screen);
++    lv_obj_set_style_text_font(lockClock, &ui_font_montserrat_16, LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_set_style_text_color(lockClock, lv_obj_get_style_text_color(objects.lock_screen_digits_label, LV_PART_MAIN),
++                                LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_align(lockClock, LV_ALIGN_TOP_LEFT, 6, 6);
++    lv_label_set_text(lockClock, "--:--");
+ 
+     lv_obj_t *topPanels[] = {objects.top_panel,
+                              objects.top_nodes_panel,
+@@ -1190,8 +1219,8 @@
+         topClocks.push_back(clock);
+     }
+ 
+-    loadClockInUi();
+-    showTopClocks(clockInUi);
++    showTopClocks(loadClockFlag(clockInUiFile, false));
++    showLockClock(loadClockFlag(lockClockFile, true));
+ }
+ 
+ void TFTView_320x240::ui_event_clock_button(lv_event_t *e)
+@@ -1199,7 +1228,16 @@
+     if (THIS->activeSettings != eNone)
+         return;
+     showTopClocks(!clockInUi);
+-    saveClockInUi();
++    saveClockFlag(clockInUiFile, clockInUi);
++    THIS->updateTime();
++}
++
++void TFTView_320x240::ui_event_lock_clock_button(lv_event_t *e)
++{
++    if (THIS->activeSettings != eNone)
++        return;
++    showLockClock(!lockClockOn);
++    saveClockFlag(lockClockFile, lockClockOn);
+     THIS->updateTime();
+ }
+ 
+@@ -1811,11 +1849,11 @@
+ }
+ 
+ /**
+- * @brief "Logo: <name>" entry below "Clock in UI" in the settings; it opens the logo page
++ * @brief "Logo: <name>" entry below "Lock screen clock" in the settings; it opens the logo page
+  */
+ void TFTView_320x240::createLogoSetting(void)
+ {
+-    lv_obj_t *clockButton = lv_obj_get_parent(clockInUiLabel);
++    lv_obj_t *clockButton = lv_obj_get_parent(lockClockLabel);
+     lv_obj_t *btn = logoPage.button = lv_button_create(lv_obj_get_parent(clockButton));
+     lv_obj_set_size(btn, LV_PCT(95), 30);
+     add_style_settings_button_style(btn);
+@@ -33879,10 +33917,40 @@
+         colorLockScreenButton(lockCancelButton);
+         lv_obj_remove_flag(lockCancelButton, LV_OBJ_FLAG_HIDDEN);
+     }
++    lv_obj_set_style_text_color(lockClock, lv_obj_get_style_text_color(objects.lock_screen_digits_label, LV_PART_MAIN),
++                                LV_PART_MAIN | LV_STATE_DEFAULT);
++    lv_obj_move_foreground(lockClock);
+     lv_screen_load_anim(objects.lock_screen, LV_SCR_LOAD_ANIM_NONE, 0, 0, false);
+     focusLockInput();
+ }
+ 
++/**
++ * @brief Alt+C on the T-Deck keyboard (it sends 0x0C, which Ctrl+L also is in the simulator) locks the screen
++ *        from any screen: the lock screen comes up at once and wants the PIN, password or pattern again. Without
++ *        a screen lock the screen goes off, as with a long press on the settings button
++ */
++bool TFTView_320x240::lockKey(lv_indev_t *indev, uint32_t key)
++{
++    static const uint32_t lockScreenKey = 0x0C;
++    if (key != lockScreenKey)
++        return false;
++    lv_obj_t *screen = lv_screen_active();
++    if (!objects.main_screen || screen == objects.boot_screen || screen == objects.blank_screen ||
++        (screenLocked && screen == objects.lock_screen))
++        return true;
++    ILOG_DEBUG("screen locked by key");
++    if (!THIS->db.uiConfig.screen_lock || !lockPin[0]) {
++        screenLocked = true;
++        screenUnlockRequest = false;
++        return true;
++    }
++    pendingMessages = {}; // a settings or messages lock screen on now becomes the screen lock
++    screenLocked = true;
++    screenUnlockRequest = true; // the display stays on for the lock screen, and goes off after the timeout
++    THIS->showLockScreen();
++    return true;
++}
++
+ void TFTView_320x240::leaveLockScreen(void)
+ {
+     pinKeys = 0;
