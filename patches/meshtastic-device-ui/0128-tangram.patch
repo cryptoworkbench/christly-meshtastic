@@ -1,6 +1,6 @@
 --- a/source/graphics/TFT/TFTView_320x240.cpp
 +++ b/source/graphics/TFT/TFTView_320x240.cpp
-@@ -31379,6 +31379,1088 @@
+@@ -31379,6 +31379,1140 @@
  #undef dg
  #undef dr
  
@@ -586,6 +586,57 @@
 +}
 +
 +/**
++ * @brief a silhouette as one shape: row by row, the spans of the seven pieces merged and filled, so no seam
++ *        between two pieces shows how it's laid; v holds the pieces' corners in g, n their counts
++ */
++static void tanFillSilhouette(lv_layer_t *layer, const float (*v)[4][2], const int *n, int32_t ox, int32_t oy, float g,
++                              lv_color_t color)
++{
++    float top = 1e9f, bottom = -1e9f;
++    for (int i = 0; i < 7; i++)
++        for (int k = 0; k < n[i]; k++) {
++            top = std::min(top, v[i][k][1]);
++            bottom = std::max(bottom, v[i][k][1]);
++        }
++    lv_draw_rect_dsc_t rect;
++    lv_draw_rect_dsc_init(&rect);
++    rect.bg_color = color;
++    rect.bg_opa = LV_OPA_COVER;
++    for (int32_t py = (int32_t)floorf(top * g); py <= (int32_t)ceilf(bottom * g); py++) {
++        float y = (py + 0.5f) / g;
++        struct Span {
++            float lo, hi;
++        } span[7];
++        int spans = 0;
++        for (int i = 0; i < 7; i++) {
++            float lo = 1e9f, hi = -1e9f;
++            for (int k = 0; k < n[i]; k++) {
++                const float *p = v[i][k], *q = v[i][(k + 1) % n[i]];
++                if ((p[1] <= y) == (q[1] <= y))
++                    continue;
++                float x = p[0] + (y - p[1]) * (q[0] - p[0]) / (q[1] - p[1]);
++                lo = std::min(lo, x);
++                hi = std::max(hi, x);
++            }
++            if (lo <= hi) {
++                span[spans] = {lo, hi};
++                spans++;
++            }
++        }
++        std::sort(span, span + spans, [](const Span &a, const Span &b) { return a.lo < b.lo; });
++        for (int i = 0; i < spans;) {
++            float lo = span[i].lo, hi = span[i].hi;
++            // spans that touch (within a pixel) are one
++            for (i++; i < spans && span[i].lo <= hi + 1.0f / g; i++)
++                hi = std::max(hi, span[i].hi);
++            lv_area_t area = {ox + (int32_t)lroundf(lo * g), oy + py, ox + (int32_t)lroundf(hi * g) - 1, oy + py};
++            if (area.x2 >= area.x1)
++                lv_draw_rect(layer, &rect, &area);
++        }
++    }
++}
++
++/**
 + * @brief the board: the silhouette in black, the pieces in their colours with a dark edge, the selected one
 + *        edged in cyan, and the hint's piece shown where it goes
 + */
@@ -598,14 +649,15 @@
 +    float v[4][2];
 +    if (tn.figure >= 0) {
 +        const TanFigure &f = tanFigures[tn.figure];
++        float sv[7][4][2];
++        int sn[7];
 +        for (int i = 0; i < 7; i++) {
 +            TanPose s = f.p[i];
 +            s.x += tn.silX;
 +            s.y += tn.silY;
-+            int n = tanCornersOf(i, s, v);
-+            tanFill(layer, v, n, a.x1, a.y1, g, lv_color_hex(0x161616), LV_OPA_COVER);
-+            tanOutline(layer, v, n, a.x1, a.y1, g, lv_color_hex(0x161616), 1); // closes the seams between them
++            sn[i] = tanCornersOf(i, s, sv[i]);
 +        }
++        tanFillSilhouette(layer, sv, sn, a.x1, a.y1, g, lv_color_hex(0x161616));
 +    }
 +    for (int k = 0; k < 7; k++) {
 +        int i = tn.order[k];
@@ -925,18 +977,18 @@
 +    int32_t boxW = lv_area_get_width(&a) - 8, boxH = lv_area_get_height(&a) - 20;
 +    float g = std::min(boxW / (x1 - x0), boxH / (y1 - y0));
 +    int32_t ox = a.x1 + 4 + (boxW - (x1 - x0) * g) / 2 - x0 * g, oy = a.y1 + 4 + (boxH - (y1 - y0) * g) / 2 - y0 * g;
-+    float v[4][2];
-+    for (int i = 0; i < 7; i++) {
-+        int n = tanCornersOf(i, poses[i], v);
-+        if (open) {
-+            tanFill(layer, v, n, ox, oy, g, lv_color_hex(tanColors[tanKind[i]]), LV_OPA_COVER);
-+            tanOutline(layer, v, n, ox, oy, g, lv_color_hex(0x303030), 1);
-+        } else {
-+            tanFill(layer, v, n, ox, oy, g, lv_color_hex(0x161616), LV_OPA_COVER);
-+            tanOutline(layer, v, n, ox, oy, g, lv_color_hex(0x161616), 1);
-+        }
++    float v[7][4][2];
++    int n[7];
++    for (int i = 0; i < 7; i++)
++        n[i] = tanCornersOf(i, poses[i], v[i]);
++    if (!open) {
++        tanFillSilhouette(layer, v, n, ox, oy, g, lv_color_hex(0x161616));
++        return;
 +    }
-+    (void)card;
++    for (int i = 0; i < 7; i++) {
++        tanFill(layer, v[i], n[i], ox, oy, g, lv_color_hex(tanColors[tanKind[i]]), LV_OPA_COVER);
++        tanOutline(layer, v[i], n[i], ox, oy, g, lv_color_hex(0x303030), 1);
++    }
 +}
 +
 +static void tanGalleryKey(lv_event_t *e)
@@ -1089,7 +1141,7 @@
  static void createTimeoutSwitch(void);
  
  /**
-@@ -31414,6 +32496,7 @@
+@@ -31414,6 +32548,7 @@
      createUsbCopyButton();
      beginAppFolder(&gamesFolder, shapeIcon(gamesIcon, gamesIconShape), _("Games"));
      createDraughtsTile();
